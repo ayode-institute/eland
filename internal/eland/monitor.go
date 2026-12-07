@@ -12,7 +12,9 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -33,15 +35,79 @@ type Config struct {
 }
 
 type instanceState struct {
+	liveKey    string
+	leaf       string
+	session    SessionRow
+	verdict    Verdict
+	idle       time.Duration
+	lastAction string
+	actionAt   time.Time
+	outcome    string
+	message    string
+
+	lastProgressAt  string
+	livenessTS      string
+	supervisionTS   string
+	targetRun       string
+	targetHost      string
+	targetPID       int
+	targetSessionID string
+
 	lastVerdict Verdict
 	lastWake    time.Time
+}
+
+// InstanceState is one instance in a monitor snapshot.
+type InstanceState struct {
+	LiveKey       string `json:"liveKey,omitempty"`
+	Leaf          string `json:"leaf"`
+	Issue         string `json:"issue"`
+	Step          string `json:"step"`
+	Instance      string `json:"instance"`
+	Agent         string `json:"agent"`
+	ReadyFile     string `json:"readyFile,omitempty"`
+	TargetRun     string `json:"targetRun,omitempty"`
+	TargetHost    string `json:"targetHost,omitempty"`
+	TargetPID     int    `json:"targetPid,omitempty"`
+	SupervisorPID int    `json:"supervisorPid,omitempty"`
+	Verdict       string `json:"verdict"`
+	IdleMs        int64  `json:"idleMs"`
+	LastProgress  string `json:"lastProgressAt,omitempty"`
+	LivenessTS    string `json:"livenessTs,omitempty"`
+	Supervision   string `json:"supervisionTs,omitempty"`
+	LastAction    string `json:"lastAction,omitempty"`
+	LastActionAt  string `json:"lastActionAt,omitempty"`
+	LastOutcome   string `json:"lastOutcome,omitempty"`
+	LastMessage   string `json:"lastMessage,omitempty"`
+	CooldownMs    int64  `json:"cooldownRemainingMs"`
+	Managed       bool   `json:"managed"`
+}
+
+// StateSnapshot is the full monitor view returned by list_state.
+type StateSnapshot struct {
+	Version        string          `json:"version"`
+	SassabyRoot    string          `json:"sassabyRoot"`
+	IntervalMs     int64           `json:"intervalMs"`
+	StaleAfterMs   int64           `json:"staleAfterMs"`
+	WakeCooldownMs int64           `json:"wakeCooldownMs"`
+	StartedAt      string          `json:"startedAt"`
+	LastScanAt     string          `json:"lastScanAt,omitempty"`
+	LastScanError  string          `json:"lastScanError,omitempty"`
+	Instances      []InstanceState `json:"instances"`
 }
 
 // Monitor is one Eland process's view of the instances that currently hold a
 // Sassaby live claim.
 type Monitor struct {
-	cfg    Config
-	states map[string]*instanceState
+	cfg Config
+
+	scanMu        sync.Mutex
+	mu            sync.Mutex
+	states        map[string]*instanceState
+	startedAt     time.Time
+	lastScan      time.Time
+	lastScanError string
+	suppressed    map[string]time.Time
 }
 
 // New validates the daemon's inputs and returns an empty monitor.
@@ -80,7 +146,12 @@ func New(cfg Config) (*Monitor, error) {
 	if cfg.WakeText == nil {
 		cfg.WakeText = defaultWakeText
 	}
-	return &Monitor{cfg: cfg, states: map[string]*instanceState{}}, nil
+	return &Monitor{
+		cfg:        cfg,
+		states:     map[string]*instanceState{},
+		startedAt:  cfg.Clock(),
+		suppressed: map[string]time.Time{},
+	}, nil
 }
 
 // Run scans immediately, then on the configured interval until ctx ends.
@@ -104,8 +175,12 @@ func (m *Monitor) Run(ctx context.Context) error {
 
 // Scan reads one snapshot of _live and the leaves it names.
 func (m *Monitor) Scan(ctx context.Context) error {
+	m.scanMu.Lock()
+	defer m.scanMu.Unlock()
+	now := m.now()
 	links, err := discoverLive(m.cfg.Root)
 	if err != nil {
+		m.setScanError(err)
 		return fmt.Errorf("discover _live: %w", err)
 	}
 	seen := map[string]bool{}
@@ -122,29 +197,96 @@ func (m *Monitor) Scan(ctx context.Context) error {
 			m.cfg.Logger.Printf("eland: %s: @session ready row has no issue or step", link.Key)
 			continue
 		}
-		live, _ := readLiveness(link.Leaf, session.Instance)
-		supervision, _ := readSupervision(link.Leaf, session.Instance)
-		verdict, reason := assess(m.now(), live, supervision, m.cfg.StaleAfter)
 		key := link.Leaf + "\x00" + session.Instance
 		seen[key] = true
+		if m.isSuppressed(session.ReadyFile, now) {
+			continue
+		}
+		live, _ := readLiveness(link.Leaf, session.Instance)
+		supervision, _ := readSupervision(link.Leaf, session.Instance)
+		verdict, reason := assess(now, live, supervision, m.cfg.StaleAfter)
 		m.handle(ctx, key, link.Leaf, session, live, supervision, verdict, reason)
 	}
-	for key := range m.states {
-		if !seen[key] {
-			delete(m.states, key)
+	m.finishScan(seen, now)
+	return nil
+}
+
+// Suppress skips an instance until the given instant. Stop calls it before
+// signalling so a scan cannot wake an instance that is already shutting down.
+func (m *Monitor) Suppress(readyFile string, until time.Time) {
+	if strings.TrimSpace(readyFile) == "" {
+		return
+	}
+	m.mu.Lock()
+	m.suppressed[readyFile] = until
+	m.mu.Unlock()
+}
+
+// Snapshot copies the current monitor state for list_state/list_instances.
+func (m *Monitor) Snapshot() StateSnapshot {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.now()
+	snapshot := StateSnapshot{
+		Version:        Version,
+		SassabyRoot:    m.cfg.Root,
+		IntervalMs:     m.cfg.Interval.Milliseconds(),
+		StaleAfterMs:   m.cfg.StaleAfter.Milliseconds(),
+		WakeCooldownMs: m.cfg.Cooldown.Milliseconds(),
+		StartedAt:      formatInstant(m.startedAt),
+		LastScanAt:     instantOrEmpty(m.lastScan),
+		LastScanError:  m.lastScanError,
+		Instances:      make([]InstanceState, 0, len(m.states)),
+	}
+	for _, state := range m.states {
+		snapshot.Instances = append(snapshot.Instances, m.snapshotInstance(state, now))
+	}
+	sort.Slice(snapshot.Instances, func(left, right int) bool {
+		a, b := snapshot.Instances[left], snapshot.Instances[right]
+		if a.Issue != b.Issue {
+			return a.Issue < b.Issue
+		}
+		if a.Step != b.Step {
+			return a.Step < b.Step
+		}
+		return a.Instance < b.Instance
+	})
+	return snapshot
+}
+
+// Instances is the lightweight instance list.
+func (m *Monitor) Instances() []InstanceState {
+	return m.Snapshot().Instances
+}
+
+func (m *Monitor) snapshotInstance(state *instanceState, now time.Time) InstanceState {
+	instance := InstanceState{
+		LiveKey: state.liveKey, Leaf: state.leaf,
+		Issue: state.session.Issue, Step: state.session.Step,
+		Instance: state.session.Instance, Agent: state.session.Agent,
+		ReadyFile: state.session.ReadyFile,
+		TargetRun: state.targetRun, TargetHost: state.targetHost, TargetPID: state.targetPID,
+		Verdict: string(state.verdict), IdleMs: state.idle.Milliseconds(),
+		LastProgress: state.lastProgressAt, LivenessTS: state.livenessTS, Supervision: state.supervisionTS,
+		LastAction: state.lastAction, LastActionAt: instantOrEmpty(state.actionAt),
+		LastOutcome: state.outcome, LastMessage: state.message,
+	}
+	if state.verdict == Stalled && !state.lastWake.IsZero() {
+		remaining := m.cfg.Cooldown - now.Sub(state.lastWake)
+		if remaining > 0 {
+			instance.CooldownMs = remaining.Milliseconds()
 		}
 	}
-	return nil
+	return instance
 }
 
 // handle turns one verdict into at most one action or transition record.
 func (m *Monitor) handle(ctx context.Context, key, leaf string, session SessionRow, live *LivenessRow, supervision *SupervisionRow, verdict Verdict, reason string) {
-	state := m.states[key]
-	if state == nil {
-		state = &instanceState{}
+	state, created := m.stateFor(key)
+	if created {
 		m.restore(leaf, session.Instance, state)
-		m.states[key] = state
 	}
+	lastVerdict, lastWake := m.verdictAndWake(state)
 	now := m.now()
 	idle := time.Duration(0)
 	lastProgress := ""
@@ -158,47 +300,54 @@ func (m *Monitor) handle(ctx context.Context, key, leaf string, session SessionR
 	} else if supervision != nil && supervision.PID > 0 {
 		pid = supervision.PID
 	}
+	m.updateState(state, leaf, session, live, supervision, verdict, idle, lastProgress)
 	switch verdict {
 	case Healthy:
-		if state.lastVerdict == Stalled || state.lastVerdict == Unobservable {
+		if lastVerdict == Stalled || lastVerdict == Unobservable {
+			message := fmt.Sprintf("Klipspringer for issue %s recovered at %s", session.Issue, session.Step)
 			m.record(leaf, recordInput{
 				session: session, live: live, supervision: supervision, pid: pid,
 				action: "recovered", verdict: verdict, idle: idle, lastProgress: lastProgress,
-				message: fmt.Sprintf("Klipspringer for issue %s recovered at %s", session.Issue, session.Step),
-				reason:  reason,
+				message: message, reason: reason,
 			})
+			m.remember(state, "recovered", now, "", message)
 		}
-		state.lastWake = time.Time{}
+		m.setWake(state, time.Time{})
 	case Stalled:
-		if now.Sub(state.lastWake) >= m.cfg.Cooldown {
-			m.wake(ctx, leaf, session, live, supervision, idle, lastProgress, pid)
-			state.lastWake = now
+		if now.Sub(lastWake) >= m.cfg.Cooldown {
+			action, outcome, message := m.wake(ctx, leaf, session, live, supervision, idle, lastProgress, pid)
+			if action != "" {
+				m.remember(state, action, now, outcome, message)
+				m.setWake(state, now)
+			}
 		}
 	case Dead:
-		if state.lastVerdict != Dead {
+		if lastVerdict != Dead {
+			message := fmt.Sprintf("Klipspringer for issue %s is dead at %s; no wake", session.Issue, session.Step)
 			m.record(leaf, recordInput{
 				session: session, live: live, supervision: supervision, pid: pid,
 				action: "dead", verdict: verdict, idle: idle, lastProgress: lastProgress,
-				message: fmt.Sprintf("Klipspringer for issue %s is dead at %s; no wake", session.Issue, session.Step),
-				reason:  reason,
+				message: message, reason: reason,
 			})
+			m.remember(state, "dead", now, "", message)
 		}
 	case Unobservable:
-		if state.lastVerdict != Unobservable {
+		if lastVerdict != Unobservable {
+			message := fmt.Sprintf("Klipspringer for issue %s is unobservable at %s: %s", session.Issue, session.Step, reason)
 			m.record(leaf, recordInput{
 				session: session, live: live, supervision: supervision, pid: pid,
 				action: "unobservable", verdict: verdict, idle: idle, lastProgress: lastProgress,
-				message: fmt.Sprintf("Klipspringer for issue %s is unobservable at %s: %s", session.Issue, session.Step, reason),
-				reason:  reason,
+				message: message, reason: reason,
 			})
+			m.remember(state, "unobservable", now, "", message)
 		}
 	}
-	state.lastVerdict = verdict
+	m.setVerdict(state, verdict)
 }
 
 // wake issues the configured text and records the outcome. A refusal is a
 // record, not a retry storm: the cooldown is consumed either way.
-func (m *Monitor) wake(ctx context.Context, leaf string, session SessionRow, live *LivenessRow, supervision *SupervisionRow, idle time.Duration, lastProgress string, pid int) {
+func (m *Monitor) wake(ctx context.Context, leaf string, session SessionRow, live *LivenessRow, supervision *SupervisionRow, idle time.Duration, lastProgress string, pid int) (string, string, string) {
 	text := m.cfg.WakeText(session.Step, idle)
 	input := recordInput{
 		session: session, live: live, supervision: supervision, pid: pid,
@@ -210,11 +359,11 @@ func (m *Monitor) wake(ctx context.Context, leaf string, session SessionRow, liv
 		input.reason = "no readyFile recorded in @session"
 		input.message = stuckMessage(session, idle, "wake refused: "+input.reason)
 		m.record(leaf, input)
-		return
+		return input.action, input.outcome, input.message
 	}
 	output, err := m.cfg.Steer.Steer(ctx, session.ReadyFile, text)
 	if ctx.Err() != nil {
-		return
+		return "", "", ""
 	}
 	if err != nil {
 		input.action = "wake-refused"
@@ -222,12 +371,13 @@ func (m *Monitor) wake(ctx context.Context, leaf string, session SessionRow, liv
 		input.reason = failureDetail(err, output)
 		input.message = stuckMessage(session, idle, "wake refused: "+input.reason)
 		m.record(leaf, input)
-		return
+		return input.action, input.outcome, input.message
 	}
 	input.action = "wake-issued"
 	input.outcome = "issued"
 	input.message = stuckMessage(session, idle, "issued wake")
 	m.record(leaf, input)
+	return input.action, input.outcome, input.message
 }
 
 type recordInput struct {
@@ -268,7 +418,8 @@ func (m *Monitor) record(leaf string, input recordInput) {
 		Action: input.action, Verdict: string(input.verdict),
 		IdleMs: input.idle.Milliseconds(), LastProgressAt: input.lastProgress,
 		TargetRun: targetRun, TargetHost: targetHost, TargetPID: input.pid, TargetSessionID: sessionID,
-		Outcome: input.outcome, Message: input.message, WakeText: input.wakeText,
+		ReadyFile: input.session.ReadyFile,
+		Outcome:   input.outcome, Message: input.message, WakeText: input.wakeText,
 		Reason: input.reason, Source: "@liveness+@supervision",
 	}
 	if err := m.cfg.Registry.Append(leaf, row); err != nil {
@@ -287,6 +438,8 @@ func (m *Monitor) restore(leaf, instance string, state *instanceState) {
 	if !ok {
 		return
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	switch row.Action {
 	case "wake-issued", "wake-refused":
 		state.lastVerdict = Stalled
@@ -302,8 +455,128 @@ func (m *Monitor) restore(leaf, instance string, state *instanceState) {
 	}
 }
 
+func (m *Monitor) stateFor(key string) (*instanceState, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	state := m.states[key]
+	if state == nil {
+		state = &instanceState{}
+		m.states[key] = state
+		return state, true
+	}
+	return state, false
+}
+
+func (m *Monitor) verdictAndWake(state *instanceState) (Verdict, time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return state.lastVerdict, state.lastWake
+}
+
+func (m *Monitor) updateState(state *instanceState, leaf string, session SessionRow, live *LivenessRow, supervision *SupervisionRow, verdict Verdict, idle time.Duration, lastProgress string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	state.liveKey = session.LiveKey
+	state.leaf = leaf
+	state.session = session
+	state.verdict = verdict
+	state.idle = idle
+	state.lastProgressAt = lastProgress
+	state.livenessTS = ""
+	state.supervisionTS = ""
+	state.targetRun, state.targetHost, state.targetPID = session.Run, session.Host, session.PID
+	state.targetSessionID = ""
+	if live != nil {
+		state.livenessTS = live.TS
+		if live.PID > 0 {
+			state.targetPID = live.PID
+		}
+		state.targetSessionID = live.SessionID
+	}
+	if supervision != nil {
+		state.supervisionTS = supervision.TS
+		if supervision.Run != "" {
+			state.targetRun = supervision.Run
+		}
+		if supervision.Host != "" {
+			state.targetHost = supervision.Host
+		}
+		if state.targetPID == 0 {
+			state.targetPID = supervision.PID
+		}
+	}
+}
+
+func (m *Monitor) setVerdict(state *instanceState, verdict Verdict) {
+	m.mu.Lock()
+	state.lastVerdict = verdict
+	m.mu.Unlock()
+}
+
+func (m *Monitor) setWake(state *instanceState, at time.Time) {
+	m.mu.Lock()
+	state.lastWake = at
+	m.mu.Unlock()
+}
+
+func (m *Monitor) remember(state *instanceState, action string, at time.Time, outcome, message string) {
+	m.mu.Lock()
+	state.lastAction = action
+	state.actionAt = at
+	state.outcome = outcome
+	state.message = message
+	m.mu.Unlock()
+}
+
+func (m *Monitor) setScanError(err error) {
+	m.mu.Lock()
+	m.lastScanError = err.Error()
+	m.mu.Unlock()
+}
+
+func (m *Monitor) finishScan(seen map[string]bool, now time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lastScan = now
+	m.lastScanError = ""
+	for key := range m.states {
+		if !seen[key] {
+			delete(m.states, key)
+		}
+	}
+	for readyFile, until := range m.suppressed {
+		if !now.Before(until) {
+			delete(m.suppressed, readyFile)
+		}
+	}
+}
+
+func (m *Monitor) isSuppressed(readyFile string, now time.Time) bool {
+	if strings.TrimSpace(readyFile) == "" {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	until, ok := m.suppressed[readyFile]
+	if !ok {
+		return false
+	}
+	if !now.Before(until) {
+		delete(m.suppressed, readyFile)
+		return false
+	}
+	return true
+}
+
 func (m *Monitor) now() time.Time {
 	return m.cfg.Clock()
+}
+
+func instantOrEmpty(at time.Time) string {
+	if at.IsZero() {
+		return ""
+	}
+	return formatInstant(at)
 }
 
 // assess is the one health rule. The liveness verdict is authoritative for

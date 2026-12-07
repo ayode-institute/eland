@@ -93,6 +93,7 @@ type InterventionRow struct {
 	TargetRun       string `json:"targetRun,omitempty"`
 	TargetHost      string `json:"targetHost,omitempty"`
 	TargetPID       int    `json:"targetPid,omitempty"`
+	ReadyFile       string `json:"readyFile,omitempty"`
 	TargetSessionID string `json:"targetSessionId,omitempty"`
 	Outcome         string `json:"outcome,omitempty"`
 	Message         string `json:"message,omitempty"`
@@ -100,6 +101,9 @@ type InterventionRow struct {
 	Reason          string `json:"reason,omitempty"`
 	Source          string `json:"source,omitempty"`
 }
+
+// Version is the Eland release reported by the MCP handshake and list_state.
+const Version = "0.2.0"
 
 // formatInstant is the fleet's row timestamp form.
 func formatInstant(at time.Time) string {

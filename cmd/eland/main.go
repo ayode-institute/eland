@@ -6,8 +6,8 @@
 
 // Command eland supervises the Klipspringer instances that currently hold a
 // Sassaby live claim. It reads only <sassaby-root>/_live and the leaves those
-// links name; it wakes a stalled instance through `klipspringer steer` and
-// records every action in <leaf>/@interventions.
+// links name; it wakes a stalled instance through `klipspringer steer`, records
+// every action in <leaf>/@interventions, and serves the same state over MCP.
 package main
 
 import (
@@ -15,6 +15,8 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -31,11 +33,14 @@ func main() {
 
 func run() int {
 	root := flag.String("sassaby-root", "", "Sassaby mount root containing _live (required)")
+	listen := flag.String("listen", "127.0.0.1:18090", "loopback address for the MCP HTTP server; empty disables MCP")
 	interval := flag.Duration("interval", 30*time.Second, "how often to scan _live")
 	staleAfter := flag.Duration("stale-after", 40*time.Second, "age after which a liveness or supervision row is unobservable")
 	cooldown := flag.Duration("wake-cooldown", 10*time.Minute, "minimum interval between wakes for one stuck instance")
 	commandTimeout := flag.Duration("command-timeout", 15*time.Second, "timeout for one klipspringer steer")
-	klipspringer := flag.String("klipspringer", "klipspringer", "klipspringer executable used for steer")
+	startTimeout := flag.Duration("start-timeout", 30*time.Second, "how long start_instance waits for the ready file")
+	stopTimeout := flag.Duration("stop-timeout", 30*time.Second, "how long stop_instances waits after SIGINT")
+	klipspringer := flag.String("klipspringer", "klipspringer", "klipspringer executable used for steer and run")
 	wakeText := flag.String("wake-text", "", "literal wake text; empty uses the built-in progress prompt")
 	once := flag.Bool("once", false, "scan once and exit")
 	flag.CommandLine.SetOutput(os.Stderr)
@@ -52,6 +57,12 @@ func run() int {
 	if !filepath.IsAbs(*root) || filepath.Clean(*root) != *root {
 		log.Printf("eland: --sassaby-root %q must be a clean absolute path", *root)
 		return 2
+	}
+	if *listen != "" {
+		if err := loopbackAddress(*listen); err != nil {
+			log.Printf("eland: --listen %q: %v", *listen, err)
+			return 2
+		}
 	}
 
 	host, _ := os.Hostname()
@@ -86,9 +97,70 @@ func run() int {
 		}
 		return 0
 	}
-	if err := monitor.Run(ctx); err != nil {
-		log.Printf("eland: %v", err)
+
+	controller := eland.NewController(monitor, eland.SassabyRegistry{}, *klipspringer,
+		*startTimeout, *stopTimeout, host, cfg.Run, log.Default())
+
+	var server *http.Server
+	serverErr := make(chan error, 1)
+	if *listen != "" {
+		listener, listenErr := net.Listen("tcp", *listen)
+		if listenErr != nil {
+			log.Printf("eland: listen %q: %v", *listen, listenErr)
+			return 2
+		}
+		server = &http.Server{
+			Handler:           eland.NewMCPHandler(controller),
+			ReadHeaderTimeout: 15 * time.Second,
+		}
+		go func() {
+			if serveErr := server.Serve(listener); serveErr != nil && serveErr != http.ErrServerClosed {
+				serverErr <- serveErr
+				stop()
+			}
+		}()
+		log.Printf("eland: mcp listening on http://%s/mcp", listener.Addr())
+	}
+
+	runErr := monitor.Run(ctx)
+	if server != nil {
+		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_ = server.Shutdown(shutdown)
+		cancel()
+	}
+	select {
+	case serveErr := <-serverErr:
+		log.Printf("eland: mcp: %v", serveErr)
+		return 1
+	default:
+	}
+	if runErr != nil {
+		log.Printf("eland: %v", runErr)
 		return 1
 	}
 	return 0
+}
+
+// loopbackAddress refuses a listener that would accept non-local MCP clients.
+// The server has no authentication and can start or stop Klipspringer, so a
+// non-loopback bind is a host-wide command surface, not a convenience.
+func loopbackAddress(address string) error {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	if host == "" {
+		return fmt.Errorf("a loopback host is required")
+	}
+	if port == "" {
+		return fmt.Errorf("a port is required")
+	}
+	if host == "localhost" {
+		return nil
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("%q is not a loopback address", host)
+	}
+	return nil
 }

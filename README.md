@@ -121,18 +121,72 @@ fallback and no record segments.
 - `outcome` is `issued` or `refused` for wake actions.
 - Only actions and transitions are logged; a healthy instance produces no row.
 
+## MCP server
+
+The monitor runs in the same process as a loopback MCP server:
+
+```text
+POST http://127.0.0.1:18090/mcp
+```
+
+It speaks MCP protocol `2025-06-18` over HTTP JSON-RPC, with `initialize`,
+`notifications/initialized`, `ping`, `tools/list` and `tools/call`. The listener
+binds loopback only; there is no authentication, matching the dispatcher's local
+MCP surface. `--listen ""` disables MCP and leaves the monitor-only process.
+
+`GET /` returns a small index naming the server, version, endpoint and Sassaby
+root.
+
+### Tools
+
+| Tool | Arguments | Result |
+|---|---|---|
+| `list_state` | none | Full monitor state: daemon configuration, last scan, every active or managed instance, verdict, idle time, last action, wake cooldown |
+| `list_instances` | none | Lightweight running list: `live_key`, issue, step, instance, agent, pid, verdict, leaf, ready file, managed flag. `pid` is the Klipspringer supervisor; `agentPid` is the OpenCode process. |
+| `start_instance` | `run_config`, optional `log_path` | Starts one Klipspringer run from an absolute version 1 run-config envelope and waits for readiness |
+| `stop_instances` | `live_keys`, `instances`, or `all`; optional `force` | SIGINT to each Klipspringer supervisor, then optional SIGKILL after the stop timeout |
+
+`start_instance` validates only what Eland depends on:
+
+- `run_config` is a regular absolute file;
+- the envelope is version 1 with `options` and `parameters` objects;
+- `sassaby-root` equals Eland's root;
+- `registry-leaf`, `issue-ref`, `step` and `ready-file` are present;
+- `registry-leaf` is inside the Sassaby root and `issue-ref` is canonical.
+
+It removes a stale ready file, starts the fixed `--klipspringer` binary with
+`run --run-config`, and waits up to `--start-timeout` for the ready document. On
+success it returns the pid, ready file, leaf, issue, step, instance/agent when
+known, log path and start time. The child is not tied to the MCP request; it
+keeps running if Eland exits.
+
+`stop_instances` resolves each target through its `@session` ready row to the
+ready file, reads the Klipspringer supervisor pid from it, verifies the pid's
+command line is a Klipspringer `run`, and sends SIGINT. A successful stop appends
+`stop-issued` and `stop-succeeded`; a failure appends `stop-failed`. The instance
+is suppressed from the monitor until the stop timeout, so it cannot be woken
+while it is shutting down. `force` sends SIGKILL only after SIGINT has failed to
+stop it within `--stop-timeout`.
+
+Start and stop actions are appended to the same `@interventions` collection as
+automatic wakes, with `source: "mcp"`. On wake rows `targetPid` is the observed
+agent; on start/stop rows it is the Klipspringer supervisor.
+
 ## Flags
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--sassaby-root` | required | Sassaby mount root containing `_live` |
+| `--listen` | `127.0.0.1:18090` | MCP HTTP listener; empty disables MCP |
 | `--interval` | `30s` | scan cadence |
 | `--stale-after` | `40s` | age after which a liveness/supervision row is unobservable |
 | `--wake-cooldown` | `10m` | minimum interval between wakes for one stuck instance |
 | `--command-timeout` | `15s` | timeout for one `klipspringer steer` |
 | `--klipspringer` | `klipspringer` | Klipspringer executable |
 | `--wake-text` | built-in prompt | literal wake text |
-| `--once` | `false` | scan once and exit |
+| `--start-timeout` | `30s` | how long `start_instance` waits for the ready file |
+| `--stop-timeout` | `30s` | how long `stop_instances` waits after SIGINT |
+| `--once` | `false` | scan once and exit; does not serve MCP |
 
 ## Build and check
 
@@ -145,6 +199,10 @@ make build     # bin/eland
 
 - An instance with no `readyFile` in `@session` is logged as `wake-refused`; it
   cannot be steered from the registry alone.
+- `start_instance` accepts only a run-config envelope, not individual
+  issue/leaf/step arguments. The envelope must be a version 1 document with the
+  agent-log fields (`registry-leaf`, `issue-ref`, `step`, `ready-file`). The old
+  envelopes frozen before those fields existed cannot be started.
 - A stale `@supervision` row is not evidence of death; Eland falls back to a
   fresh `@liveness` verdict and otherwise reports unobservable.
 - Eland does not remove stale `_live` links; Blesbok owns the claim.

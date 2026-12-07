@@ -218,3 +218,28 @@ func fresh(now time.Time, raw string, staleAfter time.Duration) bool {
 func within(root, path string) bool {
 	return path == root || strings.HasPrefix(path, strings.TrimSuffix(root, string(filepath.Separator))+string(filepath.Separator))
 }
+
+// readSessionByReadyFile finds the ready row whose control handle is the given
+// ready file. Start uses it after readiness to learn the instance and agent that
+// were assigned to the envelope.
+func readSessionByReadyFile(leaf, readyFile string) (SessionRow, bool) {
+	lines := tailLines(filepath.Join(leaf, "@session"), sessionWindow)
+	for index := len(lines) - 1; index >= 0; index-- {
+		var probe struct {
+			Kind      string `json:"kind"`
+			ReadyFile string `json:"readyFile"`
+		}
+		if json.Unmarshal([]byte(lines[index]), &probe) != nil {
+			continue
+		}
+		if probe.Kind != "ready" || probe.ReadyFile != readyFile {
+			continue
+		}
+		var row SessionRow
+		if json.Unmarshal([]byte(lines[index]), &row) != nil || row.Instance == "" {
+			continue
+		}
+		return row, true
+	}
+	return SessionRow{}, false
+}
