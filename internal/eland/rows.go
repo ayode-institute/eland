@@ -1,0 +1,107 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+package eland
+
+import "time"
+
+// Verdict is what Eland concludes from one instance's records. It is not a
+// replacement for @liveness.verdict: it says how Eland read that verdict and the
+// independent process record together.
+type Verdict string
+
+const (
+	Healthy      Verdict = "healthy"
+	Stalled      Verdict = "stalled"
+	Dead         Verdict = "dead"
+	Unobservable Verdict = "unobservable"
+)
+
+// SessionRow is the part of a Klipspringer/Blesbok @session row Eland needs.
+// The ready row is the one that carries readyFile; bound and stop rows do not.
+type SessionRow struct {
+	V         int    `json:"v"`
+	TS        string `json:"ts"`
+	Issue     string `json:"issue"`
+	Run       string `json:"run"`
+	Host      string `json:"host"`
+	Step      string `json:"step"`
+	Instance  string `json:"instance"`
+	Agent     string `json:"agent"`
+	Kind      string `json:"kind"`
+	PID       int    `json:"pid,omitempty"`
+	Leaf      string `json:"leaf"`
+	ReadyFile string `json:"readyFile,omitempty"`
+	LiveKey   string `json:"liveKey,omitempty"`
+	LiveLink  bool   `json:"liveLink"`
+}
+
+// LivenessRow is the progress verdict Blesbok publishes every ten seconds.
+type LivenessRow struct {
+	V              int    `json:"v"`
+	TS             string `json:"ts"`
+	Issue          string `json:"issue"`
+	Run            string `json:"run"`
+	Host           string `json:"host"`
+	Step           string `json:"step"`
+	Instance       string `json:"instance"`
+	Agent          string `json:"agent"`
+	PID            int    `json:"pid,omitempty"`
+	SessionID      string `json:"sessionId,omitempty"`
+	State          string `json:"state"`
+	Verdict        string `json:"verdict"`
+	ProgressSeq    uint64 `json:"progressSeq"`
+	LastProgressAt string `json:"lastProgressAt"`
+	IdleMs         int64  `json:"idleMs"`
+	LogFailures    int64  `json:"logFailures"`
+}
+
+// SupervisionRow is Klipspringer's independent process-table observation.
+type SupervisionRow struct {
+	V                int    `json:"v"`
+	TS               string `json:"ts"`
+	Issue            string `json:"issue"`
+	Run              string `json:"run"`
+	Host             string `json:"host"`
+	Step             string `json:"step"`
+	Instance         string `json:"instance"`
+	Agent            string `json:"agent"`
+	PID              int    `json:"pid"`
+	Alive            bool   `json:"alive"`
+	LastJournalSeq   int64  `json:"lastJournalSeq"`
+	LastJournalAgeMs int64  `json:"lastJournalAgeMs"`
+}
+
+// InterventionRow is one Eland action, appended to <leaf>/@interventions.
+// Action is what Eland did or observed; Outcome is how the wake ended.
+type InterventionRow struct {
+	V               int    `json:"v"`
+	TS              string `json:"ts"`
+	Issue           string `json:"issue"`
+	Run             string `json:"run"`
+	Host            string `json:"host"`
+	Step            string `json:"step"`
+	Instance        string `json:"instance"`
+	Agent           string `json:"agent"`
+	Action          string `json:"action"`
+	Verdict         string `json:"verdict,omitempty"`
+	IdleMs          int64  `json:"idleMs,omitempty"`
+	LastProgressAt  string `json:"lastProgressAt,omitempty"`
+	TargetRun       string `json:"targetRun,omitempty"`
+	TargetHost      string `json:"targetHost,omitempty"`
+	TargetPID       int    `json:"targetPid,omitempty"`
+	TargetSessionID string `json:"targetSessionId,omitempty"`
+	Outcome         string `json:"outcome,omitempty"`
+	Message         string `json:"message,omitempty"`
+	WakeText        string `json:"wakeText,omitempty"`
+	Reason          string `json:"reason,omitempty"`
+	Source          string `json:"source,omitempty"`
+}
+
+// formatInstant is the fleet's row timestamp form.
+func formatInstant(at time.Time) string {
+	return at.UTC().Format(time.RFC3339Nano)
+}
