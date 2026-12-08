@@ -93,6 +93,7 @@ func (server *mcpHandler) index(responseWriter http.ResponseWriter, request *htt
 		"endpoint":    "/mcp",
 		"transport":   "http",
 		"sassabyRoot": server.controller.monitor.cfg.Root,
+		"storageRoot": server.controller.monitor.cfg.StorageRoot,
 	})
 }
 
@@ -151,6 +152,7 @@ func (server *mcpHandler) dispatch(ctx context.Context, request jsonRPCRequest) 
 				"serverInfo": map[string]any{
 					"name": "eland", "version": Version,
 					"sassabyRoot": server.controller.monitor.cfg.Root,
+					"storageRoot": server.controller.monitor.cfg.StorageRoot,
 				},
 			},
 		}, http.StatusOK, true

@@ -20,23 +20,37 @@ const (
 	Unobservable Verdict = "unobservable"
 )
 
+// SessionStorage is the storage-v2 reference a ready @session row adds. Old
+// leaves have no storage block; Eland then derives the state directory from
+// --storage-root and the issue.
+type SessionStorage struct {
+	Root        string `json:"root,omitempty"`
+	IssueDir    string `json:"issueDir,omitempty"`
+	RunDir      string `json:"runDir,omitempty"`
+	LogDir      string `json:"logDir,omitempty"`
+	PlansDir    string `json:"plansDir,omitempty"`
+	EvidenceDir string `json:"evidenceDir,omitempty"`
+	StateDir    string `json:"stateDir,omitempty"`
+}
+
 // SessionRow is the part of a Klipspringer/Blesbok @session row Eland needs.
 // The ready row is the one that carries readyFile; bound and stop rows do not.
 type SessionRow struct {
-	V         int    `json:"v"`
-	TS        string `json:"ts"`
-	Issue     string `json:"issue"`
-	Run       string `json:"run"`
-	Host      string `json:"host"`
-	Step      string `json:"step"`
-	Instance  string `json:"instance"`
-	Agent     string `json:"agent"`
-	Kind      string `json:"kind"`
-	PID       int    `json:"pid,omitempty"`
-	Leaf      string `json:"leaf"`
-	ReadyFile string `json:"readyFile,omitempty"`
-	LiveKey   string `json:"liveKey,omitempty"`
-	LiveLink  bool   `json:"liveLink"`
+	V         int             `json:"v"`
+	TS        string          `json:"ts"`
+	Issue     string          `json:"issue"`
+	Run       string          `json:"run"`
+	Host      string          `json:"host"`
+	Step      string          `json:"step"`
+	Instance  string          `json:"instance"`
+	Agent     string          `json:"agent"`
+	Kind      string          `json:"kind"`
+	PID       int             `json:"pid,omitempty"`
+	Leaf      string          `json:"leaf"`
+	ReadyFile string          `json:"readyFile,omitempty"`
+	LiveKey   string          `json:"liveKey,omitempty"`
+	LiveLink  bool            `json:"liveLink"`
+	Storage   *SessionStorage `json:"storage,omitempty"`
 }
 
 // ModelRef is the resolved provider/model/effort on a liveness row.
@@ -111,7 +125,7 @@ type InterventionRow struct {
 }
 
 // Version is the Eland release reported by the MCP handshake and list_state.
-const Version = "0.4.0"
+const Version = "0.5.0"
 
 // formatInstant is the fleet's row timestamp form.
 func formatInstant(at time.Time) string {

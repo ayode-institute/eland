@@ -84,7 +84,12 @@ func toolCall(t *testing.T, endpoint, name string, arguments any) rawToolResult 
 
 func testController(t *testing.T, root string, now *time.Time, steer Steerer, registry Registry, stopTimeout time.Duration) *Controller {
 	t.Helper()
-	monitor := newMonitor(t, root, now, steer, registry, time.Hour)
+	return testControllerWithStorage(t, root, "", now, steer, registry, stopTimeout)
+}
+
+func testControllerWithStorage(t *testing.T, root, storageRoot string, now *time.Time, steer Steerer, registry Registry, stopTimeout time.Duration) *Controller {
+	t.Helper()
+	monitor := newMonitorWithStorage(t, root, storageRoot, now, steer, registry, time.Hour)
 	return NewController(monitor, registry, "eland-host", "eland/run", stopTimeout, nil)
 }
 
@@ -195,13 +200,15 @@ func TestMCPInitializeListsToolsAndRejectsBadRequests(t *testing.T) {
 func TestMCPListStateAndInstances(t *testing.T) {
 	root, live := newRoot(t)
 	leaf := makeLeaf(t, root, "project", "01", "project-00000001")
+	storageRoot := t.TempDir()
+	stateDir := filepath.Join(storageRoot, "project", "1", "state")
 	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 	writeRow(t, filepath.Join(leaf, "@session"), sessionRow(leaf, "project-00000001", "instance-1", "planning-3", "owner/project#1", "/state/ready.json", now))
-	writeRow(t, filepath.Join(leaf, "@liveness"), livenessRow("instance-1", "stalled", 21*time.Minute, now))
-	writeRow(t, filepath.Join(leaf, "@supervision"), supervisionRow("instance-1", true, now))
+	writeLocalRow(t, stateDir, "liveness.json", livenessRow("instance-1", "stalled", 21*time.Minute, now))
+	writeLocalRow(t, stateDir, "supervision.json", supervisionRow("instance-1", true, now))
 	link(t, live, "project-00000001", leaf)
 
-	controller := testController(t, root, &now, &fakeSteer{}, &fakeRegistry{}, time.Second)
+	controller := testControllerWithStorage(t, root, storageRoot, &now, &fakeSteer{}, &fakeRegistry{}, time.Second)
 	if err := controller.monitor.Scan(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -216,8 +223,24 @@ func TestMCPListStateAndInstances(t *testing.T) {
 	if err := json.Unmarshal(result.StructuredContent, &state); err != nil {
 		t.Fatal(err)
 	}
-	if len(state.Instances) != 1 || state.Instances[0].LiveKey != "project-00000001" || state.Instances[0].Verdict != "stalled" {
+	if len(state.Instances) != 1 || state.Instances[0].LiveKey != "project-00000001" ||
+		state.Instances[0].Verdict != "stalled" || state.Instances[0].StateSource != "local" ||
+		state.Instances[0].StateDir != stateDir {
 		t.Fatalf("state = %+v", state)
+	}
+	stateText := result.Content[0].Text
+	for _, want := range []string{
+		"storage root: " + storageRoot,
+		"issue: owner/project#1",
+		"step: planning-3",
+		"verdict: stalled (thinking)",
+		"klipspringer: pid 4242",
+		"opencode: pid 4242 (session ses_fixture)",
+		"state: local (" + stateDir + ")",
+	} {
+		if !strings.Contains(stateText, want) {
+			t.Fatalf("list_state text lacks %q:\n%s", want, stateText)
+		}
 	}
 
 	result = toolCall(t, server.URL, "list_instances", map[string]any{})
@@ -237,6 +260,7 @@ func TestMCPListStateAndInstances(t *testing.T) {
 		"verdict: stalled (thinking)",
 		"klipspringer: pid 4242",
 		"opencode: pid 4242 (session ses_fixture)",
+		"state: local (" + stateDir + ")",
 	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("list_instances text lacks %q:\n%s", want, text)

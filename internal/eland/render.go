@@ -44,6 +44,14 @@ func renderInstances(instances []InstanceState) string {
 		}
 		out.WriteString("\n")
 		fmt.Fprintf(&out, "idle: %s\n", durationText(time.Duration(instance.IdleMs)*time.Millisecond))
+		if instance.StateSource != "" || instance.StateDir != "" {
+			source := valueOr(instance.StateSource, "unknown")
+			if instance.StateDir != "" {
+				fmt.Fprintf(&out, "state: %s (%s)\n", source, instance.StateDir)
+			} else {
+				fmt.Fprintf(&out, "state: %s\n", source)
+			}
+		}
 		if instance.LastProgress != "" {
 			fmt.Fprintf(&out, "last progress: %s\n", instance.LastProgress)
 		}
@@ -115,6 +123,7 @@ func renderState(state StateSnapshot) string {
 	var out strings.Builder
 	fmt.Fprintf(&out, "Eland %s\n", state.Version)
 	fmt.Fprintf(&out, "sassaby root: %s\n", state.SassabyRoot)
+	fmt.Fprintf(&out, "storage root: %s\n", valueOr(state.StorageRoot, "(not configured)"))
 	fmt.Fprintf(&out, "scan: %s; stale after: %s; wake cooldown: %s\n",
 		durationText(time.Duration(state.IntervalMs)*time.Millisecond),
 		durationText(time.Duration(state.StaleAfterMs)*time.Millisecond),

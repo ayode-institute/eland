@@ -19,19 +19,21 @@ import (
 )
 
 // Config is the complete Eland configuration. There is deliberately no run-tree
-// or ready-file discovery: the Sassaby root is the only input.
+// or ready-file discovery: the Sassaby root and the optional storage root are the
+// only inputs.
 type Config struct {
-	Root       string
-	Interval   time.Duration
-	StaleAfter time.Duration
-	Cooldown   time.Duration
-	Steer      Steerer
-	Registry   Registry
-	Clock      func() time.Time
-	Host       string
-	Run        string
-	WakeText   func(step string, idle time.Duration) string
-	Logger     *log.Logger
+	Root        string
+	StorageRoot string
+	Interval    time.Duration
+	StaleAfter  time.Duration
+	Cooldown    time.Duration
+	Steer       Steerer
+	Registry    Registry
+	Clock       func() time.Time
+	Host        string
+	Run         string
+	WakeText    func(step string, idle time.Duration) string
+	Logger      *log.Logger
 }
 
 type instanceState struct {
@@ -51,6 +53,8 @@ type instanceState struct {
 	lastProgressAt  string
 	livenessTS      string
 	supervisionTS   string
+	stateDir        string
+	stateSource     string
 	targetRun       string
 	targetHost      string
 	targetPID       int
@@ -81,6 +85,8 @@ type InstanceState struct {
 	LastProgress  string    `json:"lastProgressAt,omitempty"`
 	LivenessTS    string    `json:"livenessTs,omitempty"`
 	Supervision   string    `json:"supervisionTs,omitempty"`
+	StateDir      string    `json:"stateDir,omitempty"`
+	StateSource   string    `json:"stateSource,omitempty"`
 	LastAction    string    `json:"lastAction,omitempty"`
 	LastActionAt  string    `json:"lastActionAt,omitempty"`
 	LastOutcome   string    `json:"lastOutcome,omitempty"`
@@ -92,6 +98,7 @@ type InstanceState struct {
 type StateSnapshot struct {
 	Version        string          `json:"version"`
 	SassabyRoot    string          `json:"sassabyRoot"`
+	StorageRoot    string          `json:"storageRoot,omitempty"`
 	IntervalMs     int64           `json:"intervalMs"`
 	StaleAfterMs   int64           `json:"staleAfterMs"`
 	WakeCooldownMs int64           `json:"wakeCooldownMs"`
@@ -124,6 +131,11 @@ func New(cfg Config) (*Monitor, error) {
 	info, err := os.Stat(cfg.Root)
 	if err != nil || !info.IsDir() {
 		return nil, fmt.Errorf("sassaby root %q is not a readable directory", cfg.Root)
+	}
+	if cfg.StorageRoot != "" {
+		if !filepath.IsAbs(cfg.StorageRoot) || filepath.Clean(cfg.StorageRoot) != cfg.StorageRoot {
+			return nil, fmt.Errorf("storage root must be a clean absolute path")
+		}
 	}
 	if cfg.Interval <= 0 {
 		return nil, fmt.Errorf("interval must be greater than zero")
@@ -208,10 +220,12 @@ func (m *Monitor) Scan(ctx context.Context) error {
 		if m.isSuppressed(session.ReadyFile, now) {
 			continue
 		}
-		live, _ := readLiveness(link.Leaf, session.Instance)
-		supervision, _ := readSupervision(link.Leaf, session.Instance)
+		stateDir := resolveStateDir(session, m.cfg.StorageRoot)
+		live, liveOrigin := readLivenessSnapshot(link.Leaf, stateDir, session.Instance)
+		supervision, supervisionOrigin := readSupervisionSnapshot(link.Leaf, stateDir, session.Instance)
 		verdict, reason := assess(now, live, supervision, m.cfg.StaleAfter)
-		m.handle(ctx, key, link.Leaf, session, live, supervision, verdict, reason)
+		source := combineStateSource(liveOrigin, supervisionOrigin)
+		m.handle(ctx, key, link.Leaf, stateDir, source, session, live, supervision, verdict, reason)
 	}
 	m.finishScan(seen, now)
 	return nil
@@ -236,6 +250,7 @@ func (m *Monitor) Snapshot() StateSnapshot {
 	snapshot := StateSnapshot{
 		Version:        Version,
 		SassabyRoot:    m.cfg.Root,
+		StorageRoot:    m.cfg.StorageRoot,
 		IntervalMs:     m.cfg.Interval.Milliseconds(),
 		StaleAfterMs:   m.cfg.StaleAfter.Milliseconds(),
 		WakeCooldownMs: m.cfg.Cooldown.Milliseconds(),
@@ -275,6 +290,7 @@ func (m *Monitor) snapshotInstance(state *instanceState, now time.Time) Instance
 		State: state.state, SessionID: state.sessionID, Model: state.model,
 		Verdict: string(state.verdict), IdleMs: state.idle.Milliseconds(),
 		LastProgress: state.lastProgressAt, LivenessTS: state.livenessTS, Supervision: state.supervisionTS,
+		StateDir: state.stateDir, StateSource: state.stateSource,
 		LastAction: state.lastAction, LastActionAt: instantOrEmpty(state.actionAt),
 		LastOutcome: state.outcome, LastMessage: state.message,
 	}
@@ -288,7 +304,7 @@ func (m *Monitor) snapshotInstance(state *instanceState, now time.Time) Instance
 }
 
 // handle turns one verdict into at most one action or transition record.
-func (m *Monitor) handle(ctx context.Context, key, leaf string, session SessionRow, live *LivenessRow, supervision *SupervisionRow, verdict Verdict, reason string) {
+func (m *Monitor) handle(ctx context.Context, key, leaf, stateDir, stateSource string, session SessionRow, live *LivenessRow, supervision *SupervisionRow, verdict Verdict, reason string) {
 	state, created := m.stateFor(key)
 	if created {
 		m.restore(leaf, session.Instance, state)
@@ -307,7 +323,7 @@ func (m *Monitor) handle(ctx context.Context, key, leaf string, session SessionR
 	} else if supervision != nil && supervision.PID > 0 {
 		pid = supervision.PID
 	}
-	m.updateState(state, leaf, session, live, supervision, verdict, idle, lastProgress)
+	m.updateState(state, leaf, stateDir, stateSource, session, live, supervision, verdict, idle, lastProgress)
 	switch verdict {
 	case Healthy:
 		if lastVerdict == Stalled || lastVerdict == Unobservable {
@@ -480,7 +496,7 @@ func (m *Monitor) verdictAndWake(state *instanceState) (Verdict, time.Time) {
 	return state.lastVerdict, state.lastWake
 }
 
-func (m *Monitor) updateState(state *instanceState, leaf string, session SessionRow, live *LivenessRow, supervision *SupervisionRow, verdict Verdict, idle time.Duration, lastProgress string) {
+func (m *Monitor) updateState(state *instanceState, leaf, stateDir, stateSource string, session SessionRow, live *LivenessRow, supervision *SupervisionRow, verdict Verdict, idle time.Duration, lastProgress string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	state.liveKey = session.LiveKey
@@ -494,6 +510,8 @@ func (m *Monitor) updateState(state *instanceState, leaf string, session Session
 	state.lastProgressAt = lastProgress
 	state.livenessTS = ""
 	state.supervisionTS = ""
+	state.stateDir = stateDir
+	state.stateSource = stateSource
 	state.targetRun, state.targetHost, state.targetPID = session.Run, session.Host, session.PID
 	state.targetSessionID = ""
 	if live != nil {
@@ -603,10 +621,10 @@ func assess(now time.Time, live *LivenessRow, supervision *SupervisionRow, stale
 		return Dead, "the supervisor reports the process is not alive"
 	}
 	if live == nil {
-		return Unobservable, "no @liveness row for the instance"
+		return Unobservable, "no liveness record for the instance"
 	}
 	if !fresh(now, live.TS, staleAfter) {
-		return Unobservable, "the @liveness row is stale"
+		return Unobservable, "the liveness record is stale"
 	}
 	switch live.Verdict {
 	case "working":
