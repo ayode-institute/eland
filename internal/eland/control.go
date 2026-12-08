@@ -45,20 +45,6 @@ type StopResult struct {
 	Message  string `json:"message,omitempty"`
 }
 
-// InstanceSummary is the lightweight list_instances row.
-type InstanceSummary struct {
-	LiveKey  string `json:"liveKey,omitempty"`
-	Leaf     string `json:"leaf"`
-	Issue    string `json:"issue,omitempty"`
-	Step     string `json:"step,omitempty"`
-	Instance string `json:"instance,omitempty"`
-	Agent    string `json:"agent,omitempty"`
-	PID      int    `json:"pid,omitempty"`
-	AgentPID int    `json:"agentPid,omitempty"`
-	Verdict  string `json:"verdict"`
-	Ready    string `json:"readyFile,omitempty"`
-}
-
 type readyDocument struct {
 	URL       string `json:"url"`
 	SessionID string `json:"sessionID"`
@@ -103,25 +89,6 @@ func (c *Controller) State() StateSnapshot {
 		}
 	}
 	return snapshot
-}
-
-// Instances is the lightweight running Klipspringer list.
-func (c *Controller) Instances() []InstanceSummary {
-	state := c.State()
-	instances := make([]InstanceSummary, 0, len(state.Instances))
-	for _, instance := range state.Instances {
-		pid := instance.SupervisorPID
-		if pid == 0 {
-			pid = instance.TargetPID
-		}
-		instances = append(instances, InstanceSummary{
-			LiveKey: instance.LiveKey, Leaf: instance.Leaf, Issue: instance.Issue,
-			Step: instance.Step, Instance: instance.Instance, Agent: instance.Agent,
-			PID: pid, AgentPID: instance.TargetPID, Verdict: instance.Verdict,
-			Ready: instance.ReadyFile,
-		})
-	}
-	return instances
 }
 
 // Stop stops selected Klipspringer steps. Hartebeest still owns the route; a

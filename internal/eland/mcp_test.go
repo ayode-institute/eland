@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -221,13 +222,25 @@ func TestMCPListStateAndInstances(t *testing.T) {
 
 	result = toolCall(t, server.URL, "list_instances", map[string]any{})
 	var list struct {
-		Instances []InstanceSummary `json:"instances"`
+		Instances []InstanceState `json:"instances"`
 	}
 	if err := json.Unmarshal(result.StructuredContent, &list); err != nil {
 		t.Fatal(err)
 	}
 	if len(list.Instances) != 1 || list.Instances[0].Instance != "instance-1" || list.Instances[0].Verdict != "stalled" {
 		t.Fatalf("instances = %+v", list.Instances)
+	}
+	text := result.Content[0].Text
+	for _, want := range []string{
+		"issue: owner/project#1",
+		"step: planning-3",
+		"verdict: stalled (thinking)",
+		"klipspringer: pid 4242",
+		"opencode: pid 4242 (session ses_fixture)",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("list_instances text lacks %q:\n%s", want, text)
+		}
 	}
 }
 

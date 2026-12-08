@@ -39,24 +39,32 @@ type SessionRow struct {
 	LiveLink  bool   `json:"liveLink"`
 }
 
+// ModelRef is the resolved provider/model/effort on a liveness row.
+type ModelRef struct {
+	Provider string `json:"provider"`
+	Model    string `json:"model"`
+	Effort   string `json:"effort,omitempty"`
+}
+
 // LivenessRow is the progress verdict Blesbok publishes every ten seconds.
 type LivenessRow struct {
-	V              int    `json:"v"`
-	TS             string `json:"ts"`
-	Issue          string `json:"issue"`
-	Run            string `json:"run"`
-	Host           string `json:"host"`
-	Step           string `json:"step"`
-	Instance       string `json:"instance"`
-	Agent          string `json:"agent"`
-	PID            int    `json:"pid,omitempty"`
-	SessionID      string `json:"sessionId,omitempty"`
-	State          string `json:"state"`
-	Verdict        string `json:"verdict"`
-	ProgressSeq    uint64 `json:"progressSeq"`
-	LastProgressAt string `json:"lastProgressAt"`
-	IdleMs         int64  `json:"idleMs"`
-	LogFailures    int64  `json:"logFailures"`
+	V              int       `json:"v"`
+	TS             string    `json:"ts"`
+	Issue          string    `json:"issue"`
+	Run            string    `json:"run"`
+	Host           string    `json:"host"`
+	Step           string    `json:"step"`
+	Instance       string    `json:"instance"`
+	Agent          string    `json:"agent"`
+	PID            int       `json:"pid,omitempty"`
+	SessionID      string    `json:"sessionId,omitempty"`
+	State          string    `json:"state"`
+	Verdict        string    `json:"verdict"`
+	ProgressSeq    uint64    `json:"progressSeq"`
+	LastProgressAt string    `json:"lastProgressAt"`
+	Model          *ModelRef `json:"model,omitempty"`
+	IdleMs         int64     `json:"idleMs"`
+	LogFailures    int64     `json:"logFailures"`
 }
 
 // SupervisionRow is Klipspringer's independent process-table observation.
@@ -103,7 +111,7 @@ type InterventionRow struct {
 }
 
 // Version is the Eland release reported by the MCP handshake and list_state.
-const Version = "0.3.2"
+const Version = "0.4.0"
 
 // formatInstant is the fleet's row timestamp form.
 func formatInstant(at time.Time) string {

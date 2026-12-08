@@ -195,18 +195,15 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 		}
 		state := server.controller.State()
 		state.Hartebeest = server.hartebeest.State()
-		return toolResult(
-			fmt.Sprintf("%d instance(s), %d Hartebeest run(s) under %s", len(state.Instances), len(state.Hartebeest), state.SassabyRoot),
-			state,
-		), nil
+		return toolResult(renderState(state), state), nil
 	case "list_instances":
 		if err := noArguments(call.Arguments); err != nil {
 			return mcpToolResult{}, err
 		}
-		instances := server.controller.Instances()
+		state := server.controller.State()
 		return toolResult(
-			fmt.Sprintf("%d running instance(s)", len(instances)),
-			map[string]any{"instances": instances},
+			renderInstances(state.Instances),
+			map[string]any{"instances": state.Instances},
 		), nil
 	case "start_instance":
 		var arguments struct {
@@ -221,10 +218,7 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 		if err != nil {
 			return toolResultError("start_instance failed: " + err.Error()), nil
 		}
-		return toolResult(
-			fmt.Sprintf("Started Hartebeest %s for %s (pid %d)", result.Mode, result.Run+result.Route, result.PID),
-			result,
-		), nil
+		return toolResult(renderStart(result), result), nil
 	case "stop_instances":
 		var arguments struct {
 			LiveKeys  []string `json:"live_keys"`
@@ -242,17 +236,7 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 		if err != nil {
 			return mcpToolResult{}, err
 		}
-		failed := 0
-		for _, result := range results {
-			if result.Outcome != "stopped" && result.Outcome != "forced" {
-				failed++
-			}
-		}
-		summary := fmt.Sprintf("%d stop result(s)", len(results))
-		if failed > 0 {
-			summary += fmt.Sprintf(", %d failed", failed)
-		}
-		return toolResult(summary, map[string]any{"results": results}), nil
+		return toolResult(renderKlipspringerStops(results), map[string]any{"results": results}), nil
 	case "stop_runs":
 		var arguments struct {
 			Runs  []string `json:"runs"`
@@ -266,17 +250,7 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 		if err != nil {
 			return mcpToolResult{}, err
 		}
-		failed := 0
-		for _, result := range results {
-			if result.Outcome != "stopped" && result.Outcome != "forced" {
-				failed++
-			}
-		}
-		summary := fmt.Sprintf("%d Hartebeest stop result(s)", len(results))
-		if failed > 0 {
-			summary += fmt.Sprintf(", %d failed", failed)
-		}
-		return toolResult(summary, map[string]any{"results": results}), nil
+		return toolResult(renderHartebeestStops(results), map[string]any{"results": results}), nil
 	default:
 		return mcpToolResult{}, fmt.Errorf("unknown tool %q", call.Name)
 	}

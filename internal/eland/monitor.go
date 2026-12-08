@@ -45,6 +45,9 @@ type instanceState struct {
 	outcome    string
 	message    string
 
+	state           string
+	sessionID       string
+	model           *ModelRef
 	lastProgressAt  string
 	livenessTS      string
 	supervisionTS   string
@@ -59,27 +62,30 @@ type instanceState struct {
 
 // InstanceState is one instance in a monitor snapshot.
 type InstanceState struct {
-	LiveKey       string `json:"liveKey,omitempty"`
-	Leaf          string `json:"leaf"`
-	Issue         string `json:"issue"`
-	Step          string `json:"step"`
-	Instance      string `json:"instance"`
-	Agent         string `json:"agent"`
-	ReadyFile     string `json:"readyFile,omitempty"`
-	TargetRun     string `json:"targetRun,omitempty"`
-	TargetHost    string `json:"targetHost,omitempty"`
-	TargetPID     int    `json:"targetPid,omitempty"`
-	SupervisorPID int    `json:"supervisorPid,omitempty"`
-	Verdict       string `json:"verdict"`
-	IdleMs        int64  `json:"idleMs"`
-	LastProgress  string `json:"lastProgressAt,omitempty"`
-	LivenessTS    string `json:"livenessTs,omitempty"`
-	Supervision   string `json:"supervisionTs,omitempty"`
-	LastAction    string `json:"lastAction,omitempty"`
-	LastActionAt  string `json:"lastActionAt,omitempty"`
-	LastOutcome   string `json:"lastOutcome,omitempty"`
-	LastMessage   string `json:"lastMessage,omitempty"`
-	CooldownMs    int64  `json:"cooldownRemainingMs"`
+	LiveKey       string    `json:"liveKey,omitempty"`
+	Leaf          string    `json:"leaf"`
+	Issue         string    `json:"issue"`
+	Step          string    `json:"step"`
+	Instance      string    `json:"instance"`
+	Agent         string    `json:"agent"`
+	ReadyFile     string    `json:"readyFile,omitempty"`
+	TargetRun     string    `json:"targetRun,omitempty"`
+	TargetHost    string    `json:"targetHost,omitempty"`
+	TargetPID     int       `json:"targetPid,omitempty"`
+	SupervisorPID int       `json:"supervisorPid,omitempty"`
+	State         string    `json:"state,omitempty"`
+	SessionID     string    `json:"sessionId,omitempty"`
+	Model         *ModelRef `json:"model,omitempty"`
+	Verdict       string    `json:"verdict"`
+	IdleMs        int64     `json:"idleMs"`
+	LastProgress  string    `json:"lastProgressAt,omitempty"`
+	LivenessTS    string    `json:"livenessTs,omitempty"`
+	Supervision   string    `json:"supervisionTs,omitempty"`
+	LastAction    string    `json:"lastAction,omitempty"`
+	LastActionAt  string    `json:"lastActionAt,omitempty"`
+	LastOutcome   string    `json:"lastOutcome,omitempty"`
+	LastMessage   string    `json:"lastMessage,omitempty"`
+	CooldownMs    int64     `json:"cooldownRemainingMs"`
 }
 
 // StateSnapshot is the full monitor view returned by list_state.
@@ -266,6 +272,7 @@ func (m *Monitor) snapshotInstance(state *instanceState, now time.Time) Instance
 		Instance: state.session.Instance, Agent: state.session.Agent,
 		ReadyFile: state.session.ReadyFile,
 		TargetRun: state.targetRun, TargetHost: state.targetHost, TargetPID: state.targetPID,
+		State: state.state, SessionID: state.sessionID, Model: state.model,
 		Verdict: string(state.verdict), IdleMs: state.idle.Milliseconds(),
 		LastProgress: state.lastProgressAt, LivenessTS: state.livenessTS, Supervision: state.supervisionTS,
 		LastAction: state.lastAction, LastActionAt: instantOrEmpty(state.actionAt),
@@ -481,12 +488,21 @@ func (m *Monitor) updateState(state *instanceState, leaf string, session Session
 	state.session = session
 	state.verdict = verdict
 	state.idle = idle
+	state.state = ""
+	state.sessionID = ""
+	state.model = nil
 	state.lastProgressAt = lastProgress
 	state.livenessTS = ""
 	state.supervisionTS = ""
 	state.targetRun, state.targetHost, state.targetPID = session.Run, session.Host, session.PID
 	state.targetSessionID = ""
 	if live != nil {
+		state.state = live.State
+		state.sessionID = live.SessionID
+		if live.Model != nil {
+			value := *live.Model
+			state.model = &value
+		}
 		state.livenessTS = live.TS
 		if live.PID > 0 {
 			state.targetPID = live.PID
