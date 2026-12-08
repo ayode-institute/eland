@@ -80,7 +80,6 @@ type InstanceState struct {
 	LastOutcome   string `json:"lastOutcome,omitempty"`
 	LastMessage   string `json:"lastMessage,omitempty"`
 	CooldownMs    int64  `json:"cooldownRemainingMs"`
-	Managed       bool   `json:"managed"`
 }
 
 // StateSnapshot is the full monitor view returned by list_state.

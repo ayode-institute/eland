@@ -99,6 +99,11 @@ func run() int {
 		return 0
 	}
 
+	// Populate the first snapshot before the MCP listener accepts a request; the
+	// monitor ticker then continues from the same state.
+	if err := monitor.Scan(ctx); err != nil {
+		log.Printf("eland: initial scan: %v", err)
+	}
 	controller := eland.NewController(monitor, eland.SassabyRegistry{}, host, cfg.Run, *stopTimeout, log.Default())
 	hartebeestController := eland.NewHartebeestController(monitor, eland.SassabyRegistry{},
 		*hartebeest, *klipspringer, host, cfg.Run, *startGrace, *stopTimeout, log.Default())
