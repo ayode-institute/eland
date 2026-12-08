@@ -107,6 +107,11 @@ func run() int {
 	controller := eland.NewController(monitor, eland.SassabyRegistry{}, host, cfg.Run, *stopTimeout, log.Default())
 	hartebeestController := eland.NewHartebeestController(monitor, eland.SassabyRegistry{},
 		*hartebeest, *klipspringer, host, cfg.Run, *startGrace, *stopTimeout, log.Default())
+	if adopted, adoptErr := hartebeestController.Adopt(); adoptErr != nil {
+		log.Printf("eland: adopt Hartebeest runs: %v", adoptErr)
+	} else if len(adopted) > 0 {
+		log.Printf("eland: adopted %d running Hartebeest run(s)", len(adopted))
+	}
 
 	var server *http.Server
 	serverErr := make(chan error, 1)

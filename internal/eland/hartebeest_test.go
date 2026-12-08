@@ -1,0 +1,110 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+package eland
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// TestMain doubles as the fake Hartebeest process used by the adoption test. The
+// test binary is started with argv[0] set to "hartebeest" and a resume command
+// line, so /proc names it exactly as a real Hartebeest resume.
+func TestMain(m *testing.M) {
+	if os.Getenv("ELAND_TEST_CHILD") == "hartebeest" {
+		runDir := os.Getenv("ELAND_TEST_RUN_DIR")
+		lock, err := os.OpenFile(filepath.Join(runDir, "journal.jsonl.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			os.Exit(2)
+		}
+		defer lock.Close()
+		signals := make(chan os.Signal, 1)
+		signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+		<-signals
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+func TestHartebeestAdoptRunningResume(t *testing.T) {
+	root, _ := newRoot(t)
+	leaf := makeLeaf(t, root, "project", "01", "project-00000001")
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	runDir := writeHartebeestRun(t, leaf)
+	registry := &fakeRegistry{}
+	controller := testController(t, root, &now, &fakeSteer{}, registry, time.Second)
+	hb := NewHartebeestController(controller.monitor, registry, "/bin/true", "/bin/true",
+		"eland-host", "eland/run", time.Second, 3*time.Second, nil)
+
+	command := exec.Command(os.Args[0], "resume", "--run", runDir)
+	command.Args[0] = "hartebeest"
+	command.Env = append(os.Environ(),
+		"ELAND_TEST_CHILD=hartebeest", "ELAND_TEST_RUN_DIR="+runDir)
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = command.Process.Kill()
+		_, _ = command.Process.Wait()
+	}()
+
+	var adopted []HartebeestRun
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var err error
+		adopted, err = hb.Adopt()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(adopted) == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("adopted %d Hartebeest runs, want 1", len(adopted))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	got := adopted[0]
+	if got.PID != command.Process.Pid || got.Mode != "resume" || got.Run != runDir ||
+		got.Issue != "owner/project#1" || got.Leaf != leaf || !got.Adopted ||
+		got.Status != "running" || got.Step != "implemented-1" {
+		t.Fatalf("adopted = %+v", got)
+	}
+	if len(registry.rows) != 1 || registry.rows[0].Action != "adopted" || registry.rows[0].Outcome != "observed" {
+		t.Fatalf("adoption rows = %+v", registry.rows)
+	}
+	again, err := hb.Adopt()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(again) != 0 {
+		t.Fatalf("second Adopt adopted %+v, want no duplicate", again)
+	}
+
+	results, err := hb.Stop(context.Background(), HartebeestStopRequest{All: true, Force: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != 1 || results[0].Outcome != "stopped" {
+		t.Fatalf("stop results = %+v", results)
+	}
+	seen := map[string]bool{}
+	for _, row := range registry.rows {
+		seen[row.Action] = true
+	}
+	for _, action := range []string{"adopted", "stop-issued", "stop-succeeded"} {
+		if !seen[action] {
+			t.Fatalf("missing %s in %+v", action, registry.rows)
+		}
+	}
+}

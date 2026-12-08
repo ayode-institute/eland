@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -56,6 +57,7 @@ type HartebeestRun struct {
 	Outcome   string `json:"outcome,omitempty"`
 	Issue     string `json:"issue,omitempty"`
 	Leaf      string `json:"leaf,omitempty"`
+	Adopted   bool   `json:"adopted,omitempty"`
 }
 
 // HartebeestStopRequest selects managed runs to stop.
@@ -87,6 +89,7 @@ type managedHartebeest struct {
 	command   *exec.Cmd
 	done      chan struct{}
 	exitErr   error
+	adopted   bool
 }
 
 // HartebeestController owns the Hartebeest runs Eland started. Hartebeest owns
@@ -268,24 +271,121 @@ func (c *HartebeestController) State() []HartebeestRun {
 	defer c.mu.Unlock()
 	runs := make([]HartebeestRun, 0, len(c.runs))
 	for _, managed := range c.runs {
-		status := "running"
-		exitError := ""
-		if !managed.running() {
-			status = "exited"
-			if managed.exitErr != nil {
-				exitError = managed.exitErr.Error()
-			}
-		}
-		state, step, agent, outcome := latestHartebeestState(managed.run)
-		runs = append(runs, HartebeestRun{
-			Run: managed.run, Route: managed.route, Mode: managed.mode,
-			PID: managed.pid, LogPath: managed.logPath, StartedAt: formatInstant(managed.startedAt),
-			Status: status, ExitError: exitError, State: state, Step: step,
-			Agent: agent, Outcome: outcome, Issue: managed.issue, Leaf: managed.leaf,
-		})
+		runs = append(runs, c.summary(managed))
 	}
 	sort.Slice(runs, func(left, right int) bool { return runs[left].Run < runs[right].Run })
 	return runs
+}
+
+func (c *HartebeestController) summary(managed *managedHartebeest) HartebeestRun {
+	status := "running"
+	exitError := ""
+	if !managed.running() {
+		status = "exited"
+		if managed.exitErr != nil {
+			exitError = managed.exitErr.Error()
+		}
+	}
+	startedAt := ""
+	if !managed.startedAt.IsZero() {
+		startedAt = formatInstant(managed.startedAt)
+	}
+	state, step, agent, outcome := latestHartebeestState(managed.run)
+	return HartebeestRun{
+		Run: managed.run, Route: managed.route, Mode: managed.mode,
+		PID: managed.pid, LogPath: managed.logPath, StartedAt: startedAt,
+		Status: status, ExitError: exitError, State: state, Step: step,
+		Agent: agent, Outcome: outcome, Issue: managed.issue, Leaf: managed.leaf,
+		Adopted: managed.adopted,
+	}
+}
+
+// Adopt discovers Hartebeest run/resume processes that already own a run under
+// the configured Sassaby root and brings them under Eland's control without
+// restarting them. A run directory comes from --run when it is present, or from
+// the journal lock the process holds for a route-started run.
+func (c *HartebeestController) Adopt() ([]HartebeestRun, error) {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil, fmt.Errorf("read /proc: %w", err)
+	}
+	adopted := []HartebeestRun{}
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil || pid == os.Getpid() {
+			continue
+		}
+		args, err := processArgs(pid)
+		if err != nil || !isHartebeestInvocation(args) {
+			continue
+		}
+		mode, runDir, route := hartebeestTarget(args, pid)
+		if mode == "" || runDir == "" {
+			continue
+		}
+		info, err := os.Stat(runDir)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		issue, leaf := readHartebeestLeaf(runDir)
+		if leaf == "" || !pathUnder(c.monitor.cfg.Root, leaf) {
+			continue
+		}
+		managed := &managedHartebeest{
+			key: runDir, mode: mode, run: runDir, route: route,
+			logPath: processStdout(pid), pid: pid, leaf: leaf, issue: issue,
+			done: make(chan struct{}), adopted: true,
+		}
+		if route == "" && mode == "run" {
+			managed.route = flagValue(args, "--route")
+		}
+		c.mu.Lock()
+		duplicate := false
+		for _, existing := range c.runs {
+			if existing.pid == pid || existing.key == runDir {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			c.runs[runDir] = managed
+		}
+		c.mu.Unlock()
+		if duplicate {
+			continue
+		}
+		go c.watchAdopted(managed)
+		message := fmt.Sprintf("Adopted running Hartebeest %s for issue %s (pid %d)", mode, issue, pid)
+		if err := c.registry.Append(leaf, InterventionRow{
+			V: 1, TS: formatInstant(time.Now()),
+			Issue: issue, Run: c.run, Host: c.host,
+			Action: "adopted", Outcome: "observed", Message: message,
+			TargetRun: runDir, TargetPID: pid, Source: "startup",
+			Reason: mode + " " + runDir,
+		}); err != nil {
+			c.logger.Printf("eland: append @interventions Hartebeest adoption for %s: %v", leaf, err)
+		}
+		adopted = append(adopted, c.summary(managed))
+	}
+	return adopted, nil
+}
+
+func (c *HartebeestController) watchAdopted(managed *managedHartebeest) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		if processRunning(managed.pid) {
+			continue
+		}
+		c.mu.Lock()
+		select {
+		case <-managed.done:
+		default:
+			close(managed.done)
+		}
+		c.mu.Unlock()
+		return
+	}
 }
 
 // Stop stops managed Hartebeest processes. Hartebeest drains its own
@@ -433,21 +533,106 @@ func (m *managedHartebeest) running() bool {
 }
 
 func hartebeestProcess(pid int) bool {
+	args, err := processArgs(pid)
+	return err == nil && isHartebeestInvocation(args)
+}
+
+func processArgs(pid int) ([]string, error) {
 	body, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) == 0 {
+		return nil, nil
+	}
+	return strings.Split(strings.TrimRight(string(body), "\x00"), "\x00"), nil
+}
+
+func isHartebeestInvocation(args []string) bool {
+	_, _, ok := hartebeestInvocation(args)
+	return ok
+}
+
+// hartebeestInvocation finds the Hartebeest binary and its run/resume
+// subcommand. A compiled binary is args[0]; a script is the second argument to
+// its interpreter. The returned rest starts at the subcommand's flags.
+func hartebeestInvocation(args []string) (mode string, rest []string, ok bool) {
+	binaryIndex := -1
+	for index, arg := range args {
+		if strings.Contains(strings.ToLower(filepath.Base(arg)), "hartebeest") {
+			binaryIndex = index
+			break
+		}
+	}
+	if binaryIndex < 0 {
+		return "", nil, false
+	}
+	for index := binaryIndex + 1; index < len(args); index++ {
+		if args[index] == "run" || args[index] == "resume" {
+			return args[index], args[index+1:], true
+		}
+	}
+	return "", nil, false
+}
+
+func hartebeestTarget(args []string, pid int) (mode, runDir, route string) {
+	mode, rest, ok := hartebeestInvocation(args)
+	if !ok {
+		return "", "", ""
+	}
+	runDir = flagValue(rest, "--run")
+	route = flagValue(rest, "--route")
+	if runDir == "" {
+		runDir = heldRunDir(pid)
+	}
+	return mode, runDir, route
+}
+
+func flagValue(args []string, name string) string {
+	for index, arg := range args {
+		if arg == name && index+1 < len(args) {
+			return args[index+1]
+		}
+		if strings.HasPrefix(arg, name+"=") {
+			return strings.TrimPrefix(arg, name+"=")
+		}
+	}
+	return ""
+}
+
+func heldRunDir(pid int) string {
+	directory := fmt.Sprintf("/proc/%d/fd", pid)
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		return ""
+	}
+	for _, entry := range entries {
+		target, err := os.Readlink(filepath.Join(directory, entry.Name()))
+		if err != nil {
+			continue
+		}
+		switch filepath.Base(target) {
+		case "journal.jsonl", "journal.jsonl.lock":
+			return filepath.Dir(target)
+		}
+	}
+	return ""
+}
+
+func processStdout(pid int) string {
+	target, err := os.Readlink(fmt.Sprintf("/proc/%d/fd/1", pid))
+	if err != nil || !filepath.IsAbs(target) {
+		return ""
+	}
+	return target
+}
+
+func pathUnder(root, path string) bool {
+	relative, err := filepath.Rel(root, path)
 	if err != nil {
 		return false
 	}
-	args := strings.Split(strings.TrimRight(string(body), "\x00"), "\x00")
-	binary, mode := false, false
-	for _, arg := range args {
-		if strings.Contains(strings.ToLower(filepath.Base(arg)), "hartebeest") {
-			binary = true
-		}
-		if arg == "run" || arg == "resume" {
-			mode = true
-		}
-	}
-	return binary && mode
+	return relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
 }
 
 // readHartebeestLeaf reads the run's leaf record. A version 2 record carries the

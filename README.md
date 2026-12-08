@@ -117,7 +117,8 @@ fallback and no record segments.
 - `run` / `host` name the **Eland** writer, following the fleet row-header rule.
 - `targetRun` / `targetHost` name the observed Klipspringer instance.
 - `action` is one of `wake-issued`, `wake-refused`, `recovered`, `dead`,
-  `unobservable`.
+  `unobservable`, `start-issued`, `start-failed`, `stop-issued`,
+  `stop-succeeded`, `stop-failed`, `adopted`.
 - `outcome` is `issued` or `refused` for wake actions.
 - Only actions and transitions are logged; a healthy instance produces no row.
 
@@ -174,6 +175,13 @@ leaf named by the Hartebeest run record.
 
 Start and stop actions are appended to the same `@interventions` collection as
 automatic wakes, with `source: "mcp"`.
+
+At startup Eland adopts running Hartebeest `run`/`resume` processes whose run
+leaf is under `--sassaby-root`. It finds the run from `--run`, or from the
+journal lock the process holds for a route-started run. Adoption records an
+`adopted` row in `@interventions` and brings the process under `list_state` and
+`stop_runs` without starting a duplicate writer. `list_state` marks an adopted
+run with `adopted: yes`.
 
 ## Flags
 
