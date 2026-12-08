@@ -33,6 +33,7 @@ func main() {
 
 func run() int {
 	root := flag.String("sassaby-root", "", "Sassaby mount root containing _live (required)")
+	storageRoot := flag.String("storage-root", defaultStorageRoot(), "storage root for local liveness.json and supervision.json; empty disables the derived path")
 	listen := flag.String("listen", "127.0.0.1:18090", "loopback address for the MCP HTTP server; empty disables MCP")
 	interval := flag.Duration("interval", 30*time.Second, "how often to scan _live")
 	staleAfter := flag.Duration("stale-after", 40*time.Second, "age after which a liveness or supervision row is unobservable")
@@ -59,6 +60,10 @@ func run() int {
 		log.Printf("eland: --sassaby-root %q must be a clean absolute path", *root)
 		return 2
 	}
+	if *storageRoot != "" && (!filepath.IsAbs(*storageRoot) || filepath.Clean(*storageRoot) != *storageRoot) {
+		log.Printf("eland: --storage-root %q must be a clean absolute path", *storageRoot)
+		return 2
+	}
 	if *listen != "" {
 		if err := loopbackAddress(*listen); err != nil {
 			log.Printf("eland: --listen %q: %v", *listen, err)
@@ -69,13 +74,14 @@ func run() int {
 	host, _ := os.Hostname()
 	started := time.Now().UTC()
 	cfg := eland.Config{
-		Root:       *root,
-		Interval:   *interval,
-		StaleAfter: *staleAfter,
-		Cooldown:   *cooldown,
-		Steer:      eland.CommandSteerer{Binary: *klipspringer, Timeout: *commandTimeout},
-		Registry:   eland.SassabyRegistry{},
-		Host:       host,
+		Root:        *root,
+		StorageRoot: *storageRoot,
+		Interval:    *interval,
+		StaleAfter:  *staleAfter,
+		Cooldown:    *cooldown,
+		Steer:       eland.CommandSteerer{Binary: *klipspringer, Timeout: *commandTimeout},
+		Registry:    eland.SassabyRegistry{},
+		Host:        host,
 		Run: fmt.Sprintf("%s/%s/%s-%d-eland",
 			host, started.Format("20060102"), started.Format("150405.000000"), os.Getpid()),
 		Logger: log.Default(),
@@ -151,6 +157,17 @@ func run() int {
 		return 1
 	}
 	return 0
+}
+
+// defaultStorageRoot is the fleet storage root, ~/eland. A host without a home
+// directory leaves the derived local-state path disabled; @session.storage and
+// the legacy Sassaby rows still work.
+func defaultStorageRoot() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, "eland")
 }
 
 // loopbackAddress refuses a listener that would accept non-local MCP clients.

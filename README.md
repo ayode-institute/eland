@@ -1,20 +1,30 @@
 # Eland
 
 Eland supervises the Klipspringer instances that currently hold a Sassaby live
-claim. It watches their per-agent records on a repeating timer, wakes a live but
-stalled instance through the established `klipspringer steer` path, and writes
-every action it takes to the issue leaf as `@interventions`.
+claim. It watches their local state snapshots on a repeating timer, wakes a live
+but stalled instance through the established `klipspringer steer` path, and
+writes every action it takes to the issue leaf as `@interventions`.
 
 Eland is deliberately small. It does not dispatch work, own a queue or database,
 assign trains or stacks, restart or kill processes, or scan run directories.
 
-## The only input: the Sassaby root
+## Inputs: the Sassaby root and the storage root
 
 ```sh
-eland --sassaby-root "$HOME/sassaby/registry"
+eland --sassaby-root "$HOME/sassaby/registry" --storage-root "$HOME/eland"
 ```
 
-Everything else comes from the registry:
+`--storage-root` is optional and defaults to `~/eland`. It names the fleet
+storage tree that holds each issue's local `state/` directory:
+
+```text
+<storage-root>/<project>/<issue>/state/
+    ├── liveness.json      Blesbok's current liveness snapshot
+    └── supervision.json   Klipspringer's current process snapshot
+```
+
+The Sassaby root still supplies the live claims, the ready rows and Eland's own
+action log:
 
 ```text
 <sassaby-root>/_live/
@@ -23,9 +33,9 @@ Everything else comes from the registry:
              │
              └── symlink → <sassaby-root>/<project>/<dd>/<dd>/<dd>/<dd>/<project>-<8 digits>
                               │
-                              ├── @session       identity + readyFile control handle
-                              ├── @liveness      working | stalled | dead, idleMs, progressSeq
-                              ├── @supervision   independent process-table alive/dead
+                              ├── @session       identity, readyFile and optional storage refs
+                              ├── @liveness      legacy liveness rows (old leaves only)
+                              ├── @supervision   legacy process rows (old leaves only)
                               └── @interventions Eland's action log
 ```
 
@@ -33,34 +43,67 @@ For each entry in `_live`, Eland:
 
 1. resolves the symlink to the issue leaf;
 2. selects the newest `@session` ready row whose `liveKey` equals the link name;
-3. selects the newest `@liveness` and `@supervision` row for that `instance`;
-4. decides whether the instance is healthy, stalled, dead, or unobservable;
-5. for a stalled, alive instance, runs:
+3. resolves the local state directory from `@session.storage.stateDir` when that
+   ready row has one, otherwise from
+   `<storage-root>/<project>/<issue>/state`;
+4. reads `liveness.json` and `supervision.json` into the existing liveness and
+   supervision row shapes;
+5. decides whether the instance is healthy, stalled, dead, or unobservable;
+6. for a stalled, alive instance, runs:
 
    ```sh
    klipspringer steer --ready-file <@session.readyFile> --text "<wake>"
    ```
 
-6. appends an `@interventions` row to the same leaf.
+7. appends an `@interventions` row to the same leaf.
 
 No run-tree scan, process-tree search, or ready-file discovery is performed. The
 leaf is self-sufficient because the `@session` ready row records the absolute
 `readyFile` the launcher supplied.
 
+## Local state and fallback
+
+New leaves publish `state/liveness.json` and `state/supervision.json`, each a
+single JSON object replaced atomically. Eland prefers those local files for the
+verdict and wake decision. When a local file is absent, Eland falls back to the
+newest legacy `@liveness` or `@supervision` Sassaby row for that `instance`, so
+old leaves keep working unchanged. A ready row without a `storage` block is not
+an error; the state directory is derived from `--storage-root` and the canonical
+issue.
+
+```json
+{
+  "storage": {
+    "root": "/home/user/eland",
+    "stateDir": "/home/user/eland/<project>/<issue>/state"
+  }
+}
+```
+
+The local file's `instance` must match the `@session` instance when it names one;
+a snapshot for another instance is ignored and the legacy row is used instead.
+When both the local file and the legacy row are missing, the instance is
+**unobservable**, never dead.
+
+`@state` belongs to Hartebeest: it is the route transition history. Eland does
+not write it. Eland writes only `@interventions`.
+
 ## Health rule
 
 Eland trusts the established records rather than inventing a second timeout:
 
-- `@liveness.verdict == "working"` → **healthy**.
-- `@liveness.verdict == "stalled"` → **stalled**.
-- `@liveness.verdict == "dead"` → **dead**.
-- A fresh `@supervision.alive == false` → **dead**, even if the liveness row says
-  otherwise.
-- A missing `@liveness` row, a stale row, or an unknown verdict → **unobservable**.
+- `liveness.json.verdict` (or legacy `@liveness.verdict`) `== "working"` →
+  **healthy**.
+- `liveness.json.verdict == "stalled"` → **stalled**.
+- `liveness.json.verdict == "dead"` → **dead**.
+- A fresh `supervision.json.alive == false` → **dead**, even if the liveness
+  snapshot says otherwise.
+- A missing liveness record, a stale record, or an unknown verdict →
+  **unobservable**.
 
-A row is stale after `--stale-after` (default 40 s, four 10-second publications).
-`@supervision` is the independent death gate; `@liveness` is the stuck signal.
-`alive:true` alone does not prove the agent is working.
+A snapshot is stale after `--stale-after` (default 40 s, four 10-second
+publications). Supervision is the independent death gate; liveness is the stuck
+signal. `alive:true` alone does not prove the agent is working.
 
 A dead instance is logged but never woken. An unobservable instance is logged
 once and left alone; Eland does not guess or restart it.
@@ -120,6 +163,9 @@ fallback and no record segments.
   `unobservable`, `start-issued`, `start-failed`, `stop-issued`,
   `stop-succeeded`, `stop-failed`, `adopted`.
 - `outcome` is `issued` or `refused` for wake actions.
+- `source` names the evidence family (`@liveness+@supervision`); `list_state`
+  separately reports whether the current read came from `local` files, `legacy`
+  Sassaby rows, or `mixed`.
 - Only actions and transitions are logged; a healthy instance produces no row.
 
 ## MCP server
@@ -135,15 +181,15 @@ It speaks MCP protocol `2025-06-18` over HTTP JSON-RPC, with `initialize`,
 binds loopback only; there is no authentication, matching the dispatcher's local
 MCP surface. `--listen ""` disables MCP and leaves the monitor-only process.
 
-`GET /` returns a small index naming the server, version, endpoint and Sassaby
-root.
+`GET /` returns a small index naming the server, version, endpoint, Sassaby root
+and storage root.
 
 ### Tools
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `list_state` | none | Full monitor state: daemon configuration, last scan, every Klipspringer `_live` instance, and every Hartebeest run Eland started |
-| `list_instances` | none | Lightweight running Klipspringer list: `live_key`, issue, step, instance, agent, pid, verdict, leaf, ready file |
+| `list_state` | none | Full monitor state: daemon configuration including storage root, last scan, every Klipspringer `_live` instance with its state dir/source, and every Hartebeest run Eland started |
+| `list_instances` | none | Lightweight running Klipspringer list: `live_key`, issue, step, instance, agent, pid, verdict, leaf, ready file, state dir/source |
 | `start_instance` | `run` or `route`; optional `log_path` | Starts one **Hartebeest** run: `resume` an existing run, or execute a new accepted route |
 | `stop_instances` | `live_keys`, `instances`, or `all`; optional `force` | Stops Klipspringer steps by SIGINT to the Klipspringer supervisor |
 | `stop_runs` | `runs` or `all`; optional `force` | Stops Hartebeest runs by SIGINT, letting Hartebeest drain its Klipspringer tree |
@@ -188,6 +234,7 @@ run with `adopted: yes`.
 | Flag | Default | Meaning |
 |---|---|---|
 | `--sassaby-root` | required | Sassaby mount root containing `_live` |
+| `--storage-root` | `~/eland` | clean absolute storage root holding `<project>/<issue>/state`; empty disables the derived path but keeps `@session.storage.stateDir` |
 | `--listen` | `127.0.0.1:18090` | MCP HTTP listener; empty disables MCP |
 | `--interval` | `30s` | scan cadence |
 | `--stale-after` | `40s` | age after which a liveness/supervision row is unobservable |
@@ -214,8 +261,10 @@ make build     # bin/eland
 - `start_instance` starts Hartebeest, not Klipspringer. Hartebeest must own a
   route the configured binary can resume or execute; a bare issue/leaf/step is
   not a Hartebeest launch.
-- A stale `@supervision` row is not evidence of death; Eland falls back to a
-  fresh `@liveness` verdict and otherwise reports unobservable.
+- A stale supervision snapshot is not evidence of death; Eland falls back to a
+  fresh liveness verdict and otherwise reports unobservable.
+- Local snapshots are read from one issue `state/` directory; a snapshot whose
+  `instance` names another instance is ignored and the legacy row is used.
 - Eland does not remove stale `_live` links; Blesbok owns the claim.
 - Eland does not re-plan a route or invent a Klipspringer launch. It wakes or
   stops the processes it was told to supervise, and starts Hartebeest runs.

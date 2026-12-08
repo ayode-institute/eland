@@ -125,24 +125,44 @@ func supervisionRow(instance string, alive bool, at time.Time) map[string]any {
 
 func newMonitor(t *testing.T, root string, now *time.Time, steer Steerer, registry Registry, staleAfter time.Duration) *Monitor {
 	t.Helper()
+	return newMonitorWithStorage(t, root, "", now, steer, registry, staleAfter)
+}
+
+func newMonitorWithStorage(t *testing.T, root, storageRoot string, now *time.Time, steer Steerer, registry Registry, staleAfter time.Duration) *Monitor {
+	t.Helper()
 	if staleAfter == 0 {
 		staleAfter = 40 * time.Second
 	}
 	monitor, err := New(Config{
-		Root:       root,
-		Interval:   time.Second,
-		StaleAfter: staleAfter,
-		Cooldown:   10 * time.Minute,
-		Steer:      steer,
-		Registry:   registry,
-		Clock:      func() time.Time { return *now },
-		Host:       "eland-host",
-		Run:        "eland/run",
+		Root:        root,
+		StorageRoot: storageRoot,
+		Interval:    time.Second,
+		StaleAfter:  staleAfter,
+		Cooldown:    10 * time.Minute,
+		Steer:       steer,
+		Registry:    registry,
+		Clock:       func() time.Time { return *now },
+		Host:        "eland-host",
+		Run:         "eland/run",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return monitor
+}
+
+func writeLocalRow(t *testing.T, dir, name string, row any) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, name), append(encoded, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestStalledInstanceIsWokenAndLogged(t *testing.T) {
@@ -370,6 +390,222 @@ func TestRestartRespectsCooldown(t *testing.T) {
 	}
 	if len(secondSteer.calls) != 0 {
 		t.Fatalf("a restart re-woke inside the cooldown: %+v", secondSteer.calls)
+	}
+}
+
+func TestLocalStateIsPreferredToLegacyRows(t *testing.T) {
+	root, live := newRoot(t)
+	leaf := makeLeaf(t, root, "project", "01", "project-00000001")
+	stateDir := filepath.Join(t.TempDir(), "state")
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	session := sessionRow(leaf, "project-00000001", "instance-1", "planning-3", "owner/project#1", "/state/ready.json", now)
+	session["storage"] = map[string]any{"stateDir": stateDir}
+	writeRow(t, filepath.Join(leaf, "@session"), session)
+	writeRow(t, filepath.Join(leaf, "@liveness"), livenessRow("instance-1", "stalled", 21*time.Minute, now))
+	writeRow(t, filepath.Join(leaf, "@supervision"), supervisionRow("instance-1", true, now))
+	writeLocalRow(t, stateDir, "liveness.json", livenessRow("instance-1", "working", time.Second, now))
+	writeLocalRow(t, stateDir, "supervision.json", supervisionRow("instance-1", true, now))
+	link(t, live, "project-00000001", leaf)
+
+	steer := &fakeSteer{}
+	registry := &fakeRegistry{}
+	monitor := newMonitorWithStorage(t, root, t.TempDir(), &now, steer, registry, time.Hour)
+	if err := monitor.Scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(steer.calls) != 0 || len(registry.rows) != 0 {
+		t.Fatalf("the legacy stalled row overrode local working state: calls=%d rows=%+v", len(steer.calls), registry.rows)
+	}
+
+	now = now.Add(time.Minute)
+	writeLocalRow(t, stateDir, "liveness.json", livenessRow("instance-1", "stalled", 5*time.Minute, now))
+	writeLocalRow(t, stateDir, "supervision.json", supervisionRow("instance-1", true, now))
+	if err := monitor.Scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(steer.calls) != 1 || len(registry.rows) != 1 || registry.rows[0].Action != "wake-issued" {
+		t.Fatalf("local stalled state was not woken: calls=%d rows=%+v", len(steer.calls), registry.rows)
+	}
+	snapshot := monitor.Snapshot()
+	if len(snapshot.Instances) != 1 || snapshot.Instances[0].StateSource != "local" || snapshot.Instances[0].StateDir != stateDir {
+		t.Fatalf("snapshot state source = %+v", snapshot.Instances)
+	}
+}
+
+func TestLocalSupervisionDeadBeatsLegacyAlive(t *testing.T) {
+	root, live := newRoot(t)
+	leaf := makeLeaf(t, root, "project", "01", "project-00000001")
+	stateDir := filepath.Join(t.TempDir(), "state")
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	session := sessionRow(leaf, "project-00000001", "instance-1", "planning-3", "owner/project#1", "/state/ready.json", now)
+	session["storage"] = map[string]any{"stateDir": stateDir}
+	writeRow(t, filepath.Join(leaf, "@session"), session)
+	writeRow(t, filepath.Join(leaf, "@supervision"), supervisionRow("instance-1", true, now))
+	writeLocalRow(t, stateDir, "liveness.json", livenessRow("instance-1", "working", time.Second, now))
+	writeLocalRow(t, stateDir, "supervision.json", supervisionRow("instance-1", false, now))
+	link(t, live, "project-00000001", leaf)
+
+	steer := &fakeSteer{}
+	registry := &fakeRegistry{}
+	monitor := newMonitor(t, root, &now, steer, registry, time.Hour)
+	if err := monitor.Scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(steer.calls) != 0 {
+		t.Fatalf("a locally dead instance was woken: %+v", steer.calls)
+	}
+	if len(registry.rows) != 1 || registry.rows[0].Action != "dead" {
+		t.Fatalf("rows = %+v", registry.rows)
+	}
+}
+
+func TestLocalAndLegacyRecordsCombineIndependently(t *testing.T) {
+	root, live := newRoot(t)
+	leaf := makeLeaf(t, root, "project", "01", "project-00000001")
+	stateDir := filepath.Join(t.TempDir(), "state")
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	session := sessionRow(leaf, "project-00000001", "instance-1", "planning-3", "owner/project#1", "/state/ready.json", now)
+	session["storage"] = map[string]any{"stateDir": stateDir}
+	writeRow(t, filepath.Join(leaf, "@session"), session)
+	writeRow(t, filepath.Join(leaf, "@liveness"), livenessRow("instance-1", "stalled", 21*time.Minute, now))
+	writeLocalRow(t, stateDir, "supervision.json", supervisionRow("instance-1", true, now))
+	link(t, live, "project-00000001", leaf)
+
+	steer := &fakeSteer{}
+	registry := &fakeRegistry{}
+	monitor := newMonitor(t, root, &now, steer, registry, time.Hour)
+	if err := monitor.Scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(steer.calls) != 1 || len(registry.rows) != 1 || registry.rows[0].Action != "wake-issued" {
+		t.Fatalf("mixed local and legacy state was not used: calls=%d rows=%+v", len(steer.calls), registry.rows)
+	}
+	snapshot := monitor.Snapshot()
+	if len(snapshot.Instances) != 1 || snapshot.Instances[0].StateSource != "mixed" {
+		t.Fatalf("snapshot state source = %+v", snapshot.Instances)
+	}
+}
+
+func TestStorageRootDerivesSanitizedIssueStateDir(t *testing.T) {
+	root, live := newRoot(t)
+	leaf := makeLeaf(t, root, "project", "01", "project-00000001")
+	storageRoot := t.TempDir()
+	stateDir := filepath.Join(storageRoot, "codermerlin-academy-backend", "4979", "state")
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	writeRow(t, filepath.Join(leaf, "@session"),
+		sessionRow(leaf, "project-00000001", "instance-1", "planning-3", "ayode-institute/codermerlin.academy-backend#4979", "/state/ready.json", now))
+	writeLocalRow(t, stateDir, "liveness.json", livenessRow("instance-1", "stalled", 21*time.Minute, now))
+	writeLocalRow(t, stateDir, "supervision.json", supervisionRow("instance-1", true, now))
+	link(t, live, "project-00000001", leaf)
+
+	steer := &fakeSteer{}
+	registry := &fakeRegistry{}
+	monitor := newMonitorWithStorage(t, root, storageRoot, &now, steer, registry, time.Hour)
+	if err := monitor.Scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(steer.calls) != 1 || len(registry.rows) != 1 || registry.rows[0].Action != "wake-issued" {
+		t.Fatalf("derived local state was not used: calls=%d rows=%+v", len(steer.calls), registry.rows)
+	}
+	snapshot := monitor.Snapshot()
+	if snapshot.StorageRoot != storageRoot || len(snapshot.Instances) != 1 ||
+		snapshot.Instances[0].StateDir != stateDir || snapshot.Instances[0].StateSource != "local" {
+		t.Fatalf("snapshot = %+v", snapshot)
+	}
+}
+
+func TestLegacyRowsRemainFallbackWhenLocalFilesAreAbsent(t *testing.T) {
+	root, live := newRoot(t)
+	leaf := makeLeaf(t, root, "project", "01", "project-00000001")
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	writeRow(t, filepath.Join(leaf, "@session"),
+		sessionRow(leaf, "project-00000001", "instance-1", "planning-3", "owner/project#1", "/state/ready.json", now))
+	writeRow(t, filepath.Join(leaf, "@liveness"), livenessRow("instance-1", "stalled", 21*time.Minute, now))
+	writeRow(t, filepath.Join(leaf, "@supervision"), supervisionRow("instance-1", true, now))
+	link(t, live, "project-00000001", leaf)
+
+	steer := &fakeSteer{}
+	registry := &fakeRegistry{}
+	monitor := newMonitorWithStorage(t, root, t.TempDir(), &now, steer, registry, time.Hour)
+	if err := monitor.Scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(steer.calls) != 1 || len(registry.rows) != 1 || registry.rows[0].Action != "wake-issued" {
+		t.Fatalf("legacy fallback did not wake: calls=%d rows=%+v", len(steer.calls), registry.rows)
+	}
+	snapshot := monitor.Snapshot()
+	if len(snapshot.Instances) != 1 || snapshot.Instances[0].StateSource != "legacy" {
+		t.Fatalf("snapshot state source = %+v", snapshot.Instances)
+	}
+}
+
+func TestMissingLocalAndLegacyStateIsUnobservable(t *testing.T) {
+	root, live := newRoot(t)
+	leaf := makeLeaf(t, root, "project", "01", "project-00000001")
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	writeRow(t, filepath.Join(leaf, "@session"),
+		sessionRow(leaf, "project-00000001", "instance-1", "planning-3", "owner/project#1", "/state/ready.json", now))
+	link(t, live, "project-00000001", leaf)
+
+	steer := &fakeSteer{}
+	registry := &fakeRegistry{}
+	monitor := newMonitorWithStorage(t, root, t.TempDir(), &now, steer, registry, time.Hour)
+	if err := monitor.Scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(steer.calls) != 0 {
+		t.Fatalf("an unmeasured instance was woken: %+v", steer.calls)
+	}
+	if len(registry.rows) != 1 || registry.rows[0].Action != "unobservable" {
+		t.Fatalf("rows = %+v", registry.rows)
+	}
+	if !strings.Contains(registry.rows[0].Message, "no liveness record") {
+		t.Fatalf("message = %q", registry.rows[0].Message)
+	}
+	if err := monitor.Scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(registry.rows) != 1 {
+		t.Fatalf("unobservable state was logged repeatedly: %d", len(registry.rows))
+	}
+}
+
+func TestLocalSnapshotForAnotherInstanceFallsBackToLegacy(t *testing.T) {
+	root, live := newRoot(t)
+	leaf := makeLeaf(t, root, "project", "01", "project-00000001")
+	stateDir := filepath.Join(t.TempDir(), "state")
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	session := sessionRow(leaf, "project-00000001", "instance-1", "planning-3", "owner/project#1", "/state/ready.json", now)
+	session["storage"] = map[string]any{"stateDir": stateDir}
+	writeRow(t, filepath.Join(leaf, "@session"), session)
+	writeRow(t, filepath.Join(leaf, "@liveness"), livenessRow("instance-1", "working", time.Second, now))
+	writeLocalRow(t, stateDir, "liveness.json", livenessRow("other-instance", "stalled", 21*time.Minute, now))
+	link(t, live, "project-00000001", leaf)
+
+	steer := &fakeSteer{}
+	registry := &fakeRegistry{}
+	monitor := newMonitor(t, root, &now, steer, registry, time.Hour)
+	if err := monitor.Scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(steer.calls) != 0 || len(registry.rows) != 0 {
+		t.Fatalf("another instance's local snapshot was used: calls=%d rows=%+v", len(steer.calls), registry.rows)
+	}
+	snapshot := monitor.Snapshot()
+	if len(snapshot.Instances) != 1 || snapshot.Instances[0].StateSource != "legacy" {
+		t.Fatalf("snapshot state source = %+v", snapshot.Instances)
+	}
+}
+
+func TestNewRejectsRelativeStorageRoot(t *testing.T) {
+	root, _ := newRoot(t)
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	_, err := New(Config{
+		Root: root, StorageRoot: "eland", Interval: time.Second, StaleAfter: time.Second,
+		Steer: &fakeSteer{}, Registry: &fakeRegistry{}, Clock: func() time.Time { return now },
+	})
+	if err == nil {
+		t.Fatal("a relative storage root was accepted")
 	}
 }
 
