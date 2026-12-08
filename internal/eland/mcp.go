@@ -25,6 +25,7 @@ const (
 
 type mcpHandler struct {
 	controller *Controller
+	hartebeest *HartebeestController
 }
 
 type jsonRPCRequest struct {
@@ -69,8 +70,8 @@ type mcpToolCallParams struct {
 }
 
 // NewMCPHandler returns the index and MCP JSON-RPC endpoints.
-func NewMCPHandler(controller *Controller) http.Handler {
-	server := &mcpHandler{controller: controller}
+func NewMCPHandler(controller *Controller, hartebeest *HartebeestController) http.Handler {
+	server := &mcpHandler{controller: controller, hartebeest: hartebeest}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", server.index)
 	mux.HandleFunc("/mcp", server.mcp)
@@ -193,8 +194,9 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 			return mcpToolResult{}, err
 		}
 		state := server.controller.State()
+		state.Hartebeest = server.hartebeest.State()
 		return toolResult(
-			fmt.Sprintf("%d instance(s) under %s", len(state.Instances), state.SassabyRoot),
+			fmt.Sprintf("%d instance(s), %d Hartebeest run(s) under %s", len(state.Instances), len(state.Hartebeest), state.SassabyRoot),
 			state,
 		), nil
 	case "list_instances":
@@ -208,21 +210,19 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 		), nil
 	case "start_instance":
 		var arguments struct {
-			RunConfig string `json:"run_config"`
-			LogPath   string `json:"log_path"`
+			Run     string `json:"run"`
+			Route   string `json:"route"`
+			LogPath string `json:"log_path"`
 		}
 		if err := decodeStrict(call.Arguments, &arguments); err != nil {
 			return mcpToolResult{}, err
 		}
-		if strings.TrimSpace(arguments.RunConfig) == "" {
-			return mcpToolResult{}, fmt.Errorf("start_instance needs run_config")
-		}
-		result, err := server.controller.Start(ctx, arguments.RunConfig, arguments.LogPath)
+		result, err := server.hartebeest.Start(ctx, HartebeestStart{Run: arguments.Run, Route: arguments.Route, LogPath: arguments.LogPath})
 		if err != nil {
 			return toolResultError("start_instance failed: " + err.Error()), nil
 		}
 		return toolResult(
-			fmt.Sprintf("Started Klipspringer for issue %s at %s (pid %d)", result.Issue, result.Step, result.PID),
+			fmt.Sprintf("Started Hartebeest %s for %s (pid %d)", result.Mode, result.Run+result.Route, result.PID),
 			result,
 		), nil
 	case "stop_instances":
@@ -253,6 +253,30 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 			summary += fmt.Sprintf(", %d failed", failed)
 		}
 		return toolResult(summary, map[string]any{"results": results}), nil
+	case "stop_runs":
+		var arguments struct {
+			Runs  []string `json:"runs"`
+			All   bool     `json:"all"`
+			Force bool     `json:"force"`
+		}
+		if err := decodeStrict(call.Arguments, &arguments); err != nil {
+			return mcpToolResult{}, err
+		}
+		results, err := server.hartebeest.Stop(ctx, HartebeestStopRequest{Runs: arguments.Runs, All: arguments.All, Force: arguments.Force})
+		if err != nil {
+			return mcpToolResult{}, err
+		}
+		failed := 0
+		for _, result := range results {
+			if result.Outcome != "stopped" && result.Outcome != "forced" {
+				failed++
+			}
+		}
+		summary := fmt.Sprintf("%d Hartebeest stop result(s)", len(results))
+		if failed > 0 {
+			summary += fmt.Sprintf(", %d failed", failed)
+		}
+		return toolResult(summary, map[string]any{"results": results}), nil
 	default:
 		return mcpToolResult{}, fmt.Errorf("unknown tool %q", call.Name)
 	}
@@ -272,20 +296,20 @@ func mcpTools() []mcpTool {
 		},
 		{
 			Name:        "start_instance",
-			Description: "Start one Klipspringer run from an absolute run-config envelope. The envelope must name the Sassaby root Eland watches, a registry leaf, canonical issue, step and ready file. Eland runs the fixed klipspringer binary and waits for readiness.",
+			Description: "Start one Hartebeest instance: resume an existing run, or execute a new accepted route. Hartebeest starts the Klipspringer steps; Eland does not launch Klipspringer directly.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"run_config": map[string]any{"type": "string", "description": "Absolute path to a Klipspringer version 1 run-config envelope"},
-					"log_path":   map[string]any{"type": "string", "description": "Optional absolute path for the child's stdout and stderr; defaults to <run_config>.log"},
+					"run":      map[string]any{"type": "string", "description": "Absolute Hartebeest run directory to resume"},
+					"route":    map[string]any{"type": "string", "description": "Absolute accepted route file for a new Hartebeest run"},
+					"log_path": map[string]any{"type": "string", "description": "Optional absolute path for Hartebeest's stdout and stderr"},
 				},
-				"required":             []string{"run_config"},
 				"additionalProperties": false,
 			},
 		},
 		{
 			Name:        "stop_instances",
-			Description: "Gracefully stop one or more Klipspringer instances by live key or instance id, or all of them. Sends SIGINT to the Klipspringer supervisor from the instance's ready file; force sends SIGKILL after the timeout.",
+			Description: "Gracefully stop one or more Klipspringer steps by live key or instance id, or all of them. Sends SIGINT to the Klipspringer supervisor from the instance's ready file; force sends SIGKILL after the timeout.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -293,6 +317,19 @@ func mcpTools() []mcpTool {
 					"instances": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Instance ids from list_instances to stop"},
 					"all":       map[string]any{"type": "boolean", "description": "Stop every running instance"},
 					"force":     map[string]any{"type": "boolean", "description": "Send SIGKILL if SIGINT does not exit within the stop timeout"},
+				},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "stop_runs",
+			Description: "Stop one or more Hartebeest runs, or all of them. Sends SIGINT so Hartebeest drains its Klipspringer tree; force sends SIGKILL after the timeout.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"runs":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Hartebeest run directories or accepted route paths"},
+					"all":   map[string]any{"type": "boolean", "description": "Stop every managed Hartebeest run"},
+					"force": map[string]any{"type": "boolean", "description": "Send SIGKILL if SIGINT does not exit within the stop timeout"},
 				},
 				"additionalProperties": false,
 			},

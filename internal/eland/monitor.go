@@ -94,6 +94,7 @@ type StateSnapshot struct {
 	LastScanAt     string          `json:"lastScanAt,omitempty"`
 	LastScanError  string          `json:"lastScanError,omitempty"`
 	Instances      []InstanceState `json:"instances"`
+	Hartebeest     []HartebeestRun `json:"hartebeest,omitempty"`
 }
 
 // Monitor is one Eland process's view of the instances that currently hold a

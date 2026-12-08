@@ -81,10 +81,18 @@ func toolCall(t *testing.T, endpoint, name string, arguments any) rawToolResult 
 	return result
 }
 
-func testController(t *testing.T, root string, now *time.Time, steer Steerer, registry Registry, klipspringer string, startTimeout, stopTimeout time.Duration) *Controller {
+func testController(t *testing.T, root string, now *time.Time, steer Steerer, registry Registry, stopTimeout time.Duration) *Controller {
 	t.Helper()
 	monitor := newMonitor(t, root, now, steer, registry, time.Hour)
-	return NewController(monitor, registry, klipspringer, startTimeout, stopTimeout, "eland-host", "eland/run", nil)
+	return NewController(monitor, registry, "eland-host", "eland/run", stopTimeout, nil)
+}
+
+func testHandler(t *testing.T, controller *Controller, hartebeest *HartebeestController) http.Handler {
+	t.Helper()
+	if hartebeest == nil {
+		hartebeest = NewHartebeestController(controller.monitor, &fakeRegistry{}, "/bin/true", "/bin/true", "eland-host", "eland/run", time.Second, time.Second, nil)
+	}
+	return NewMCPHandler(controller, hartebeest)
 }
 
 func fakeKlipspringer(t *testing.T) string {
@@ -130,8 +138,8 @@ func writeEnvelope(t *testing.T, root, leaf, readyFile string) string {
 func TestMCPInitializeListsToolsAndRejectsBadRequests(t *testing.T) {
 	root, _ := newRoot(t)
 	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
-	controller := testController(t, root, &now, &fakeSteer{}, &fakeRegistry{}, "/bin/true", time.Second, time.Second)
-	server := httptest.NewServer(NewMCPHandler(controller))
+	controller := testController(t, root, &now, &fakeSteer{}, &fakeRegistry{}, time.Second)
+	server := httptest.NewServer(testHandler(t, controller, nil))
 	defer server.Close()
 
 	rpc, status := rpcCall(t, server.URL, "initialize", map[string]any{}, "", "")
@@ -167,7 +175,7 @@ func TestMCPInitializeListsToolsAndRejectsBadRequests(t *testing.T) {
 	for _, tool := range tools.Tools {
 		names[tool.Name] = true
 	}
-	for _, name := range []string{"list_state", "list_instances", "start_instance", "stop_instances"} {
+	for _, name := range []string{"list_state", "list_instances", "start_instance", "stop_instances", "stop_runs"} {
 		if !names[name] {
 			t.Fatalf("tools/list is missing %s: %+v", name, tools.Tools)
 		}
@@ -192,11 +200,11 @@ func TestMCPListStateAndInstances(t *testing.T) {
 	writeRow(t, filepath.Join(leaf, "@supervision"), supervisionRow("instance-1", true, now))
 	link(t, live, "project-00000001", leaf)
 
-	controller := testController(t, root, &now, &fakeSteer{}, &fakeRegistry{}, "/bin/true", time.Second, time.Second)
+	controller := testController(t, root, &now, &fakeSteer{}, &fakeRegistry{}, time.Second)
 	if err := controller.monitor.Scan(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewServer(NewMCPHandler(controller))
+	server := httptest.NewServer(testHandler(t, controller, nil))
 	defer server.Close()
 
 	result := toolCall(t, server.URL, "list_state", map[string]any{})
@@ -220,69 +228,6 @@ func TestMCPListStateAndInstances(t *testing.T) {
 	}
 	if len(list.Instances) != 1 || list.Instances[0].Instance != "instance-1" || list.Instances[0].Verdict != "stalled" {
 		t.Fatalf("instances = %+v", list.Instances)
-	}
-}
-
-func TestMCPStartInstanceAndStopAll(t *testing.T) {
-	root, _ := newRoot(t)
-	leaf := makeLeaf(t, root, "project", "01", "project-00000001")
-	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
-	readyFile := filepath.Join(t.TempDir(), "ready.json")
-	klipspringer := fakeKlipspringer(t)
-	registry := &fakeRegistry{}
-	controller := testController(t, root, &now, &fakeSteer{}, registry, klipspringer, 5*time.Second, 3*time.Second)
-	server := httptest.NewServer(NewMCPHandler(controller))
-	defer server.Close()
-
-	result := toolCall(t, server.URL, "start_instance", map[string]any{
-		"run_config": writeEnvelope(t, root, leaf, readyFile),
-	})
-	if result.IsError {
-		t.Fatalf("start_instance = %+v", result)
-	}
-	var started StartResult
-	if err := json.Unmarshal(result.StructuredContent, &started); err != nil {
-		t.Fatal(err)
-	}
-	if started.PID <= 0 || started.ReadyFile != readyFile || started.Issue != "owner/project#1" {
-		t.Fatalf("started = %+v", started)
-	}
-	if _, err := os.Stat(readyFile); err != nil {
-		t.Fatalf("ready file: %v", err)
-	}
-	if len(registry.rows) == 0 || registry.rows[0].Action != "start-issued" {
-		t.Fatalf("start rows = %+v", registry.rows)
-	}
-
-	instances := toolCall(t, server.URL, "list_instances", map[string]any{})
-	var list struct {
-		Instances []InstanceSummary `json:"instances"`
-	}
-	if err := json.Unmarshal(instances.StructuredContent, &list); err != nil {
-		t.Fatal(err)
-	}
-	if len(list.Instances) != 1 || !list.Instances[0].Managed {
-		t.Fatalf("managed instances = %+v", list.Instances)
-	}
-
-	stopped := toolCall(t, server.URL, "stop_instances", map[string]any{"all": true, "force": true})
-	var stops struct {
-		Results []StopResult `json:"results"`
-	}
-	if err := json.Unmarshal(stopped.StructuredContent, &stops); err != nil {
-		t.Fatal(err)
-	}
-	if len(stops.Results) != 1 || stops.Results[0].Outcome != "stopped" {
-		t.Fatalf("stop results = %+v", stops.Results)
-	}
-	seen := map[string]bool{}
-	for _, row := range registry.rows {
-		seen[row.Action] = true
-	}
-	for _, action := range []string{"start-issued", "stop-issued", "stop-succeeded"} {
-		if !seen[action] {
-			t.Fatalf("missing %s in %+v", action, registry.rows)
-		}
 	}
 }
 
@@ -318,11 +263,11 @@ func TestMCPStopByLiveKey(t *testing.T) {
 	link(t, live, "project-00000001", leaf)
 
 	registry := &fakeRegistry{}
-	controller := testController(t, root, &now, &fakeSteer{}, registry, klipspringer, time.Second, 3*time.Second)
+	controller := testController(t, root, &now, &fakeSteer{}, registry, 3*time.Second)
 	if err := controller.monitor.Scan(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewServer(NewMCPHandler(controller))
+	server := httptest.NewServer(testHandler(t, controller, nil))
 	defer server.Close()
 
 	result := toolCall(t, server.URL, "stop_instances", map[string]any{"live_keys": []string{"project-00000001"}})
@@ -340,30 +285,124 @@ func TestMCPStopByLiveKey(t *testing.T) {
 	}
 }
 
-func TestMCPStartFailureIsRecorded(t *testing.T) {
+func fakeHartebeest(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "hartebeest")
+	body := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$ARGS_FILE\"\ntrap 'exit 0' INT TERM\nwhile true; do sleep 0.2; done\n"
+	if err := os.WriteFile(path, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func writeHartebeestRun(t *testing.T, leaf string) string {
+	t.Helper()
+	runDir := t.TempDir()
+	record := map[string]any{
+		"version": 2, "project": "project", "issue": 1,
+		"ref": "owner/project#1", "leaf": leaf,
+	}
+	body, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, "registry-leaf.json"), append(body, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeRow(t, filepath.Join(runDir, "journal.jsonl"), map[string]any{
+		"version": 1, "runId": "run-1", "stepId": "implemented-1",
+		"state": "implemented", "agent": "agent-implementation", "outcome": "completed",
+	})
+	return runDir
+}
+
+func TestMCPStartHartebeestAndStopRuns(t *testing.T) {
 	root, _ := newRoot(t)
 	leaf := makeLeaf(t, root, "project", "01", "project-00000001")
 	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
-	readyFile := filepath.Join(t.TempDir(), "ready.json")
-	failing := filepath.Join(t.TempDir(), "klipspringer")
+	runDir := writeHartebeestRun(t, leaf)
+	argsPath := filepath.Join(t.TempDir(), "args.txt")
+	t.Setenv("ARGS_FILE", argsPath)
+	hartebeest := fakeHartebeest(t)
+	registry := &fakeRegistry{}
+	controller := testController(t, root, &now, &fakeSteer{}, registry, 3*time.Second)
+	hb := NewHartebeestController(controller.monitor, registry, hartebeest, "/bin/true", "eland-host", "eland/run", 2*time.Second, 3*time.Second, nil)
+	server := httptest.NewServer(testHandler(t, controller, hb))
+	defer server.Close()
+
+	result := toolCall(t, server.URL, "start_instance", map[string]any{"run": runDir})
+	if result.IsError {
+		t.Fatalf("start_instance = %+v", result)
+	}
+	var started HartebeestResult
+	if err := json.Unmarshal(result.StructuredContent, &started); err != nil {
+		t.Fatal(err)
+	}
+	if started.PID <= 0 || started.Mode != "resume" || started.Run != runDir || started.Issue != "owner/project#1" || started.Leaf != leaf {
+		t.Fatalf("started = %+v", started)
+	}
+	args, err := os.ReadFile(argsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "resume\n--run\n" + runDir + "\n--accept\nevidence\n--klipspringer\n/bin/true\n"
+	if string(args) != want {
+		t.Fatalf("args = %q, want %q", args, want)
+	}
+	if len(registry.rows) != 1 || registry.rows[0].Action != "start-issued" {
+		t.Fatalf("start rows = %+v", registry.rows)
+	}
+
+	stateResult := toolCall(t, server.URL, "list_state", map[string]any{})
+	var state StateSnapshot
+	if err := json.Unmarshal(stateResult.StructuredContent, &state); err != nil {
+		t.Fatal(err)
+	}
+	if len(state.Hartebeest) != 1 || state.Hartebeest[0].Status != "running" || state.Hartebeest[0].Step != "implemented-1" {
+		t.Fatalf("state = %+v", state.Hartebeest)
+	}
+
+	stopped := toolCall(t, server.URL, "stop_runs", map[string]any{"all": true, "force": true})
+	var stops struct {
+		Results []HartebeestStopResult `json:"results"`
+	}
+	if err := json.Unmarshal(stopped.StructuredContent, &stops); err != nil {
+		t.Fatal(err)
+	}
+	if len(stops.Results) != 1 || stops.Results[0].Outcome != "stopped" {
+		t.Fatalf("stop results = %+v", stops.Results)
+	}
+	seen := map[string]bool{}
+	for _, row := range registry.rows {
+		seen[row.Action] = true
+	}
+	for _, action := range []string{"start-issued", "stop-issued", "stop-succeeded"} {
+		if !seen[action] {
+			t.Fatalf("missing %s in %+v", action, registry.rows)
+		}
+	}
+}
+
+func TestMCPStartHartebeestFailureIsRecorded(t *testing.T) {
+	root, _ := newRoot(t)
+	leaf := makeLeaf(t, root, "project", "01", "project-00000001")
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	runDir := writeHartebeestRun(t, leaf)
+	failing := filepath.Join(t.TempDir(), "hartebeest")
 	if err := os.WriteFile(failing, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	registry := &fakeRegistry{}
-	controller := testController(t, root, &now, &fakeSteer{}, registry, failing, 2*time.Second, time.Second)
-	server := httptest.NewServer(NewMCPHandler(controller))
+	controller := testController(t, root, &now, &fakeSteer{}, registry, time.Second)
+	hb := NewHartebeestController(controller.monitor, registry, failing, "/bin/true", "eland-host", "eland/run", 2*time.Second, time.Second, nil)
+	server := httptest.NewServer(testHandler(t, controller, hb))
 	defer server.Close()
 
-	result := toolCall(t, server.URL, "start_instance", map[string]any{
-		"run_config": writeEnvelope(t, root, leaf, readyFile),
-	})
+	result := toolCall(t, server.URL, "start_instance", map[string]any{"run": runDir})
 	if !result.IsError {
 		t.Fatalf("a failed start was reported as success: %+v", result)
 	}
 	if len(registry.rows) != 1 || registry.rows[0].Action != "start-failed" {
 		t.Fatalf("start failure rows = %+v", registry.rows)
-	}
-	if _, err := os.Stat(readyFile); !os.IsNotExist(err) {
-		t.Fatalf("a failed start left a ready file: %v", err)
 	}
 }

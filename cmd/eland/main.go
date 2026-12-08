@@ -38,9 +38,10 @@ func run() int {
 	staleAfter := flag.Duration("stale-after", 40*time.Second, "age after which a liveness or supervision row is unobservable")
 	cooldown := flag.Duration("wake-cooldown", 10*time.Minute, "minimum interval between wakes for one stuck instance")
 	commandTimeout := flag.Duration("command-timeout", 15*time.Second, "timeout for one klipspringer steer")
-	startTimeout := flag.Duration("start-timeout", 30*time.Second, "how long start_instance waits for the ready file")
-	stopTimeout := flag.Duration("stop-timeout", 30*time.Second, "how long stop_instances waits after SIGINT")
-	klipspringer := flag.String("klipspringer", "klipspringer", "klipspringer executable used for steer and run")
+	startGrace := flag.Duration("start-grace", 2*time.Second, "how long start_instance waits before reporting the Hartebeest process started")
+	stopTimeout := flag.Duration("stop-timeout", 30*time.Second, "how long a stop waits after SIGINT")
+	hartebeest := flag.String("hartebeest", "hartebeest", "hartebeest executable used for run and resume")
+	klipspringer := flag.String("klipspringer", "klipspringer", "klipspringer executable used for steer and by Hartebeest")
 	wakeText := flag.String("wake-text", "", "literal wake text; empty uses the built-in progress prompt")
 	once := flag.Bool("once", false, "scan once and exit")
 	flag.CommandLine.SetOutput(os.Stderr)
@@ -98,8 +99,9 @@ func run() int {
 		return 0
 	}
 
-	controller := eland.NewController(monitor, eland.SassabyRegistry{}, *klipspringer,
-		*startTimeout, *stopTimeout, host, cfg.Run, log.Default())
+	controller := eland.NewController(monitor, eland.SassabyRegistry{}, host, cfg.Run, *stopTimeout, log.Default())
+	hartebeestController := eland.NewHartebeestController(monitor, eland.SassabyRegistry{},
+		*hartebeest, *klipspringer, host, cfg.Run, *startGrace, *stopTimeout, log.Default())
 
 	var server *http.Server
 	serverErr := make(chan error, 1)
@@ -110,7 +112,7 @@ func run() int {
 			return 2
 		}
 		server = &http.Server{
-			Handler:           eland.NewMCPHandler(controller),
+			Handler:           eland.NewMCPHandler(controller, hartebeestController),
 			ReadHeaderTimeout: 15 * time.Second,
 		}
 		go func() {

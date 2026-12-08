@@ -141,36 +141,39 @@ root.
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `list_state` | none | Full monitor state: daemon configuration, last scan, every active or managed instance, verdict, idle time, last action, wake cooldown |
-| `list_instances` | none | Lightweight running list: `live_key`, issue, step, instance, agent, pid, verdict, leaf, ready file, managed flag. `pid` is the Klipspringer supervisor; `agentPid` is the OpenCode process. |
-| `start_instance` | `run_config`, optional `log_path` | Starts one Klipspringer run from an absolute version 1 run-config envelope and waits for readiness |
-| `stop_instances` | `live_keys`, `instances`, or `all`; optional `force` | SIGINT to each Klipspringer supervisor, then optional SIGKILL after the stop timeout |
+| `list_state` | none | Full monitor state: daemon configuration, last scan, every Klipspringer `_live` instance, and every Hartebeest run Eland started |
+| `list_instances` | none | Lightweight running Klipspringer list: `live_key`, issue, step, instance, agent, pid, verdict, leaf, ready file |
+| `start_instance` | `run` or `route`; optional `log_path` | Starts one **Hartebeest** run: `resume` an existing run, or execute a new accepted route |
+| `stop_instances` | `live_keys`, `instances`, or `all`; optional `force` | Stops Klipspringer steps by SIGINT to the Klipspringer supervisor |
+| `stop_runs` | `runs` or `all`; optional `force` | Stops Hartebeest runs by SIGINT, letting Hartebeest drain its Klipspringer tree |
 
-`start_instance` validates only what Eland depends on:
+`start_instance` takes exactly one of:
 
-- `run_config` is a regular absolute file;
-- the envelope is version 1 with `options` and `parameters` objects;
-- `sassaby-root` equals Eland's root;
-- `registry-leaf`, `issue-ref`, `step` and `ready-file` are present;
-- `registry-leaf` is inside the Sassaby root and `issue-ref` is canonical.
+- `run`: an absolute Hartebeest run directory, launched as `hartebeest resume --run ... --accept evidence --klipspringer <path>`;
+- `route`: an absolute accepted route file, launched as `hartebeest run --route ... --accept evidence --klipspringer <path>`.
 
-It removes a stale ready file, starts the fixed `--klipspringer` binary with
-`run --run-config`, and waits up to `--start-timeout` for the ready document. On
-success it returns the pid, ready file, leaf, issue, step, instance/agent when
-known, log path and start time. The child is not tied to the MCP request; it
-keeps running if Eland exits.
+Eland uses the configured `--hartebeest` and `--klipspringer` binaries. It does
+not construct a Klipspringer run-config: Hartebeest owns the route and starts the
+Klipspringer step. The command's stdout/stderr go to `log_path`, or to
+`<run>/eland-hartebeest.log` / `<route>.eland.log` by default. Eland waits a
+short startup grace, then returns the Hartebeest pid, mode, run/route, log path,
+start time, and the leaf/issue when the run record names them. The Hartebeest
+process survives an Eland exit.
 
-`stop_instances` resolves each target through its `@session` ready row to the
-ready file, reads the Klipspringer supervisor pid from it, verifies the pid's
-command line is a Klipspringer `run`, and sends SIGINT. A successful stop appends
-`stop-issued` and `stop-succeeded`; a failure appends `stop-failed`. The instance
-is suppressed from the monitor until the stop timeout, so it cannot be woken
-while it is shutting down. `force` sends SIGKILL only after SIGINT has failed to
-stop it within `--stop-timeout`.
+`stop_instances` resolves each Klipspringer target through its `@session` ready
+row to the ready file, reads the Klipspringer supervisor pid, verifies the pid's
+command line is a Klipspringer `run`, and sends SIGINT. It logs `stop-issued` and
+`stop-succeeded`/`stop-failed`, and suppresses the instance from the monitor
+until the stop timeout.
+
+`stop_runs` does the same for managed Hartebeest processes: it verifies the pid
+is a Hartebeest `run`/`resume`, sends SIGINT, waits, and optionally SIGKILLs.
+Hartebeest drains its own Klipspringer tree. It logs `stop-issued`,
+`stop-succeeded`/`stop-failed`, and `start-issued`/`start-failed` to the issue
+leaf named by the Hartebeest run record.
 
 Start and stop actions are appended to the same `@interventions` collection as
-automatic wakes, with `source: "mcp"`. On wake rows `targetPid` is the observed
-agent; on start/stop rows it is the Klipspringer supervisor.
+automatic wakes, with `source: "mcp"`.
 
 ## Flags
 
@@ -182,10 +185,11 @@ agent; on start/stop rows it is the Klipspringer supervisor.
 | `--stale-after` | `40s` | age after which a liveness/supervision row is unobservable |
 | `--wake-cooldown` | `10m` | minimum interval between wakes for one stuck instance |
 | `--command-timeout` | `15s` | timeout for one `klipspringer steer` |
-| `--klipspringer` | `klipspringer` | Klipspringer executable |
+| `--hartebeest` | `hartebeest` | Hartebeest executable used for run/resume |
+| `--klipspringer` | `klipspringer` | Klipspringer executable used for steer and by Hartebeest |
 | `--wake-text` | built-in prompt | literal wake text |
-| `--start-timeout` | `30s` | how long `start_instance` waits for the ready file |
-| `--stop-timeout` | `30s` | how long `stop_instances` waits after SIGINT |
+| `--start-grace` | `2s` | how long `start_instance` waits before reporting the Hartebeest process started |
+| `--stop-timeout` | `30s` | how long a stop waits after SIGINT |
 | `--once` | `false` | scan once and exit; does not serve MCP |
 
 ## Build and check
@@ -199,15 +203,14 @@ make build     # bin/eland
 
 - An instance with no `readyFile` in `@session` is logged as `wake-refused`; it
   cannot be steered from the registry alone.
-- `start_instance` accepts only a run-config envelope, not individual
-  issue/leaf/step arguments. The envelope must be a version 1 document with the
-  agent-log fields (`registry-leaf`, `issue-ref`, `step`, `ready-file`). The old
-  envelopes frozen before those fields existed cannot be started.
+- `start_instance` starts Hartebeest, not Klipspringer. Hartebeest must own a
+  route the configured binary can resume or execute; a bare issue/leaf/step is
+  not a Hartebeest launch.
 - A stale `@supervision` row is not evidence of death; Eland falls back to a
   fresh `@liveness` verdict and otherwise reports unobservable.
 - Eland does not remove stale `_live` links; Blesbok owns the claim.
-- Eland does not restart, kill, or re-plan an instance. Its only action is a
-  steer.
+- Eland does not re-plan a route or invent a Klipspringer launch. It wakes or
+  stops the processes it was told to supervise, and starts Hartebeest runs.
 - A leaf with worker and observer instances is handled by `liveKey` and
   `instance`; the newest row in a shared collection is never assumed to belong
   to the instance being judged.
