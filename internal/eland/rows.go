@@ -103,7 +103,7 @@ type InterventionRow struct {
 }
 
 // Version is the Eland release reported by the MCP handshake and list_state.
-const Version = "0.3.0"
+const Version = "0.3.2"
 
 // formatInstant is the fleet's row timestamp form.
 func formatInstant(at time.Time) string {
