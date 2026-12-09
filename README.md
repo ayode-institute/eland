@@ -246,6 +246,50 @@ run with `adopted: yes`.
 | `--start-grace` | `2s` | how long `start_instance` waits before reporting the Hartebeest process started |
 | `--stop-timeout` | `30s` | how long a stop waits after SIGINT |
 | `--once` | `false` | scan once and exit; does not serve MCP |
+| `--mcp-servers` | empty | JSON list of MCP servers Eland starts, owns, and registers |
+
+### MCP servers
+
+With `--mcp-servers PATH`, Eland starts the listed servers on loopback ports it
+allocates, waits for each readiness endpoint, and owns every process group. It
+never adopts a server: a second Eland starts its own set on its own ports.
+
+```json
+{
+  "servers": [
+    {
+      "name": "ops-console",
+      "command": ["/checkout/tools/ops-console/.build/ops-console", "--mcp"],
+      "dir": "/checkout",
+      "silo": "development"
+    },
+    {
+      "name": "infrastructure-check-blue",
+      "command": ["/checkout/tools/infrastructure-check/.build/infrastructure-check",
+                  "--silo", "development", "--partition", "blue", "--mcp"],
+      "dir": "/checkout/tools/infrastructure-check",
+      "silo": "development",
+      "partition": "blue"
+    }
+  ]
+}
+```
+
+Eland appends `--listen 127.0.0.1:<port>` to each command. For every Hartebeest
+run it starts or adopts, it writes the running set to that issue leaf's `@mcp`
+snapshot:
+
+```json
+{"version":1,"owner":"host/1234","updatedAt":"…",
+ "servers":[{"name":"ops-console","url":"http://127.0.0.1:41787/mcp",
+             "transport":"http","silo":"development","health":"ready"}]}
+```
+
+The health loop refreshes the snapshot and marks a dead server `down`; on exit
+Eland stops its own process groups and removes the snapshots it wrote.
+Klipspringer reads `@mcp` when it builds an agent session and declares the
+ready development servers in the opencode config, so the tools exist from the
+agent's first turn.
 
 ## Build and check
 
