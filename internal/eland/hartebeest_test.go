@@ -108,3 +108,18 @@ func TestHartebeestAdoptRunningResume(t *testing.T) {
 		}
 	}
 }
+
+// A run that has only its planning receipt still names its issue leaf; Eland
+// must publish the MCP registry before Hartebeest starts, when no step has
+// written registry-leaf.json yet.
+func TestReadHartebeestLeafFallsBackToPlanningReceipt(t *testing.T) {
+	runDir := t.TempDir()
+	planning := `{"registryLeaf":"/registry/project/00/00/00/42/project-00000042","issueRef":"o/project#42"}`
+	if err := os.WriteFile(filepath.Join(runDir, "planning.json"), []byte(planning), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	issue, leaf := readHartebeestLeaf(runDir)
+	if issue != "o/project#42" || leaf != "/registry/project/00/00/00/42/project-00000042" {
+		t.Fatalf("issue=%q leaf=%q", issue, leaf)
+	}
+}
