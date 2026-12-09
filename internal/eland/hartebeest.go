@@ -659,6 +659,19 @@ func pathUnder(root, path string) bool {
 // readHartebeestLeaf reads the run's leaf record. A version 2 record carries the
 // canonical ref; an older record is joined with the selection artifact.
 func readHartebeestLeaf(runDir string) (string, string) {
+	// A planned run carries the leaf in planning.json from the moment the
+	// planner returns; registry-leaf.json appears only once a step writes it.
+	// Publishing the MCP registry happens BEFORE the run starts, so the
+	// planning receipt is the source that always exists at that point.
+	if body, err := os.ReadFile(filepath.Join(runDir, "planning.json")); err == nil {
+		var planning struct {
+			RegistryLeaf string `json:"registryLeaf"`
+			IssueRef     string `json:"issueRef"`
+		}
+		if json.Unmarshal(body, &planning) == nil && planning.RegistryLeaf != "" {
+			return planning.IssueRef, planning.RegistryLeaf
+		}
+	}
 	body, err := os.ReadFile(filepath.Join(runDir, "registry-leaf.json"))
 	if err != nil {
 		return "", ""
