@@ -105,9 +105,19 @@ type HartebeestController struct {
 	startGrace   time.Duration
 	stopTimeout  time.Duration
 	logger       *log.Logger
+	// mcpPublisher writes this Eland's MCP registry to a run's issue leaf.
+	// Publishing happens before Hartebeest starts, so the first Klipspringer
+	// step already sees the servers.
+	mcpPublisher func(leaf string) error
 
 	mu   sync.Mutex
 	runs map[string]*managedHartebeest
+}
+
+// SetMCPPublisher installs the writer that publishes this Eland's running MCP
+// servers to the issue leaf of a started or adopted run.
+func (c *HartebeestController) SetMCPPublisher(publish func(leaf string) error) {
+	c.mcpPublisher = publish
 }
 
 // NewHartebeestController returns the controller for the configured binaries.
@@ -193,6 +203,13 @@ func (c *HartebeestController) Start(ctx context.Context, request HartebeestStar
 	if strings.TrimSpace(c.klipspringer) != "" {
 		args = append(args, "--klipspringer", c.klipspringer)
 	}
+	issue, leaf := readHartebeestLeaf(runDir)
+	if leaf != "" && c.mcpPublisher != nil {
+		if err := c.mcpPublisher(leaf); err != nil {
+			logFile.Close()
+			return HartebeestResult{}, fmt.Errorf("publish MCP registry to %s: %w", leaf, err)
+		}
+	}
 	command := exec.Command(c.binary, args...)
 	command.Stdout = logFile
 	command.Stderr = logFile
@@ -202,7 +219,6 @@ func (c *HartebeestController) Start(ctx context.Context, request HartebeestStar
 	}
 	_ = logFile.Close()
 
-	issue, leaf := readHartebeestLeaf(runDir)
 	managed := &managedHartebeest{
 		key: target, mode: mode, run: runDir, route: func() string {
 			if hasRun {
@@ -353,6 +369,11 @@ func (c *HartebeestController) Adopt() ([]HartebeestRun, error) {
 		c.mu.Unlock()
 		if duplicate {
 			continue
+		}
+		if c.mcpPublisher != nil {
+			if err := c.mcpPublisher(leaf); err != nil {
+				c.logger.Printf("eland: publish MCP registry to adopted %s: %v", leaf, err)
+			}
 		}
 		go c.watchAdopted(managed)
 		message := fmt.Sprintf("Adopted running Hartebeest %s for issue %s (pid %d)", mode, issue, pid)

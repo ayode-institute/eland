@@ -39,3 +39,31 @@ func (SassabyRegistry) Append(leaf string, row InterventionRow) error {
 	_, writeErr := file.Write(append(encoded, '\n'))
 	return errors.Join(writeErr, file.Close())
 }
+
+// PublishMCP replaces the leaf's `@mcp` snapshot with this Eland instance's
+// running MCP servers. The registry is a fleet fact for the issue, not an
+// intervention, so it lives in its own collection and is REPLACED rather than
+// appended: a stale address is worse than no address.
+func (SassabyRegistry) PublishMCP(leaf string, registry MCPRegistry) error {
+	encoded, err := json.Marshal(registry)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(leaf, "@mcp")
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return err
+	}
+	_, writeErr := file.Write(append(encoded, '\n'))
+	return errors.Join(writeErr, file.Close())
+}
+
+// RemoveMCP drops the leaf's `@mcp` snapshot when this Eland stops owning the
+// servers it named.
+func (SassabyRegistry) RemoveMCP(leaf string) error {
+	err := os.Remove(filepath.Join(leaf, "@mcp"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
