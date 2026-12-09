@@ -291,6 +291,29 @@ Klipspringer reads `@mcp` when it builds an agent session and declares the
 ready development servers in the opencode config, so the tools exist from the
 agent's first turn.
 
+## Configuration files
+
+Eland reads two files from the operator's config directory; every other input is a flag.
+
+| File | Read by | Purpose |
+|---|---|---|
+| `~/.config/eland/mcp.json` | Eland | the MCP server set: each entry carries `name`, `command[]`, and optional `dir`, `silo`, `partition`. `--mcp-servers` may name another path. |
+| `~/.config/eland/runtime.json` | Hartebeest, from the same operator directory | the local runtime policy: `tmpRoot` and ordered `childEnvironment` entries. Optional; absent means the built-in defaults. |
+
+`runtime.json` belongs to this host and is never committed to a repository:
+
+```json
+{
+  "version": 1,
+  "tmpRoot": "/var/tmp/eland",
+  "childEnvironment": [
+    {"name": "GOCACHE", "mode": "replace", "value": "{{home}}/.cache/go-build"}
+  ]
+}
+```
+
+`tmpRoot` names the filesystem a run's scratch directory is created on (default `/dev/shm`). `childEnvironment` is applied in order; modes are `replace`, `prepend`, `append`, `unset` and `pass`; tokens are `{{home}}`, `{{projectDirectory}}` and `{{scratchDirectory}}`. Runtime-owned names (`OPENCODE_*`, `CMA_*`, the AWS credential keys, loader hooks) are refused.
+
 ## Build and check
 
 ```sh
