@@ -293,12 +293,13 @@ agent's first turn.
 
 ## Configuration files
 
-Eland reads two files from the operator's config directory; every other input is a flag.
+Eland reads three files from the operator's config directory; every other input is a flag.
 
 | File | Read by | Purpose |
 |---|---|---|
 | `~/.config/eland/mcp.json` | Eland | the MCP server set: each entry carries `name`, `command[]`, and optional `dir`, `silo`, `partition`. `--mcp-servers` may name another path. |
 | `~/.config/eland/runtime.json` | Hartebeest, from the same operator directory | the local runtime policy: `tmpRoot` and ordered `childEnvironment` entries. Optional; absent means the built-in defaults. |
+| `~/.config/eland/registry.json` | Eland | the Sassaby registry: `registryDirectory`, and an optional `mount` block (`ensure`, `sassaby`, `sourceDirectory`, `maxPadding`, `maxBytes`, `waitSeconds`, `logPath`). With `ensure`, Eland starts the mount and waits for the kernel to report `fuse.sassaby`; without it, a non-mounted root is reported and Eland continues only when the operator manages the mount elsewhere. |
 
 `runtime.json` belongs to this host and is never committed to a repository:
 
@@ -312,7 +313,7 @@ Eland reads two files from the operator's config directory; every other input is
 }
 ```
 
-`tmpRoot` names the filesystem a run's scratch directory is created on (default `/dev/shm`). `childEnvironment` is applied in order; modes are `replace`, `prepend`, `append`, `unset` and `pass`; tokens are `{{home}}`, `{{projectDirectory}}` and `{{scratchDirectory}}`. Runtime-owned names (`OPENCODE_*`, `CMA_*`, the AWS credential keys, loader hooks) are refused.
+`registry.json` is the host's registry declaration; `--sassaby-root` still wins when given. `tmpRoot` names the filesystem a run's scratch directory is created on (default `/dev/shm`). `childEnvironment` is applied in order; modes are `replace`, `prepend`, `append`, `unset` and `pass`; tokens are `{{home}}`, `{{projectDirectory}}` and `{{scratchDirectory}}`. Runtime-owned names (`OPENCODE_*`, `CMA_*`, the AWS credential keys, loader hooks) are refused.
 
 ## Build and check
 

@@ -45,6 +45,7 @@ func run() int {
 	klipspringer := flag.String("klipspringer", "klipspringer", "klipspringer executable used for steer and by Hartebeest")
 	wakeText := flag.String("wake-text", "", "literal wake text; empty uses the built-in progress prompt")
 	mcpServersPath := flag.String("mcp-servers", "", "JSON list of MCP servers Eland starts, owns, and registers in Sassaby")
+	registryConfigPath := flag.String("registry-config", eland.DefaultRegistryConfigPath(), "registry mount configuration path")
 	once := flag.Bool("once", false, "scan once and exit")
 	flag.CommandLine.SetOutput(os.Stderr)
 	flag.Parse()
@@ -53,8 +54,16 @@ func run() int {
 		log.Printf("eland: unexpected arguments: %v", flag.Args())
 		return 2
 	}
+	registryConfig, registryConfigErr := eland.LoadRegistryConfig(*registryConfigPath)
+	if registryConfigErr != nil {
+		log.Printf("eland: %v", registryConfigErr)
+		return 2
+	}
 	if *root == "" {
-		log.Printf("eland: --sassaby-root is required")
+		*root = registryConfig.RegistryDirectory
+	}
+	if *root == "" {
+		log.Printf("eland: --sassaby-root is required (or registryDirectory in %s)", *registryConfigPath)
 		return 2
 	}
 	if !filepath.IsAbs(*root) || filepath.Clean(*root) != *root {
@@ -70,6 +79,14 @@ func run() int {
 			log.Printf("eland: --listen %q: %v", *listen, err)
 			return 2
 		}
+	}
+
+	if registryConfig.RegistryDirectory == "" {
+		registryConfig.RegistryDirectory = *root
+	}
+	if err := eland.EnsureRegistryMount(registryConfig, log.Default()); err != nil {
+		log.Printf("eland: %v", err)
+		return 2
 	}
 
 	host, _ := os.Hostname()
