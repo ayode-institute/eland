@@ -9,6 +9,8 @@ package eland
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -669,5 +671,38 @@ func TestDiscoveryIgnoresDanglingAndOutsideLinks(t *testing.T) {
 	}
 	if links, err := discoverLive(filepath.Join(root, "absent")); err != nil || len(links) != 0 {
 		t.Fatalf("absent _live = %+v %v", links, err)
+	}
+}
+
+type countingMCP struct{ leaves []string }
+
+func (c *countingMCP) PublishTo(leaf string) error {
+	c.leaves = append(c.leaves, leaf)
+	return nil
+}
+
+// A run started outside Eland is still a live leaf. Every scan publishes this
+// instance's MCP registry to it, because that row is what Klipspringer reads
+// when it builds an agent's session; without it the agent is handed a prompt
+// that names servers it cannot reach.
+func TestScanPublishesMCPToEveryLiveLeaf(t *testing.T) {
+	root, live := newRoot(t)
+	leaf := makeLeaf(t, root, "project", "01", "project-00000001")
+	link(t, live, "project-00000001", leaf)
+	publisher := &countingMCP{}
+	monitor, err := New(Config{
+		Root: root, Interval: time.Second, StaleAfter: time.Minute,
+		Steer: &fakeSteer{}, Registry: &fakeRegistry{}, MCP: publisher,
+		Clock: time.Now, Host: "host", Run: "run",
+		Logger: log.New(io.Discard, "", 0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := monitor.Scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(publisher.leaves) != 1 || publisher.leaves[0] != leaf {
+		t.Fatalf("published to %v, want exactly [%s]", publisher.leaves, leaf)
 	}
 }

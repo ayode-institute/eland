@@ -91,6 +91,17 @@ func run() int {
 
 	host, _ := os.Hostname()
 	started := time.Now().UTC()
+	// The servers start before the monitor exists: every scan publishes this
+	// instance's registry to the live leaves, and the first scan must be able to.
+	var mcpServers *eland.MCPServers
+	if *mcpServersPath != "" && !*once {
+		var err error
+		if mcpServers, err = eland.StartMCPServers(*mcpServersPath, host, log.Default()); err != nil {
+			log.Printf("eland: %v", err)
+			return 2
+		}
+		defer mcpServers.Stop()
+	}
 	cfg := eland.Config{
 		Root:        *root,
 		StorageRoot: *storageRoot,
@@ -99,6 +110,7 @@ func run() int {
 		Cooldown:    *cooldown,
 		Steer:       eland.CommandSteerer{Binary: *klipspringer, Timeout: *commandTimeout},
 		Registry:    eland.SassabyRegistry{},
+		MCP:         mcpServers,
 		Host:        host,
 		Run: fmt.Sprintf("%s/%s/%s-%d-eland",
 			host, started.Format("20060102"), started.Format("150405.000000"), os.Getpid()),
@@ -115,14 +127,6 @@ func run() int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	var mcpServers *eland.MCPServers
-	if *mcpServersPath != "" && !*once {
-		if mcpServers, err = eland.StartMCPServers(*mcpServersPath, host, log.Default()); err != nil {
-			log.Printf("eland: %v", err)
-			return 2
-		}
-		defer mcpServers.Stop()
-	}
 	if *once {
 		if err := monitor.Scan(ctx); err != nil {
 			log.Printf("eland: scan: %v", err)

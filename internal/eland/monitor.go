@@ -21,6 +21,11 @@ import (
 // Config is the complete Eland configuration. There is deliberately no run-tree
 // or ready-file discovery: the Sassaby root and the optional storage root are the
 // only inputs.
+// MCPPublisher writes this Eland's running MCP servers to an issue leaf. The
+// leaf's `@mcp` row is what Klipspringer reads when it builds each agent's
+// session, so it must exist for every live run, not only for runs Eland started.
+type MCPPublisher interface{ PublishTo(string) error }
+
 type Config struct {
 	Root        string
 	StorageRoot string
@@ -29,6 +34,7 @@ type Config struct {
 	Cooldown    time.Duration
 	Steer       Steerer
 	Registry    Registry
+	MCP         MCPPublisher
 	Clock       func() time.Time
 	Host        string
 	Run         string
@@ -205,6 +211,14 @@ func (m *Monitor) Scan(ctx context.Context) error {
 	for _, link := range links {
 		if ctx.Err() != nil {
 			return nil
+		}
+		// Publish before the session is read: a step launched from this leaf may
+		// read `@mcp` at any moment, and a run started outside Eland would
+		// otherwise never be registered at all.
+		if m.cfg.MCP != nil {
+			if err := m.cfg.MCP.PublishTo(link.Leaf); err != nil {
+				m.cfg.Logger.Printf("eland: %s: publish @mcp: %v", link.Key, err)
+			}
 		}
 		session, ok := readSession(link.Leaf, link.Key)
 		if !ok {
