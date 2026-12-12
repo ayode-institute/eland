@@ -87,6 +87,12 @@ func run() int {
 		log.Printf("eland: %v", err)
 		return 2
 	}
+	// The queue runs on the same mount, so it is ensured after it: Sassaby first,
+	// then Nyala over it, and each step refuses rather than degrading.
+	if err := eland.EnsureQueueWorker(registryConfig, log.Default()); err != nil {
+		log.Printf("eland: %v", err)
+		return 2
+	}
 
 	host, _ := os.Hostname()
 	started := time.Now().UTC()
