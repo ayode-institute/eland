@@ -25,6 +25,9 @@ type RegistryConfig struct {
 	RegistryDirectory string      `json:"registryDirectory"`
 	Mount             MountConfig `json:"mount"`
 	Queue             QueueConfig `json:"queue"`
+	// StorageRoot is where host state that is not a document lives: the worker's
+	// pid file and log, which cannot sit inside the document store.
+	StorageRoot string `json:"storageRoot,omitempty"`
 }
 
 // QueueConfig declares the Nyala worker Eland ensures. Ensure is opt-in, and it
