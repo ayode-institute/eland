@@ -8,6 +8,10 @@ writes every action it takes to the issue leaf as `@interventions`.
 Eland is deliberately small. It does not dispatch work, own a queue or database,
 assign trains or stacks, restart or kill processes, or scan run directories.
 
+![A common eland young bull in Etosha National Park, Namibia](https://upload.wikimedia.org/wikipedia/commons/thumb/3/31/Taurotragus_oryx_-_young_bull_-_Etosha_2015.jpg/960px-Taurotragus_oryx_-_young_bull_-_Etosha_2015.jpg)
+
+*A common eland (Taurotragus oryx) young bull in Etosha National Park, Namibia; the common eland is the second-largest antelope in the world, after the giant eland. Photograph: Yathin S Krishnappa, CC BY-SA 4.0, via [Wikimedia Commons](https://commons.wikimedia.org/wiki/File:Taurotragus_oryx_-_young_bull_-_Etosha_2015.jpg).*
+
 ## Inputs: the Sassaby root and the storage root
 
 ```sh
@@ -339,3 +343,15 @@ make build     # bin/eland
 - A leaf with worker and observer instances is handled by `liveKey` and
   `instance`; the newest row in a shared collection is never assumed to belong
   to the instance being judged.
+
+## About ĀYŌDÈ
+
+ĀYŌDÈ is a public benefit corporation dedicated to advancing youth through
+opportunities in digital education. As part of that public mission, we develop our
+internal tooling in the open and release it under the [MIT License](LICENSE), so
+that what we build for our own programs can be inspected, reused and improved by
+anyone.
+
+This project is one of the components we have chosen to release; our educational
+platform and client applications are proprietary. Learn more at
+[ayode.institute](https://ayode.institute).
