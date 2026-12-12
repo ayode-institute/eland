@@ -105,49 +105,6 @@ func IsSassabyMount(dir string) (bool, error) {
 	return parseSassabyMount(string(raw), dir), nil
 }
 
-// SassabyMountFor returns the Sassaby mountpoint that contains dir — the
-// mountpoint itself or one of its ancestors — or "" when dir is not on a Sassaby
-// mount at all.
-//
-// The queue store lives in a subdirectory of the registry mount, and its
-// compare-and-swap is still the filesystem's: requiring the exact mountpoint
-// would refuse a layout that is already correct.
-func SassabyMountFor(dir string) (string, error) {
-	raw, err := os.ReadFile("/proc/self/mountinfo")
-	if err != nil {
-		return "", fmt.Errorf("%w: read mountinfo: %v", ErrRegistryConfig, err)
-	}
-	best, ok := sassabyAncestorIn(string(raw), dir)
-	if !ok {
-		return "", nil
-	}
-	return best, nil
-}
-
-// sassabyAncestorIn is the pure predicate SassabyMountFor wraps.
-func sassabyAncestorIn(mountinfo, dir string) (string, bool) {
-	clean := filepath.Clean(dir)
-	best := ""
-	for _, line := range strings.Split(mountinfo, "\n") {
-		left, right, ok := strings.Cut(line, " - ")
-		if !ok {
-			continue
-		}
-		fields := strings.Fields(left)
-		rightFields := strings.Fields(right)
-		if len(fields) < 5 || len(rightFields) == 0 || rightFields[0] != "fuse.sassaby" {
-			continue
-		}
-		mountpoint := filepath.Clean(unescapeMountPath(fields[4]))
-		if clean == mountpoint || strings.HasPrefix(clean, mountpoint+string(filepath.Separator)) {
-			if len(mountpoint) > len(best) {
-				best = mountpoint
-			}
-		}
-	}
-	return best, best != ""
-}
-
 // parseSassabyMount finds dir in one mountinfo document. The mountpoint is the
 // fifth space-separated field of the pre-separator half; the filesystem type
 // is the first field after " - ".
