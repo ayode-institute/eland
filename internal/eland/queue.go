@@ -19,8 +19,9 @@ import (
 )
 
 // queueMountCheck is the mount guard, as a variable so a test can exercise the
-// launch path without inventing a FUSE filesystem.
-var queueMountCheck = IsSassabyMount
+// launch path without inventing a FUSE filesystem. A queue store may sit in a
+// subdirectory of the mount.
+var queueMountCheck = SassabyMountFor
 
 // EnsureQueueWorker proves a Nyala worker is draining the queue and, when the
 // configuration asks for it, starts one and waits for it to stay up.
@@ -39,14 +40,14 @@ func EnsureQueueWorker(config RegistryConfig, logger *log.Logger) error {
 	if err != nil {
 		return err
 	}
-	mounted, err := queueMountCheck(storeRoot)
+	mountpoint, err := queueMountCheck(storeRoot)
 	if err != nil {
 		return err
 	}
-	if !mounted {
+	if mountpoint == "" {
 		// Nyala's compare-and-swap is the filesystem's; a plain directory would
 		// turn a claim into an overwrite, so this is refused rather than degraded.
-		return fmt.Errorf("%w: queue.storeRoot %s is not a Sassaby mount", ErrRegistryConfig, storeRoot)
+		return fmt.Errorf("%w: queue.storeRoot %s is not on a Sassaby mount", ErrRegistryConfig, storeRoot)
 	}
 	handlers := strings.TrimSpace(queue.Handlers)
 	if handlers == "" {

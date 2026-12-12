@@ -33,7 +33,7 @@ func fakeWorker(t *testing.T, dir string) string {
 func TestEnsureQueueWorkerRefusesWithoutAHandlersFile(t *testing.T) {
 	logger := log.New(os.Stderr, "", 0)
 	previousCheck := queueMountCheck
-	queueMountCheck = func(string) (bool, error) { return true, nil }
+	queueMountCheck = func(string) (string, error) { return "/mount", nil }
 	t.Cleanup(func() { queueMountCheck = previousCheck })
 	err := EnsureQueueWorker(RegistryConfig{
 		RegistryDirectory: t.TempDir(),
@@ -58,7 +58,7 @@ func TestEnsureQueueWorkerRefusesAPlainDirectory(t *testing.T) {
 		RegistryDirectory: dir,
 		Queue:             QueueConfig{Ensure: true, Handlers: handlers},
 	}, logger)
-	if err == nil || !strings.Contains(err.Error(), "not a Sassaby mount") {
+	if err == nil || !strings.Contains(err.Error(), "not on a Sassaby mount") {
 		t.Fatalf("error = %v, want a refusal naming the mount", err)
 	}
 }
@@ -115,7 +115,7 @@ func TestEnsureQueueWorkerLaunchesOnceAndAttaches(t *testing.T) {
 	// The mount guard is exercised by its own test; this one exercises launch and
 	// attach, so it stands in a mount for the duration.
 	previousCheck := queueMountCheck
-	queueMountCheck = func(string) (bool, error) { return true, nil }
+	queueMountCheck = func(string) (string, error) { return "/mount", nil }
 	t.Cleanup(func() { queueMountCheck = previousCheck })
 
 	logger := log.New(os.Stderr, "", 0)
@@ -151,5 +151,29 @@ func TestEnsureQueueWorkerLaunchesOnceAndAttaches(t *testing.T) {
 	}
 	if strings.TrimSpace(string(again)) != strconv.Itoa(pid) {
 		t.Fatalf("pid changed from %d to %q: a second worker was launched", pid, again)
+	}
+}
+
+// TestSassabyMountForAcceptsASubdirectory pins the layout decision: the queue
+// store lives under the registry mount, and the compare-and-swap it uses is
+// still the mount's, so requiring the exact mountpoint would refuse a correct
+// configuration.
+func TestSassabyMountForAcceptsASubdirectory(t *testing.T) {
+	mountinfo := "36 35 0:32 / /home/op/eland/registry rw,nosuid,nodev - fuse.sassaby sassaby rw\n" +
+		"37 35 0:33 / /home/op/eland/registry/_queue rw - fuse.sassaby sassaby rw\n"
+	// The parser reads /proc/self/mountinfo, so exercise the pure predicate.
+	best, ok := sassabyAncestorIn(mountinfo, "/home/op/eland/registry/_queue/deeper")
+	if !ok || best != "/home/op/eland/registry/_queue" {
+		t.Fatalf("ancestor = %q, %t; want the nearest mount", best, ok)
+	}
+	best, ok = sassabyAncestorIn(mountinfo, "/home/op/eland/registry/00")
+	if !ok || best != "/home/op/eland/registry" {
+		t.Fatalf("ancestor = %q, %t; want the registry mount", best, ok)
+	}
+	if _, ok := sassabyAncestorIn(mountinfo, "/home/op/elsewhere"); ok {
+		t.Fatal("a path outside every mount was accepted")
+	}
+	if _, ok := sassabyAncestorIn(mountinfo, "/home/op/eland/registryX"); ok {
+		t.Fatal("a sibling sharing a prefix was accepted as inside the mount")
 	}
 }
