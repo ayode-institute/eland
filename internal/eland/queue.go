@@ -70,6 +70,9 @@ func EnsureQueueWorker(config RegistryConfig, logger *log.Logger) error {
 		args = append(args, "--concurrency", strconv.Itoa(queue.Concurrency))
 	}
 	logPath := queueLogPath(config)
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
+		return fmt.Errorf("%w: %v", ErrRegistryConfig, err)
+	}
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return fmt.Errorf("%w: open queue log %s: %v", ErrRegistryConfig, logPath, err)
@@ -121,26 +124,29 @@ func queueStoreRoot(config RegistryConfig) (string, error) {
 	return root, nil
 }
 
+// queueStateDirectory is where the worker's pid file and log live. It is
+// deliberately outside the store: a document store accepts the documents Nyala
+// writes through its compare-and-swap and nothing else, so a plain file dropped
+// into it is refused by the filesystem rather than by us.
+func queueStateDirectory(config RegistryConfig) string {
+	if strings.TrimSpace(config.StorageRoot) != "" {
+		return filepath.Join(config.StorageRoot, "queue")
+	}
+	return filepath.Join(os.TempDir(), "eland-queue")
+}
+
 func queuePIDFile(config RegistryConfig) string {
 	if strings.TrimSpace(config.Queue.PIDFile) != "" {
 		return config.Queue.PIDFile
 	}
-	root, err := queueStoreRoot(config)
-	if err != nil {
-		return ""
-	}
-	return filepath.Join(root, "nyala.pid")
+	return filepath.Join(queueStateDirectory(config), "nyala.pid")
 }
 
 func queueLogPath(config RegistryConfig) string {
 	if strings.TrimSpace(config.Queue.LogPath) != "" {
 		return config.Queue.LogPath
 	}
-	root, err := queueStoreRoot(config)
-	if err != nil {
-		return filepath.Join(os.TempDir(), "eland-nyala.log")
-	}
-	return filepath.Join(root, "nyala.log")
+	return filepath.Join(queueStateDirectory(config), "nyala.log")
 }
 
 // workerRunning reports the pid of a live worker whose command line names the
