@@ -7,6 +7,8 @@
 package eland
 
 import (
+	"context"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -175,5 +177,46 @@ func TestSassabyMountForAcceptsASubdirectory(t *testing.T) {
 	}
 	if _, ok := sassabyAncestorIn(mountinfo, "/home/op/eland/registryX"); ok {
 		t.Fatal("a sibling sharing a prefix was accepted as inside the mount")
+	}
+}
+
+// TestMonitorReassertsTheQueueWorkerOnEachScan pins the supervision rule: the
+// worker is ensured after every scan, so one that dies is brought back without an
+// operator restarting Eland.
+func TestMonitorReassertsTheQueueWorkerOnEachScan(t *testing.T) {
+	ticks := make(chan struct{}, 4)
+	config := Config{
+		Root:       t.TempDir(),
+		Interval:   10 * time.Millisecond,
+		StaleAfter: time.Second,
+		Cooldown:   time.Second,
+		Registry:   SassabyRegistry{},
+		Steer:      CommandSteerer{Binary: "true"},
+		Host:       "test",
+		Run:        "test/run",
+		Logger:     log.New(io.Discard, "", 0),
+		OnTick:     func() { ticks <- struct{}{} },
+	}
+	monitor, err := New(config)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- monitor.Run(ctx) }()
+	select {
+	case <-ticks:
+	case <-time.After(3 * time.Second):
+		t.Fatal("a scan tick did not run the host work")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Run() did not return after cancellation")
 	}
 }

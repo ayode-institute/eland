@@ -34,6 +34,11 @@ type Config struct {
 	Run         string
 	WakeText    func(step string, idle time.Duration) string
 	Logger      *log.Logger
+	// OnTick runs after each scan, for host work that must be re-asserted rather
+	// than started once: the queue worker must be brought back if it dies, and a
+	// startup-only ensure would leave a host that looks healthy with nothing
+	// draining. A failure is logged by the callback and never aborts the monitor.
+	OnTick func()
 }
 
 type instanceState struct {
@@ -187,8 +192,17 @@ func (m *Monitor) Run(ctx context.Context) error {
 			if err := m.Scan(ctx); err != nil && ctx.Err() == nil {
 				m.cfg.Logger.Printf("eland: scan: %v", err)
 			}
+			m.tick()
 		}
 	}
+}
+
+// tick runs the host's per-scan work.
+func (m *Monitor) tick() {
+	if m.cfg.OnTick == nil {
+		return
+	}
+	m.cfg.OnTick()
 }
 
 // Scan reads one snapshot of _live and the leaves it names.

@@ -108,6 +108,13 @@ func run() int {
 		Run: fmt.Sprintf("%s/%s/%s-%d-eland",
 			host, started.Format("20060102"), started.Format("150405.000000"), os.Getpid()),
 		Logger: log.Default(),
+		// The queue worker is re-asserted on every scan, not only at startup: a
+		// worker that dies must come back without an operator restarting Eland.
+		OnTick: func() {
+			if err := eland.EnsureQueueWorker(registryConfig, log.Default()); err != nil {
+				log.Printf("eland: %v", err)
+			}
+		},
 	}
 	if *wakeText != "" {
 		cfg.WakeText = func(string, time.Duration) string { return *wakeText }
