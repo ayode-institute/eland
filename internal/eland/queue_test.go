@@ -1,0 +1,155 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+package eland
+
+import (
+	"log"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+// fakeWorker writes a shell script that stays alive, so the launch path can be
+// exercised without a real Nyala binary.
+func fakeWorker(t *testing.T, dir string) string {
+	t.Helper()
+	path := filepath.Join(dir, "nyala")
+	script := "#!/bin/sh\nwhile true; do sleep 1; done\n"
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// TestEnsureQueueWorkerRefusesWithoutAHandlersFile pins the configuration rule:
+// a worker with no declared handlers would refuse every job it claimed.
+func TestEnsureQueueWorkerRefusesWithoutAHandlersFile(t *testing.T) {
+	logger := log.New(os.Stderr, "", 0)
+	previousCheck := queueMountCheck
+	queueMountCheck = func(string) (bool, error) { return true, nil }
+	t.Cleanup(func() { queueMountCheck = previousCheck })
+	err := EnsureQueueWorker(RegistryConfig{
+		RegistryDirectory: t.TempDir(),
+		Queue:             QueueConfig{Ensure: true},
+	}, logger)
+	if err == nil || !strings.Contains(err.Error(), "queue.handlers") {
+		t.Fatalf("error = %v, want a refusal naming queue.handlers", err)
+	}
+}
+
+// TestEnsureQueueWorkerRefusesAPlainDirectory is the Sassaby requirement stated
+// as a test: Nyala's compare-and-swap is the filesystem's, so a plain directory
+// would turn a claim into an overwrite.
+func TestEnsureQueueWorkerRefusesAPlainDirectory(t *testing.T) {
+	dir := t.TempDir()
+	handlers := filepath.Join(dir, "handlers.json")
+	if err := os.WriteFile(handlers, []byte("[]"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logger := log.New(os.Stderr, "", 0)
+	err := EnsureQueueWorker(RegistryConfig{
+		RegistryDirectory: dir,
+		Queue:             QueueConfig{Ensure: true, Handlers: handlers},
+	}, logger)
+	if err == nil || !strings.Contains(err.Error(), "not a Sassaby mount") {
+		t.Fatalf("error = %v, want a refusal naming the mount", err)
+	}
+}
+
+// TestWorkerRunningAdoptsOnlyItsOwnProcess is the attach rule: a live pid whose
+// command line does not name the store is not a worker, and a stale pid file is
+// cleared rather than adopted.
+func TestWorkerRunningAdoptsOnlyItsOwnProcess(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "nyala.pid")
+
+	// This test process is alive, but it is not a worker for the store.
+	if pid, running := workerRunning(pidFile, "/store/root"); running || pid != 0 {
+		t.Fatalf("an absent pid file adopted pid %d", pid)
+	}
+	if err := os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if pid, running := workerRunning(pidFile, "/store/root"); running || pid != 0 {
+		t.Fatalf("a foreign live pid was adopted: %d", pid)
+	}
+	if _, err := os.Stat(pidFile); !os.IsNotExist(err) {
+		t.Fatalf("the stale pid file survived: %v", err)
+	}
+
+	// A dead pid is stale too.
+	if err := os.WriteFile(pidFile, []byte("999999\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, running := workerRunning(pidFile, "/store/root"); running {
+		t.Fatal("a dead pid was adopted")
+	}
+}
+
+// TestEnsureQueueWorkerLaunchesOnceAndAttaches is the launch-then-attach path: a
+// worker that stays up is recorded, and a second call adopts it instead of
+// starting a second one.
+func TestEnsureQueueWorkerLaunchesOnceAndAttaches(t *testing.T) {
+	dir := t.TempDir()
+	handlers := filepath.Join(dir, "handlers.json")
+	if err := os.WriteFile(handlers, []byte("[]"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	config := RegistryConfig{
+		RegistryDirectory: dir,
+		Queue: QueueConfig{
+			Ensure:     true,
+			Binary:     fakeWorker(t, dir),
+			StoreRoot:  dir, // the guard is skipped by the test hook below
+			Handlers:   handlers,
+			WaitMillis: 200,
+		},
+	}
+	// The mount guard is exercised by its own test; this one exercises launch and
+	// attach, so it stands in a mount for the duration.
+	previousCheck := queueMountCheck
+	queueMountCheck = func(string) (bool, error) { return true, nil }
+	t.Cleanup(func() { queueMountCheck = previousCheck })
+
+	logger := log.New(os.Stderr, "", 0)
+	if err := EnsureQueueWorker(config, logger); err != nil {
+		t.Fatalf("first ensure error = %v", err)
+	}
+	pidFile := queuePIDFile(config)
+	body, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("pid file: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(body)))
+	if err != nil {
+		t.Fatalf("pid file content %q", body)
+	}
+	t.Cleanup(func() {
+		if process, err := os.FindProcess(pid); err == nil {
+			_ = process.Kill()
+		}
+	})
+
+	// A second ensure adopts the running worker: no second process, same pid.
+	before := time.Now()
+	if err := EnsureQueueWorker(config, logger); err != nil {
+		t.Fatalf("second ensure error = %v", err)
+	}
+	if elapsed := time.Since(before); elapsed > time.Second {
+		t.Fatalf("the second ensure took %s: it launched again rather than attaching", elapsed)
+	}
+	again, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(again)) != strconv.Itoa(pid) {
+		t.Fatalf("pid changed from %d to %q: a second worker was launched", pid, again)
+	}
+}

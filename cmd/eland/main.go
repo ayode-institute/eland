@@ -44,7 +44,6 @@ func run() int {
 	hartebeest := flag.String("hartebeest", "hartebeest", "hartebeest executable used for run and resume")
 	klipspringer := flag.String("klipspringer", "klipspringer", "klipspringer executable used for steer and by Hartebeest")
 	wakeText := flag.String("wake-text", "", "literal wake text; empty uses the built-in progress prompt")
-	mcpServersPath := flag.String("mcp-servers", "", "JSON list of MCP servers Eland starts, owns, and registers in Sassaby")
 	registryConfigPath := flag.String("registry-config", eland.DefaultRegistryConfigPath(), "registry mount configuration path")
 	once := flag.Bool("once", false, "scan once and exit")
 	flag.CommandLine.SetOutput(os.Stderr)
@@ -88,6 +87,12 @@ func run() int {
 		log.Printf("eland: %v", err)
 		return 2
 	}
+	// The queue runs on the same mount, so it is ensured after it: Sassaby first,
+	// then Nyala over it, and each step refuses rather than degrading.
+	if err := eland.EnsureQueueWorker(registryConfig, log.Default()); err != nil {
+		log.Printf("eland: %v", err)
+		return 2
+	}
 
 	host, _ := os.Hostname()
 	started := time.Now().UTC()
@@ -115,14 +120,6 @@ func run() int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	var mcpServers *eland.MCPServers
-	if *mcpServersPath != "" && !*once {
-		if mcpServers, err = eland.StartMCPServers(*mcpServersPath, host, log.Default()); err != nil {
-			log.Printf("eland: %v", err)
-			return 2
-		}
-		defer mcpServers.Stop()
-	}
 	if *once {
 		if err := monitor.Scan(ctx); err != nil {
 			log.Printf("eland: scan: %v", err)
@@ -139,10 +136,6 @@ func run() int {
 	controller := eland.NewController(monitor, eland.SassabyRegistry{}, host, cfg.Run, *stopTimeout, log.Default())
 	hartebeestController := eland.NewHartebeestController(monitor, eland.SassabyRegistry{},
 		*hartebeest, *klipspringer, host, cfg.Run, *startGrace, *stopTimeout, log.Default())
-	if mcpServers != nil {
-		hartebeestController.SetMCPPublisher(mcpServers.PublishTo)
-		go mcpServers.RunHealth(ctx, *interval)
-	}
 	if adopted, adoptErr := hartebeestController.Adopt(); adoptErr != nil {
 		log.Printf("eland: adopt Hartebeest runs: %v", adoptErr)
 	} else if len(adopted) > 0 {

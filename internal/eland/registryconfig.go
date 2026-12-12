@@ -24,6 +24,21 @@ type RegistryConfig struct {
 	Version           int         `json:"version"`
 	RegistryDirectory string      `json:"registryDirectory"`
 	Mount             MountConfig `json:"mount"`
+	Queue             QueueConfig `json:"queue"`
+}
+
+// QueueConfig declares the Nyala worker Eland ensures. Ensure is opt-in, and it
+// requires a handlers file: a worker with no declared handlers would refuse every
+// job it claimed, which is a configuration defect rather than a worker.
+type QueueConfig struct {
+	Ensure      bool   `json:"ensure"`
+	Binary      string `json:"binary,omitempty"`
+	StoreRoot   string `json:"storeRoot,omitempty"`
+	Handlers    string `json:"handlers,omitempty"`
+	Concurrency int    `json:"concurrency,omitempty"`
+	PIDFile     string `json:"pidFile,omitempty"`
+	LogPath     string `json:"logPath,omitempty"`
+	WaitMillis  int    `json:"waitMillis,omitempty"`
 }
 
 // MountConfig declares the mount Eland ensures. Ensure is opt-in: a host that
@@ -112,6 +127,28 @@ func LoadRegistryConfig(path string) (RegistryConfig, error) {
 	}
 	if config.Mount.Ensure && config.Mount.SourceDirectory == "" {
 		return RegistryConfig{}, fmt.Errorf("%w: %s: mount.ensure needs mount.sourceDirectory", ErrRegistryConfig, expanded)
+	}
+	for name, value := range map[string]*string{
+		"queue.binary":    &config.Queue.Binary,
+		"queue.storeRoot": &config.Queue.StoreRoot,
+		"queue.handlers":  &config.Queue.Handlers,
+		"queue.pidFile":   &config.Queue.PIDFile,
+		"queue.logPath":   &config.Queue.LogPath,
+	} {
+		if strings.TrimSpace(*value) == "" {
+			continue
+		}
+		expandedValue, expandErr := expandHome(*value)
+		if expandErr != nil {
+			return RegistryConfig{}, expandErr
+		}
+		*value = expandedValue
+		if !filepath.IsAbs(*value) {
+			return RegistryConfig{}, fmt.Errorf("%w: %s: %s must be an absolute path", ErrRegistryConfig, expanded, name)
+		}
+	}
+	if config.Queue.Ensure && strings.TrimSpace(config.Queue.Handlers) == "" {
+		return RegistryConfig{}, fmt.Errorf("%w: %s: queue.ensure needs queue.handlers", ErrRegistryConfig, expanded)
 	}
 	return config, nil
 }
