@@ -232,6 +232,12 @@ func renderLaunchQueue(status LaunchQueueStatus) string {
 func renderLaunchEntry(entry LaunchEntry) string {
 	var out strings.Builder
 	fmt.Fprintf(&out, "ticket %d: %s", entry.Ticket, valueOr(entry.State, "unknown"))
+	if entry.Phase != "" {
+		fmt.Fprintf(&out, " (phase %s)", entry.Phase)
+	}
+	if entry.LegacyState != "" {
+		fmt.Fprintf(&out, " (legacy %s)", entry.LegacyState)
+	}
 	if entry.Position > 0 {
 		fmt.Fprintf(&out, " (position %d)", entry.Position)
 	}
@@ -245,11 +251,44 @@ func renderLaunchEntry(entry LaunchEntry) string {
 	if len(entry.RequiredResources) > 0 {
 		fmt.Fprintf(&out, "\nresources: %s", strings.Join(entry.RequiredResources, ", "))
 	}
+	if len(entry.PendingLease) > 0 {
+		fmt.Fprintf(&out, "\npending lease: %s", strings.Join(entry.PendingLease, ", "))
+	}
+	if entry.HeldBy != "" {
+		fmt.Fprintf(&out, "\nheld by: %s", entry.HeldBy)
+	}
+	if entry.ExpiresAt != "" {
+		fmt.Fprintf(&out, "\nexpires: %s", entry.ExpiresAt)
+	}
 	if len(entry.Blockers) > 0 {
 		fmt.Fprintf(&out, "\nblocked by: %s", strings.Join(entry.Blockers, ", "))
 	}
 	if entry.Attempts > 0 {
 		fmt.Fprintf(&out, "\nattempts: %d", entry.Attempts)
+	}
+	if entry.RetryCount > 0 {
+		fmt.Fprintf(&out, "\nretry count: %d", entry.RetryCount)
+	}
+	if entry.Gate != "" {
+		fmt.Fprintf(&out, "\ngate: %s (%s)", entry.Gate, valueOr(entry.GateResult, "unknown"))
+	}
+	if entry.Question != "" {
+		fmt.Fprintf(&out, "\nquestion: %s", entry.Question)
+	}
+	if entry.Finding != "" {
+		fmt.Fprintf(&out, "\nfinding: %s", entry.Finding)
+	}
+	if entry.AbandonedBy != "" {
+		fmt.Fprintf(&out, "\nabandoned by: %s", entry.AbandonedBy)
+	}
+	if entry.AbandonReason != "" {
+		fmt.Fprintf(&out, "\nabandon reason: %s", entry.AbandonReason)
+	}
+	if entry.DecidedAt != "" {
+		fmt.Fprintf(&out, "\ndecided at: %s", entry.DecidedAt)
+	}
+	if entry.AuthorityError != "" {
+		fmt.Fprintf(&out, "\nauthority error: %s", entry.AuthorityError)
 	}
 	if entry.LastError != "" {
 		fmt.Fprintf(&out, "\nlast error: %s", entry.LastError)

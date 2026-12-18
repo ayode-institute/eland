@@ -28,9 +28,11 @@ func writeHeldLease(t *testing.T, stateDir string) {
 
 func startHartebeestChild(t *testing.T, runDir string, ignoreInterrupt bool) *exec.Cmd {
 	t.Helper()
+	marker := filepath.Join(t.TempDir(), "signal-ready")
 	command := exec.Command(os.Args[0], "resume", "--run", runDir)
 	command.Args[0] = "hartebeest"
-	command.Env = append(os.Environ(), "ELAND_TEST_CHILD=hartebeest", "ELAND_TEST_RUN_DIR="+runDir)
+	command.Env = append(os.Environ(), "ELAND_TEST_CHILD=hartebeest", "ELAND_TEST_RUN_DIR="+runDir,
+		"ELAND_TEST_SIGNAL_READY="+marker)
 	if ignoreInterrupt {
 		command.Env = append(command.Env, "ELAND_TEST_IGNORE_INT=1")
 	}
@@ -42,14 +44,19 @@ func startHartebeestChild(t *testing.T, runDir string, ignoreInterrupt bool) *ex
 		_, _ = command.Process.Wait()
 	})
 	waitFor(t, func() bool { return hartebeestProcess(command.Process.Pid) })
+	waitFor(t, func() bool {
+		_, err := os.Stat(marker)
+		return err == nil
+	})
 	return command
 }
 
-func startKlipspringerChild(t *testing.T, readyFile string) *exec.Cmd {
+func startKlipspringerChild(t *testing.T, readyFile, marker string) *exec.Cmd {
 	t.Helper()
 	command := exec.Command(os.Args[0], "run")
 	command.Args[0] = "klipspringer"
-	command.Env = append(os.Environ(), "ELAND_TEST_CHILD=klipspringer", "ELAND_TEST_READY="+readyFile)
+	command.Env = append(os.Environ(), "ELAND_TEST_CHILD=klipspringer", "ELAND_TEST_READY="+readyFile,
+		"ELAND_TEST_SIGNAL_READY="+marker)
 	if err := command.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -57,10 +64,12 @@ func startKlipspringerChild(t *testing.T, readyFile string) *exec.Cmd {
 		_ = command.Process.Kill()
 		_, _ = command.Process.Wait()
 	})
-	waitFor(t, func() bool {
-		_, err := os.Stat(readyFile)
-		return err == nil
-	})
+	for _, path := range []string{readyFile, marker} {
+		waitFor(t, func() bool {
+			_, err := os.Stat(path)
+			return err == nil
+		})
+	}
 	return command
 }
 
@@ -131,7 +140,8 @@ func TestKlipspringerStopReportsAStaleLease(t *testing.T) {
 	controller := testController(t, root, &now, &fakeSteer{}, registry, time.Second)
 	controller.SetLeaseInspector(&fakeLeaseInspector{status: &LeaseStatus{LeaseID: "lse_427", Valid: true}})
 	readyFile := filepath.Join(t.TempDir(), "ready.json")
-	child := startKlipspringerChild(t, readyFile)
+	marker := filepath.Join(t.TempDir(), "signal-ready")
+	child := startKlipspringerChild(t, readyFile, marker)
 	stateDir := t.TempDir()
 	writeHeldLease(t, stateDir)
 	target := stopTarget{

@@ -30,14 +30,58 @@ const (
 	LaunchKindRun   = "run"
 	LaunchKindRoute = "route"
 
-	LaunchPending      = "pending"
-	LaunchStarting     = "starting"
-	LaunchRunning      = "running"
-	LaunchLeasePending = "lease-pending"
-	LaunchFailed       = "failed"
-	LaunchDone         = "done"
-	LaunchCancelled    = "cancelled"
+	LaunchQueued          = "queued"
+	LaunchActive          = "active"
+	LaunchWaitingForLease = "waiting-for-lease"
+	LaunchNeedsHuman      = "needs-human"
+	LaunchFailed          = "failed"
+	LaunchCompleted       = "completed"
+	LaunchAbandoned       = "abandoned"
 )
+
+// launchLegacyStates maps old persisted tokens to the canonical state and the
+// internal phase a reader must expose. Writers never emit the old tokens.
+var launchLegacyStates = map[string]struct {
+	state string
+	phase string
+}{
+	"pending":       {state: LaunchQueued},
+	"starting":      {state: LaunchActive, phase: "starting"},
+	"running":       {state: LaunchActive, phase: "running"},
+	"lease-pending": {state: LaunchWaitingForLease},
+	"done":          {state: LaunchCompleted},
+	"cancelled":     {state: LaunchAbandoned},
+}
+
+// CanonicalLaunchState maps one persisted queue token to the canonical state.
+// A legacy token is returned with its phase so the reader can expose it without
+// rewriting the row.
+func CanonicalLaunchState(raw string) (state, phase string, legacy bool, err error) {
+	switch raw {
+	case LaunchQueued, LaunchActive, LaunchWaitingForLease, LaunchNeedsHuman,
+		LaunchFailed, LaunchCompleted, LaunchAbandoned:
+		return raw, "", false, nil
+	}
+	if mapped, ok := launchLegacyStates[raw]; ok {
+		return mapped.state, mapped.phase, true, nil
+	}
+	return "", "", false, fmt.Errorf("launch queue state %q is not recognized", raw)
+}
+
+// ValidateAbandonedEntry is the write-time authority guard for the queue.
+func ValidateAbandonedEntry(actor, reason, decidedAt string) error {
+	actor = strings.TrimSpace(actor)
+	if !strings.HasPrefix(actor, "human:") && !strings.HasPrefix(actor, "policy:") {
+		return fmt.Errorf("abandonedBy %q must be human:<identity> or policy:<name>", actor)
+	}
+	if strings.TrimSpace(reason) == "" {
+		return fmt.Errorf("abandonReason is required for abandoned")
+	}
+	if _, err := time.Parse(time.RFC3339, strings.TrimSpace(decidedAt)); err != nil {
+		return fmt.Errorf("decidedAt %q is not RFC3339: %v", decidedAt, err)
+	}
+	return nil
+}
 
 const launchRecordVersion = 1
 
@@ -61,18 +105,37 @@ type LaunchEntry struct {
 	Priority          int      `json:"priority,omitempty"`
 	RequiredResources []string `json:"requiredResources"`
 	State             string   `json:"state"`
-	Action            string   `json:"action,omitempty"`
-	RequestedAt       string   `json:"requestedAt"`
-	UpdatedAt         string   `json:"updatedAt,omitempty"`
-	StartedAt         string   `json:"startedAt,omitempty"`
-	Attempts          int      `json:"attempts"`
-	LastAttemptAt     string   `json:"lastAttemptAt,omitempty"`
-	NextAttemptAt     string   `json:"nextAttemptAt,omitempty"`
-	LastError         string   `json:"lastError,omitempty"`
-	Blockers          []string `json:"blockers"`
-	Position          int      `json:"position,omitempty"`
-	PID               int      `json:"pid,omitempty"`
-	LogPath           string   `json:"logPath,omitempty"`
+	// Phase is Eland's internal detail (starting/running); the persisted
+	// workflow state is active.
+	Phase         string   `json:"phase,omitempty"`
+	Action        string   `json:"action,omitempty"`
+	RequestedAt   string   `json:"requestedAt"`
+	UpdatedAt     string   `json:"updatedAt,omitempty"`
+	StartedAt     string   `json:"startedAt,omitempty"`
+	Attempts      int      `json:"attempts"`
+	LastAttemptAt string   `json:"lastAttemptAt,omitempty"`
+	NextAttemptAt string   `json:"nextAttemptAt,omitempty"`
+	LastError     string   `json:"lastError,omitempty"`
+	Blockers      []string `json:"blockers"`
+	Position      int      `json:"position,omitempty"`
+	PID           int      `json:"pid,omitempty"`
+	LogPath       string   `json:"logPath,omitempty"`
+	// Workflow attributes. They are not states.
+	Gate          string   `json:"gate,omitempty"`
+	GateResult    string   `json:"gateResult,omitempty"`
+	Question      string   `json:"question,omitempty"`
+	Finding       string   `json:"finding,omitempty"`
+	PendingLease  []string `json:"pendingLease,omitempty"`
+	HeldBy        string   `json:"heldBy,omitempty"`
+	ExpiresAt     string   `json:"expiresAt,omitempty"`
+	RetryCount    int      `json:"retryCount,omitempty"`
+	AbandonedBy   string   `json:"abandonedBy,omitempty"`
+	AbandonReason string   `json:"abandonReason,omitempty"`
+	DecidedAt     string   `json:"decidedAt,omitempty"`
+	// LegacyState and AuthorityError are reader annotations. appendLocked clears
+	// them before persisting, so they never rewrite historical rows.
+	LegacyState    string `json:"legacyState,omitempty"`
+	AuthorityError string `json:"authorityError,omitempty"`
 }
 
 // LaunchRequest asks to put one run or route in the queue.
@@ -159,8 +222,24 @@ func OpenLaunchQueue(registryRoot, storageRoot string, now func() time.Time, log
 		if err := json.Unmarshal([]byte(line), &entry); err != nil {
 			return nil, fmt.Errorf("launch queue %s line %d: %w", queue.path, index+1, err)
 		}
-		if entry.Version != launchRecordVersion || entry.Ticket == 0 || !knownLaunchState(entry.State) {
+		if entry.Version != launchRecordVersion || entry.Ticket == 0 {
 			return nil, fmt.Errorf("launch queue %s line %d is incomplete", queue.path, index+1)
+		}
+		state, phase, legacy, stateErr := CanonicalLaunchState(entry.State)
+		if stateErr != nil {
+			return nil, fmt.Errorf("launch queue %s line %d: %w", queue.path, index+1, stateErr)
+		}
+		if legacy {
+			entry.LegacyState = entry.State
+			if entry.Phase == "" {
+				entry.Phase = phase
+			}
+		}
+		entry.State = state
+		if entry.State == LaunchAbandoned {
+			if err := ValidateAbandonedEntry(entry.AbandonedBy, entry.AbandonReason, entry.DecidedAt); err != nil {
+				entry.AuthorityError = err.Error()
+			}
 		}
 		queue.entries[entry.Ticket] = entry
 		if entry.Ticket >= queue.nextTicket {
@@ -216,7 +295,7 @@ func (q *LaunchQueue) Enqueue(request LaunchRequest) (LaunchEntry, bool, error) 
 		Version: launchRecordVersion, Ticket: q.nextTicket, IdempotencyKey: key,
 		Kind: kind, Path: path, RunDir: launchRunDir(kind, path), Issue: issue,
 		Priority: request.Priority, RequiredResources: resources,
-		State: LaunchPending, Action: "enqueue", RequestedAt: now, UpdatedAt: now,
+		State: LaunchQueued, Action: "enqueue", RequestedAt: now, UpdatedAt: now,
 		Blockers: []string{}, LogPath: logPath,
 	}
 	if err := q.appendLocked(entry); err != nil {
@@ -229,24 +308,41 @@ func (q *LaunchQueue) Enqueue(request LaunchRequest) (LaunchEntry, bool, error) 
 
 // Cancel makes an entry terminal without touching the leaf or any run. A live
 // Hartebeest process must be stopped first; cancellation is not a process kill.
-func (q *LaunchQueue) Cancel(ticket uint64) (LaunchEntry, error) {
+// The actor and reason are the authorized decision: an agent may propose
+// abandonment through needs-human, but only human:/policy: may cancel here.
+func (q *LaunchQueue) Cancel(ticket uint64, actor, reason string) (LaunchEntry, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	entry, ok := q.entries[ticket]
 	if !ok {
 		return LaunchEntry{}, fmt.Errorf("no queue entry for ticket %d", ticket)
 	}
-	if entry.State == LaunchCancelled || entry.State == LaunchDone {
+	if entry.State == LaunchAbandoned || entry.State == LaunchCompleted {
 		return entry, fmt.Errorf("ticket %d is already terminal (%s)", ticket, entry.State)
 	}
-	if entry.PID > 0 && (entry.State == LaunchStarting || entry.State == LaunchRunning || entry.State == LaunchLeasePending) {
+	if entry.PID > 0 && entry.State == LaunchActive {
 		return entry, fmt.Errorf("ticket %d is owned by a live Hartebeest process (pid %d); stop it first", ticket, entry.PID)
 	}
-	entry.State = LaunchCancelled
+	now := q.now().UTC().Format(time.RFC3339Nano)
+	if err := ValidateAbandonedEntry(actor, reason, now); err != nil {
+		return entry, err
+	}
+	entry.State = LaunchAbandoned
+	entry.Phase = ""
 	entry.Action = "cancel"
+	entry.AbandonedBy = strings.TrimSpace(actor)
+	entry.AbandonReason = strings.TrimSpace(reason)
+	entry.DecidedAt = now
+	entry.PID = 0
 	entry.Blockers = []string{}
+	entry.PendingLease = nil
+	entry.HeldBy = ""
+	entry.ExpiresAt = ""
+	entry.RetryCount = 0
 	entry.LastError = ""
-	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
+	entry.Question = ""
+	entry.Finding = ""
+	entry.UpdatedAt = now
 	if err := q.appendLocked(entry); err != nil {
 		return entry, err
 	}
@@ -309,7 +405,7 @@ func (q *LaunchQueue) RefreshBlockers(held map[string]bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for ticket, entry := range q.entries {
-		if entry.State != LaunchPending && entry.State != LaunchLeasePending {
+		if entry.State != LaunchQueued && entry.State != LaunchWaitingForLease {
 			continue
 		}
 		if entry.PID > 0 {
@@ -336,7 +432,7 @@ func (q *LaunchQueue) ClaimNext(at time.Time, held map[string]bool) (LaunchEntry
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for _, entry := range q.entriesLocked() {
-		if entry.State != LaunchPending && entry.State != LaunchLeasePending {
+		if entry.State != LaunchQueued && entry.State != LaunchWaitingForLease {
 			continue
 		}
 		if entry.PID > 0 || len(entry.Blockers) > 0 {
@@ -348,8 +444,15 @@ func (q *LaunchQueue) ClaimNext(at time.Time, held map[string]bool) (LaunchEntry
 				continue
 			}
 		}
-		entry.State = LaunchStarting
+		entry.State = LaunchActive
+		entry.Phase = "starting"
 		entry.Action = "starting"
+		entry.PendingLease = nil
+		entry.HeldBy = ""
+		entry.ExpiresAt = ""
+		entry.RetryCount = 0
+		entry.Question = ""
+		entry.Finding = ""
 		entry.Attempts++
 		entry.LastAttemptAt = at.UTC().Format(time.RFC3339Nano)
 		entry.StartedAt = ""
@@ -373,7 +476,8 @@ func (q *LaunchQueue) MarkStarted(ticket uint64, result HartebeestResult, at tim
 	if !ok {
 		return
 	}
-	entry.State = LaunchRunning
+	entry.State = LaunchActive
+	entry.Phase = "running"
 	entry.Action = "start"
 	entry.PID = result.PID
 	entry.RunDir = result.Run
@@ -387,6 +491,12 @@ func (q *LaunchQueue) MarkStarted(ticket uint64, result HartebeestResult, at tim
 	entry.LogPath = result.LogPath
 	entry.LastError = ""
 	entry.Blockers = []string{}
+	entry.PendingLease = nil
+	entry.HeldBy = ""
+	entry.ExpiresAt = ""
+	entry.RetryCount = 0
+	entry.Question = ""
+	entry.Finding = ""
 	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
 	if err := q.appendLocked(entry); err != nil {
 		q.logger.Printf("eland: launch queue append: %v", err)
@@ -405,11 +515,19 @@ func (q *LaunchQueue) MarkStartFailed(ticket uint64, reason string, at time.Time
 	}
 	entry.PID = 0
 	entry.LastError = reason
+	entry.PendingLease = nil
+	entry.HeldBy = ""
+	entry.ExpiresAt = ""
+	entry.RetryCount = 0
+	entry.Question = ""
+	entry.Finding = ""
 	if maxAttempts > 0 && entry.Attempts >= maxAttempts {
 		entry.State = LaunchFailed
+		entry.Phase = ""
 		entry.Action = "failed"
 	} else {
-		entry.State = LaunchPending
+		entry.State = LaunchQueued
+		entry.Phase = ""
 		entry.Action = "start-failed"
 		delay := backoff
 		if delay <= 0 {
@@ -440,10 +558,17 @@ func (q *LaunchQueue) MarkDone(ticket uint64, reason string, at time.Time) {
 	if !ok {
 		return
 	}
-	entry.State = LaunchDone
+	entry.State = LaunchCompleted
+	entry.Phase = ""
 	entry.Action = "done"
 	entry.PID = 0
 	entry.Blockers = []string{}
+	entry.PendingLease = nil
+	entry.HeldBy = ""
+	entry.ExpiresAt = ""
+	entry.RetryCount = 0
+	entry.Question = ""
+	entry.Finding = ""
 	entry.LastError = ""
 	if entry.StartedAt == "" {
 		entry.StartedAt = at.UTC().Format(time.RFC3339Nano)
@@ -465,8 +590,16 @@ func (q *LaunchQueue) MarkFailed(ticket uint64, reason string, at time.Time) {
 		return
 	}
 	entry.State = LaunchFailed
+	entry.Phase = ""
 	entry.Action = "failed"
 	entry.PID = 0
+	entry.Blockers = []string{}
+	entry.PendingLease = nil
+	entry.HeldBy = ""
+	entry.ExpiresAt = ""
+	entry.RetryCount = 0
+	entry.Question = ""
+	entry.Finding = ""
 	entry.LastError = reason
 	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
 	if err := q.appendLocked(entry); err != nil {
@@ -477,22 +610,63 @@ func (q *LaunchQueue) MarkFailed(ticket uint64, reason string, at time.Time) {
 }
 
 // MarkLeasePending records that Hartebeest is alive and waiting for a lease, or
-// that it stopped on a lease denial and the entry is queued for a resume.
-func (q *LaunchQueue) MarkLeasePending(ticket uint64, pid int, blockers []string, reason string) {
+// that it stopped on a lease denial and the entry is queued for a resume. The
+// pending keys, holder, expiry and retry count are attributes, not states.
+func (q *LaunchQueue) MarkLeasePending(ticket uint64, pid int, pendingLease []string, heldBy, expiresAt string, retryCount int, reason string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	entry, ok := q.entries[ticket]
 	if !ok {
 		return
 	}
-	blockers = normalizeResources(blockers)
-	if entry.State == LaunchLeasePending && entry.PID == pid && sameStrings(entry.Blockers, blockers) {
+	pendingLease = normalizeResources(pendingLease)
+	if entry.State == LaunchWaitingForLease && entry.PID == pid &&
+		sameStrings(entry.PendingLease, pendingLease) && entry.HeldBy == heldBy &&
+		entry.ExpiresAt == expiresAt && entry.RetryCount == retryCount {
 		return
 	}
-	entry.State = LaunchLeasePending
-	entry.Action = "lease-pending"
+	entry.State = LaunchWaitingForLease
+	entry.Phase = ""
+	entry.Action = "waiting-for-lease"
 	entry.PID = pid
-	entry.Blockers = blockers
+	entry.Blockers = append([]string(nil), pendingLease...)
+	entry.PendingLease = append([]string(nil), pendingLease...)
+	entry.HeldBy = heldBy
+	entry.ExpiresAt = expiresAt
+	entry.RetryCount = retryCount
+	entry.LastError = reason
+	entry.Question = ""
+	entry.Finding = ""
+	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
+	if err := q.appendLocked(entry); err != nil {
+		q.logger.Printf("eland: launch queue append: %v", err)
+	} else {
+		q.entries[ticket] = entry
+	}
+}
+
+// MarkNeedsHuman parks an entry for an authorized decision. It is never claimed
+// and never auto-cancelled.
+func (q *LaunchQueue) MarkNeedsHuman(ticket uint64, question, finding, reason string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	entry, ok := q.entries[ticket]
+	if !ok {
+		return
+	}
+	if entry.State == LaunchNeedsHuman && entry.Question == question && entry.Finding == finding {
+		return
+	}
+	entry.State = LaunchNeedsHuman
+	entry.Phase = ""
+	entry.Action = "needs-human"
+	entry.PID = 0
+	entry.Blockers = []string{}
+	entry.PendingLease = nil
+	entry.HeldBy = ""
+	entry.ExpiresAt = ""
+	entry.Question = question
+	entry.Finding = finding
 	entry.LastError = reason
 	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
 	if err := q.appendLocked(entry); err != nil {
@@ -500,6 +674,40 @@ func (q *LaunchQueue) MarkLeasePending(ticket uint64, pid int, blockers []string
 	} else {
 		q.entries[ticket] = entry
 	}
+}
+
+// MarkAbandoned records an authorized decision already present in the writer's
+// record. It is not the proposal path: an agent proposal writes needs-human.
+func (q *LaunchQueue) MarkAbandoned(ticket uint64, actor, reason, decidedAt string) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	entry, ok := q.entries[ticket]
+	if !ok {
+		return fmt.Errorf("no queue entry for ticket %d", ticket)
+	}
+	if err := ValidateAbandonedEntry(actor, reason, decidedAt); err != nil {
+		return err
+	}
+	entry.State = LaunchAbandoned
+	entry.Phase = ""
+	entry.Action = "abandoned"
+	entry.PID = 0
+	entry.Blockers = []string{}
+	entry.PendingLease = nil
+	entry.HeldBy = ""
+	entry.ExpiresAt = ""
+	entry.AbandonedBy = strings.TrimSpace(actor)
+	entry.AbandonReason = strings.TrimSpace(reason)
+	entry.DecidedAt = strings.TrimSpace(decidedAt)
+	entry.Question = ""
+	entry.Finding = ""
+	entry.LastError = ""
+	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
+	if err := q.appendLocked(entry); err != nil {
+		return err
+	}
+	q.entries[ticket] = entry
+	return nil
 }
 
 // MarkRunning returns a live process with no pending lease to running.
@@ -510,13 +718,17 @@ func (q *LaunchQueue) MarkRunning(ticket uint64, pid int) {
 	if !ok {
 		return
 	}
-	if entry.State == LaunchRunning && entry.PID == pid {
+	if entry.State == LaunchActive && entry.Phase == "running" && entry.PID == pid {
 		return
 	}
-	entry.State = LaunchRunning
+	entry.State = LaunchActive
+	entry.Phase = "running"
 	entry.Action = "running"
 	entry.PID = pid
 	entry.Blockers = []string{}
+	entry.PendingLease = nil
+	entry.HeldBy = ""
+	entry.ExpiresAt = ""
 	entry.LastError = ""
 	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
 	if err := q.appendLocked(entry); err != nil {
@@ -531,6 +743,9 @@ func (q *LaunchQueue) MarkRunning(ticket uint64, pid int) {
 func (q *LaunchQueue) appendLocked(entry LaunchEntry) error {
 	entry.Version = launchRecordVersion
 	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
+	entry.LegacyState = ""
+	entry.AuthorityError = ""
+	entry.Position = 0
 	encoded, err := json.Marshal(entry)
 	if err != nil {
 		return err
@@ -610,18 +825,15 @@ func launchRunDir(kind, path string) string {
 
 func activeLaunchState(state string) bool {
 	switch state {
-	case LaunchPending, LaunchStarting, LaunchRunning, LaunchLeasePending, LaunchFailed:
+	case LaunchQueued, LaunchActive, LaunchWaitingForLease, LaunchNeedsHuman, LaunchFailed:
 		return true
 	}
 	return false
 }
 
 func knownLaunchState(state string) bool {
-	switch state {
-	case LaunchPending, LaunchStarting, LaunchRunning, LaunchLeasePending, LaunchFailed, LaunchDone, LaunchCancelled:
-		return true
-	}
-	return false
+	_, _, _, err := CanonicalLaunchState(state)
+	return err == nil
 }
 
 func normalizeResources(resources []string) []string {
@@ -730,6 +942,8 @@ func deriveLaunchResources(kind, path, issue, storageRoot string) ([]string, err
 	return normalizeResources(keys), nil
 }
 
+const leaseSnapshotPending = "lease-pending"
+
 type launchLeaseSnapshot struct {
 	State     string   `json:"state"`
 	LeaseID   string   `json:"leaseId"`
@@ -743,22 +957,24 @@ type launchLeaseSnapshot struct {
 	} `json:"pending"`
 }
 
-func readLaunchLeaseSnapshot(runDir, issue, storageRoot string) (launchLeaseSnapshot, bool) {
-	stateDir := ""
+func launchStateDir(runDir, issue, storageRoot string) string {
 	if body, err := os.ReadFile(filepath.Join(runDir, "planning.json")); err == nil {
 		var planning struct {
 			StateDir string `json:"stateDir"`
 		}
-		if json.Unmarshal(body, &planning) == nil {
-			stateDir = planning.StateDir
+		if json.Unmarshal(body, &planning) == nil && strings.TrimSpace(planning.StateDir) != "" {
+			return planning.StateDir
 		}
 	}
-	if stateDir == "" {
-		project, number, ok := splitIssueRef(issue)
-		if ok && storageRoot != "" {
-			stateDir = filepath.Join(storageRoot, project, number, "state")
-		}
+	project, number, ok := splitIssueRef(issue)
+	if ok && storageRoot != "" {
+		return filepath.Join(storageRoot, project, number, "state")
 	}
+	return ""
+}
+
+func readLaunchLeaseSnapshot(runDir, issue, storageRoot string) (launchLeaseSnapshot, bool) {
+	stateDir := launchStateDir(runDir, issue, storageRoot)
 	if stateDir == "" {
 		return launchLeaseSnapshot{}, false
 	}
@@ -766,7 +982,7 @@ func readLaunchLeaseSnapshot(runDir, issue, storageRoot string) (launchLeaseSnap
 	if !ok {
 		return launchLeaseSnapshot{}, false
 	}
-	if snapshot.State == LaunchLeasePending {
+	if snapshot.State == leaseSnapshotPending {
 		if snapshot.Pending != nil && len(snapshot.Pending.Keys) > 0 {
 			snapshot.Keys = append([]string(nil), snapshot.Pending.Keys...)
 		}
@@ -791,6 +1007,68 @@ func readLeaseSnapshotFile(stateDir string) (launchLeaseSnapshot, bool) {
 	var snapshot launchLeaseSnapshot
 	if json.Unmarshal(body, &snapshot) != nil {
 		return launchLeaseSnapshot{}, false
+	}
+	return snapshot, true
+}
+
+// workflowSnapshot is the writer-read canonical workflow record at
+// <stateDir>/workflow.json. It is separate from the lease state.
+type workflowSnapshot struct {
+	State          string   `json:"state"`
+	Phase          string   `json:"phase,omitempty"`
+	Gate           string   `json:"gate,omitempty"`
+	GateResult     string   `json:"gateResult,omitempty"`
+	LastError      string   `json:"lastError,omitempty"`
+	RetryCount     int      `json:"retryCount,omitempty"`
+	PendingLease   []string `json:"pendingLease,omitempty"`
+	HeldBy         string   `json:"heldBy,omitempty"`
+	ExpiresAt      string   `json:"expiresAt,omitempty"`
+	Question       string   `json:"question,omitempty"`
+	Finding        string   `json:"finding,omitempty"`
+	AbandonedBy    string   `json:"abandonedBy,omitempty"`
+	AbandonReason  string   `json:"abandonReason,omitempty"`
+	DecidedAt      string   `json:"decidedAt,omitempty"`
+	LegacyState    string   `json:"-"`
+	AuthorityError string   `json:"-"`
+}
+
+func readWorkflowSnapshot(runDir, issue, storageRoot string) (workflowSnapshot, bool) {
+	stateDir := launchStateDir(runDir, issue, storageRoot)
+	if stateDir == "" {
+		return workflowSnapshot{}, false
+	}
+	return readWorkflowSnapshotFile(stateDir)
+}
+
+func readWorkflowSnapshotFile(stateDir string) (workflowSnapshot, bool) {
+	if strings.TrimSpace(stateDir) == "" {
+		return workflowSnapshot{}, false
+	}
+	body, err := os.ReadFile(filepath.Join(stateDir, "workflow.json"))
+	if err != nil {
+		return workflowSnapshot{}, false
+	}
+	var snapshot workflowSnapshot
+	if err := json.Unmarshal(body, &snapshot); err != nil {
+		return workflowSnapshot{AuthorityError: "workflow.json is unreadable: " + err.Error()}, true
+	}
+	state, phase, legacy, err := CanonicalLaunchState(snapshot.State)
+	if err != nil {
+		snapshot.State = ""
+		snapshot.AuthorityError = err.Error()
+		return snapshot, true
+	}
+	if legacy {
+		snapshot.LegacyState = snapshot.State
+	}
+	snapshot.State = state
+	if snapshot.Phase == "" {
+		snapshot.Phase = phase
+	}
+	if snapshot.State == LaunchAbandoned {
+		if err := ValidateAbandonedEntry(snapshot.AbandonedBy, snapshot.AbandonReason, snapshot.DecidedAt); err != nil {
+			snapshot.AuthorityError = err.Error()
+		}
 	}
 	return snapshot, true
 }
@@ -996,9 +1274,20 @@ func (s *LaunchScheduler) Reconcile(ctx context.Context) error {
 	for _, entry := range s.queue.Entries() {
 		if entry.PID > 0 {
 			if s.processAlive(entry.PID) {
-				if snapshot, ok := readLaunchLeaseSnapshot(entry.RunDir, entry.Issue, s.queue.storageRoot); ok && snapshot.State == LaunchLeasePending {
-					s.queue.MarkLeasePending(entry.Ticket, entry.PID, snapshot.Keys, "Hartebeest is waiting for a lease")
-				} else if entry.State == LaunchLeasePending {
+				if snapshot, ok := readWorkflowSnapshot(entry.RunDir, entry.Issue, s.queue.storageRoot); ok {
+					switch snapshot.State {
+					case LaunchWaitingForLease:
+						s.queue.MarkLeasePending(entry.Ticket, entry.PID, snapshot.PendingLease,
+							snapshot.HeldBy, snapshot.ExpiresAt, snapshot.RetryCount, snapshot.LastError)
+						continue
+					case LaunchActive:
+						s.queue.MarkRunning(entry.Ticket, entry.PID)
+						continue
+					}
+				}
+				if snapshot, ok := readLaunchLeaseSnapshot(entry.RunDir, entry.Issue, s.queue.storageRoot); ok && snapshot.State == leaseSnapshotPending {
+					s.queue.MarkLeasePending(entry.Ticket, entry.PID, snapshot.Keys, "", "", 0, "Hartebeest is waiting for a lease")
+				} else if entry.State == LaunchWaitingForLease {
 					s.queue.MarkRunning(entry.Ticket, entry.PID)
 				}
 				continue
@@ -1006,7 +1295,7 @@ func (s *LaunchScheduler) Reconcile(ctx context.Context) error {
 			s.settleExited(entry, now)
 			continue
 		}
-		if entry.State == LaunchStarting {
+		if entry.State == LaunchActive && entry.Phase == "starting" {
 			if started, ok := parseInstant(entry.LastAttemptAt); ok && now.Sub(started) >= s.startGrace {
 				s.queue.MarkStartFailed(entry.Ticket, "start never produced a Hartebeest pid", now, s.retryBackoff, s.maxAttempts)
 			}
@@ -1046,6 +1335,11 @@ func (s *LaunchScheduler) settleExited(entry LaunchEntry, now time.Time) {
 	if runDir == "" {
 		runDir = launchRunDir(entry.Kind, entry.Path)
 	}
+	if snapshot, ok := readWorkflowSnapshot(runDir, entry.Issue, s.queue.storageRoot); ok {
+		s.applyWorkflowSnapshot(entry, snapshot, now)
+		return
+	}
+	// Backward compatibility for a writer that has not published workflow.json.
 	state, _, _, outcome := latestHartebeestState(runDir)
 	routePath := entry.Path
 	if entry.Kind == LaunchKindRun {
@@ -1055,8 +1349,8 @@ func (s *LaunchScheduler) settleExited(entry LaunchEntry, now time.Time) {
 		s.queue.MarkDone(entry.Ticket, "route reached terminal state "+state, now)
 		return
 	}
-	if snapshot, ok := readLaunchLeaseSnapshot(runDir, entry.Issue, s.queue.storageRoot); ok && snapshot.State == LaunchLeasePending {
-		s.queue.MarkLeasePending(entry.Ticket, 0, snapshot.Keys, "Hartebeest stopped waiting for a lease")
+	if snapshot, ok := readLaunchLeaseSnapshot(runDir, entry.Issue, s.queue.storageRoot); ok && snapshot.State == leaseSnapshotPending {
+		s.queue.MarkLeasePending(entry.Ticket, 0, snapshot.Keys, "", "", 0, "Hartebeest stopped waiting for a lease")
 		return
 	}
 	reason := ""
@@ -1064,11 +1358,45 @@ func (s *LaunchScheduler) settleExited(entry LaunchEntry, now time.Time) {
 		reason = lastStopReason(runDir)
 	}
 	if leaseStopReason(reason) {
-		s.queue.MarkLeasePending(entry.Ticket, 0, nil, reason)
+		s.queue.MarkLeasePending(entry.Ticket, 0, nil, "", "", 0, reason)
 		return
 	}
 	if reason == "" {
 		reason = "Hartebeest exited at state " + valueOr(state, "unknown")
 	}
 	s.queue.MarkFailed(entry.Ticket, reason, now)
+}
+
+func (s *LaunchScheduler) applyWorkflowSnapshot(entry LaunchEntry, snapshot workflowSnapshot, now time.Time) {
+	if snapshot.AuthorityError != "" {
+		s.queue.MarkNeedsHuman(entry.Ticket,
+			"The writer recorded abandoned without an authorized actor; confirm or reject the abandonment.",
+			snapshot.AuthorityError, snapshot.AuthorityError)
+		return
+	}
+	switch snapshot.State {
+	case LaunchCompleted:
+		s.queue.MarkDone(entry.Ticket, "workflow recorded completed", now)
+	case LaunchAbandoned:
+		if err := s.queue.MarkAbandoned(entry.Ticket, snapshot.AbandonedBy, snapshot.AbandonReason, snapshot.DecidedAt); err != nil {
+			s.queue.MarkNeedsHuman(entry.Ticket,
+				"The writer recorded abandoned but the decision is not authorized; confirm or reject it.",
+				err.Error(), err.Error())
+		}
+	case LaunchNeedsHuman:
+		s.queue.MarkNeedsHuman(entry.Ticket, snapshot.Question, snapshot.Finding, snapshot.LastError)
+	case LaunchFailed:
+		s.queue.MarkFailed(entry.Ticket, valueOr(snapshot.LastError, "workflow recorded failed"), now)
+	case LaunchWaitingForLease:
+		s.queue.MarkLeasePending(entry.Ticket, 0, snapshot.PendingLease,
+			snapshot.HeldBy, snapshot.ExpiresAt, snapshot.RetryCount, snapshot.LastError)
+	case LaunchActive:
+		s.queue.MarkFailed(entry.Ticket, "Hartebeest exited while the workflow recorded active", now)
+	case LaunchQueued:
+		s.queue.MarkFailed(entry.Ticket, "Hartebeest exited before starting a queued workflow", now)
+	default:
+		s.queue.MarkNeedsHuman(entry.Ticket,
+			"The writer recorded a workflow state this reader does not recognize; inspect the run.",
+			snapshot.State, "unrecognized workflow state")
+	}
 }

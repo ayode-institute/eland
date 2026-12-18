@@ -93,7 +93,7 @@ A ticket is durable:
   "issue": "ayode-institute/codermerlin.academy-backend#8591",
   "priority": 0,
   "requiredResources": ["build:global"],
-  "state": "pending",
+  "state": "queued",
   "action": "enqueue",
   "requestedAt": "2026-12-18T18:00:00Z",
   "attempts": 0,
@@ -101,11 +101,36 @@ A ticket is durable:
 }
 ```
 
-States are `pending`, `starting`, `running`, `lease-pending`, `failed`, `done`
-and `cancelled`. `done` and `cancelled` are terminal and remain in the collection
-for audit; `list_queue` reports the active entries. A duplicate active request
-for the same run/route (and optional idempotency operation) returns the existing
-ticket.
+States are the canonical workflow set: `queued`, `active`,
+`waiting-for-lease`, `needs-human`, `failed`, `completed` and `abandoned`.
+`active` carries an internal `phase` of `starting` or `running`. `completed` and
+`abandoned` are terminal and remain in the collection for audit; `list_queue`
+reports the active entries. A duplicate active request for the same run/route
+(and optional idempotency operation) returns the existing ticket.
+
+Readers accept the old tokens for one release and expose the mapped token as
+`legacyState`; writers emit only the canonical values:
+
+| Legacy | Canonical |
+|---|---|
+| `pending` | `queued` |
+| `starting` | `active` (`phase=starting`) |
+| `running` | `active` (`phase=running`) |
+| `lease-pending` | `waiting-for-lease` |
+| `failed` | `failed` |
+| `done` | `completed` |
+| `cancelled` | `abandoned` (flagged if no authorized actor) |
+
+`waiting-for-lease` carries `pendingLease`, `heldBy`, `expiresAt` and
+`retryCount`; `needs-human` carries `question` and `finding`. These are
+attributes, never states. A gate failure is `gateResult=failed` on `active` or
+`needs-human`, never `gate-failed`.
+
+`cancel_queue_entry` requires `actor` (`human:<identity>` or `policy:<name>`)
+and `reason`; without them the cancel is refused. An agent proposal to abandon
+writes `needs-human`; it cannot write `abandoned`. Eland also reads the writer's
+`state/workflow.json` when a run exits and settles the queue entry from that
+record before falling back to the lease snapshot.
 
 The scheduler starts the **oldest eligible** entry, not simply the head: an
 entry waiting on `build:global` does not idle an unrelated route whose stack
@@ -124,7 +149,7 @@ eland --launch-queue \
 `--launch-interval` (default 10s) controls the Kudu/queue pass.
 `--launch-max-attempts` (default 5) and `--launch-retry-backoff` (default 30s)
 bound start retries. A denied launch is retried; an entry that stopped on a
-lease denial is re-queued as `lease-pending`, not failed. A live Hartebeest
+lease denial is re-queued as `waiting-for-lease`, not failed. A live Hartebeest
 process is never started twice: on restart the recorded pid is checked and a
 live process is adopted rather than relaunched.
 
@@ -258,10 +283,10 @@ and storage root.
 | `list_state` | none | Full monitor state: daemon configuration including storage root, last scan, every Klipspringer `_live` instance with its state dir/source, and every Hartebeest run Eland started |
 | `list_instances` | none | Lightweight running Klipspringer list: `live_key`, issue, step, instance, agent, pid, verdict, leaf, ready file, state dir/source |
 | `start_instance` | `run` or `route`; optional `log_path`, `queue`, `issue`, `priority`, `requiredResources`, `operation` | Starts one **Hartebeest** run, or enqueues it when `queue` is true |
-| `list_queue` | none | Active pending-launch entries with ticket, state, issue, required resources, blockers, position and attempts |
+| `list_queue` | none | Active entries with canonical workflow state, phase, issue, required resources, blockers, position, attempts and workflow attributes; `legacyState` names a mapped old token |
 | `enqueue_run` | `run`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation` | Enqueues a run resume; a duplicate active request returns the existing ticket |
 | `enqueue_route` | `route`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation` | Enqueues a new accepted route |
-| `cancel_queue_entry` | `ticket` | Cancels one pending entry; a live Hartebeest process must be stopped first |
+| `cancel_queue_entry` | `ticket`, `actor`, `reason` | Abandons one entry with an authorized decision; a live Hartebeest process must be stopped first |
 | `stop_instances` | `live_keys`, `instances`, or `all`; optional `force` | Stops Klipspringer steps by SIGINT, then reports whether the route's lease was released |
 | `stop_runs` | `runs` or `all`; optional `force` | Stops Hartebeest runs by SIGINT, then reports whether the lease was released |
 

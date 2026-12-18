@@ -191,7 +191,7 @@ func TestLaunchQueueStartsOldestEligible(t *testing.T) {
 	}
 	for _, entry := range queue.Entries() {
 		if entry.Ticket == blocked.Ticket {
-			if entry.State != LaunchPending || len(entry.Blockers) != 1 || entry.Blockers[0] != "build:global" {
+			if entry.State != LaunchQueued || len(entry.Blockers) != 1 || entry.Blockers[0] != "build:global" {
 				t.Fatalf("blocked entry = %+v", entry)
 			}
 		}
@@ -218,7 +218,7 @@ func TestLaunchQueueWaitsForARelease(t *testing.T) {
 	if err := scheduler.Reconcile(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if got := queue.Entries(); len(got) != 1 || got[0].Ticket != entry.Ticket || got[0].State != LaunchRunning {
+	if got := queue.Entries(); len(got) != 1 || got[0].Ticket != entry.Ticket || got[0].State != LaunchActive {
 		t.Fatalf("entries after release = %+v", got)
 	}
 	if len(starter.called()) != 1 {
@@ -262,7 +262,7 @@ func TestLaunchQueueRestartKeepsLiveEntry(t *testing.T) {
 	}
 
 	reopened := openTestQueue(t, storage, now)
-	if entries := reopened.Entries(); len(entries) != 1 || entries[0].State != LaunchRunning || entries[0].PID != 4242 {
+	if entries := reopened.Entries(); len(entries) != 1 || entries[0].State != LaunchActive || entries[0].PID != 4242 {
 		t.Fatalf("reopened entries = %+v", entries)
 	}
 	secondStarter := &fakeLaunchStarter{}
@@ -292,7 +292,7 @@ func TestLaunchQueueStartFailureBacksOffAndFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	entries := queue.Entries()
-	if len(entries) != 1 || entries[0].State != LaunchPending || entries[0].Attempts != 1 || entries[0].NextAttemptAt == "" {
+	if len(entries) != 1 || entries[0].State != LaunchQueued || entries[0].Attempts != 1 || entries[0].NextAttemptAt == "" {
 		t.Fatalf("first failure = %+v", entries)
 	}
 	*clock = clock.Add(2 * time.Second)
@@ -311,13 +311,13 @@ func TestLaunchQueueCancelIsTerminalAndAudited(t *testing.T) {
 	_, now := launchClock(t)
 	queue := openTestQueue(t, storage, now)
 	entry := enqueueRoute(t, queue, writeLaunchRoute(t, filepath.Join(t.TempDir(), "route.json"), "planned", []string{"delivered"}, nil), nil)
-	if _, err := queue.Cancel(entry.Ticket); err != nil {
+	if _, err := queue.Cancel(entry.Ticket, "human:test", "test"); err != nil {
 		t.Fatal(err)
 	}
 	if entries := queue.Entries(); len(entries) != 0 {
 		t.Fatalf("cancelled entry is still active: %+v", entries)
 	}
-	if _, err := queue.Cancel(entry.Ticket); err == nil {
+	if _, err := queue.Cancel(entry.Ticket, "human:test", "test"); err == nil {
 		t.Fatal("a terminal ticket was cancelled twice")
 	}
 	history, err := os.ReadFile(PendingLeasesPath(storage))
@@ -357,7 +357,7 @@ func TestLaunchQueueLeasePendingStopIsRequeued(t *testing.T) {
 		t.Fatal(err)
 	}
 	entries := queue.Entries()
-	if len(entries) != 1 || entries[0].State != LaunchLeasePending || len(entries[0].Blockers) != 1 || entries[0].Blockers[0] != "build:global" {
+	if len(entries) != 1 || entries[0].State != LaunchWaitingForLease || len(entries[0].Blockers) != 1 || entries[0].Blockers[0] != "build:global" {
 		t.Fatalf("lease-pending entry = %+v", entries)
 	}
 	// Clearing the holder lets the next pass resume it.
