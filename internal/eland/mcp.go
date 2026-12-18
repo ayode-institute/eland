@@ -427,7 +427,7 @@ func mcpTools() []mcpTool {
 		},
 		{
 			Name:        "stop_instances",
-			Description: "Gracefully stop one or more Klipspringer steps by live key or instance id, or all of them. Sends SIGINT to the Klipspringer supervisor from the instance's ready file; force sends SIGKILL after the timeout.",
+			Description: "Gracefully stop one or more Klipspringer steps by live key or instance id, or all of them. Sends SIGINT to the Klipspringer supervisor from the instance's ready file; force sends SIGKILL after the timeout. Reports whether the route's lease was released in Kudu; a stale lease is named in the result.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -441,7 +441,7 @@ func mcpTools() []mcpTool {
 		},
 		{
 			Name:        "stop_runs",
-			Description: "Stop one or more Hartebeest runs, or all of them. Sends SIGINT so Hartebeest drains its Klipspringer tree; force sends SIGKILL after the timeout.",
+			Description: "Stop one or more Hartebeest runs, or all of them. Sends SIGINT so Hartebeest releases its lease through its normal stop path; force sends SIGKILL after the timeout. Reports whether the lease was released, stale, bypassed or unverified.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
