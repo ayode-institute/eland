@@ -73,7 +73,11 @@ type HartebeestStopResult struct {
 	Route   string `json:"route,omitempty"`
 	PID     int    `json:"pid,omitempty"`
 	Outcome string `json:"outcome"`
-	Message string `json:"message,omitempty"`
+	// ProcessOutcome preserves the signal/process result when the overall
+	// outcome is a lease problem (lease-release-timeout, ...).
+	ProcessOutcome string           `json:"processOutcome,omitempty"`
+	Message        string           `json:"message,omitempty"`
+	Lease          *LeaseStopResult `json:"lease,omitempty"`
 }
 
 type managedHartebeest struct {
@@ -105,6 +109,8 @@ type HartebeestController struct {
 	startGrace   time.Duration
 	stopTimeout  time.Duration
 	logger       *log.Logger
+	storageRoot  string
+	leases       LeaseInspector
 	mu           sync.Mutex
 	runs         map[string]*managedHartebeest
 }
@@ -119,6 +125,14 @@ func NewHartebeestController(monitor *Monitor, registry Registry, binary, klipsp
 		host: host, run: run, startGrace: startGrace, stopTimeout: stopTimeout,
 		logger: logger, runs: map[string]*managedHartebeest{},
 	}
+}
+
+// SetLeaseInspector attaches the store that answers whether a stopped run's
+// lease was actually released. storageRoot resolves a run whose planning record
+// carries no state directory.
+func (c *HartebeestController) SetLeaseInspector(storageRoot string, inspector LeaseInspector) {
+	c.storageRoot = storageRoot
+	c.leases = inspector
 }
 
 // Start launches one Hartebeest run and returns after the short startup grace.
@@ -425,37 +439,41 @@ func (c *HartebeestController) Stop(ctx context.Context, request HartebeestStopR
 		if ctx.Err() != nil {
 			return results, ctx.Err()
 		}
-		results = append(results, c.stopOne(managed, request.Force))
+		results = append(results, c.stopOne(ctx, managed, request.Force))
 	}
 	return results, nil
 }
 
-func (c *HartebeestController) stopOne(managed *managedHartebeest, force bool) HartebeestStopResult {
+func (c *HartebeestController) stopOne(ctx context.Context, managed *managedHartebeest, force bool) HartebeestStopResult {
 	result := HartebeestStopResult{Run: managed.run, Route: managed.route, PID: managed.pid}
-	fail := func(outcome, message string) HartebeestStopResult {
-		result.Outcome = outcome
-		result.Message = message
-		c.logStop(managed, "stop-failed", outcome, message)
-		return result
+	snapshot, _ := readLaunchLeaseSnapshot(managed.run, managed.issue, c.storageRoot)
+	processOutcome, message := "", ""
+	switch {
+	case !managed.running():
+		processOutcome, message = "not-running", "Hartebeest is already stopped"
+	case !hartebeestProcess(managed.pid):
+		processOutcome, message = "refused", fmt.Sprintf("pid %d is not a running Hartebeest process", managed.pid)
+	default:
+		c.logStop(managed, "stop-issued", "issued",
+			fmt.Sprintf("Stopping Hartebeest for %s (pid %d)", managed.key, managed.pid))
+		processOutcome, message = signalProcessAndWait(managed.pid, c.stopTimeout, force)
 	}
-	if !managed.running() {
-		return fail("not-running", "Hartebeest is already stopped")
+	lease := verifyStopLease(ctx, c.leases, snapshot, processOutcome)
+	result.Lease = lease
+	result.ProcessOutcome = processOutcome
+	result.Outcome, result.Message = applyLeaseResult(processOutcome, message, lease)
+	if result.Outcome == processOutcome {
+		result.ProcessOutcome = ""
 	}
-	if !hartebeestProcess(managed.pid) {
-		return fail("refused", fmt.Sprintf("pid %d is not a running Hartebeest process", managed.pid))
+	if processOutcome == "stopped" || processOutcome == "forced" {
+		c.logStop(managed, "stop-succeeded", processOutcome,
+			fmt.Sprintf("Stopped Hartebeest for %s (pid %d, %s)", managed.key, managed.pid, processOutcome))
+	} else {
+		c.logStop(managed, "stop-failed", processOutcome,
+			fmt.Sprintf("Could not stop Hartebeest for %s (pid %d): %s", managed.key, managed.pid, message))
 	}
-	c.logStop(managed, "stop-issued", "issued",
-		fmt.Sprintf("Stopping Hartebeest for %s (pid %d)", managed.key, managed.pid))
-	outcome, detail := signalProcessAndWait(managed.pid, c.stopTimeout, force)
-	result.Outcome = outcome
-	result.Message = detail
-	switch outcome {
-	case "stopped", "forced":
-		c.logStop(managed, "stop-succeeded", outcome,
-			fmt.Sprintf("Stopped Hartebeest for %s (pid %d, %s)", managed.key, managed.pid, outcome))
-	case "timeout", "error":
-		c.logStop(managed, "stop-failed", outcome,
-			fmt.Sprintf("Could not stop Hartebeest for %s (pid %d): %s", managed.key, managed.pid, detail))
+	if lease != nil {
+		c.logStop(managed, leaseAction(lease.Outcome), lease.Outcome, leaseMessage(lease))
 	}
 	return result
 }

@@ -262,8 +262,8 @@ and storage root.
 | `enqueue_run` | `run`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation` | Enqueues a run resume; a duplicate active request returns the existing ticket |
 | `enqueue_route` | `route`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation` | Enqueues a new accepted route |
 | `cancel_queue_entry` | `ticket` | Cancels one pending entry; a live Hartebeest process must be stopped first |
-| `stop_instances` | `live_keys`, `instances`, or `all`; optional `force` | Stops Klipspringer steps by SIGINT to the Klipspringer supervisor |
-| `stop_runs` | `runs` or `all`; optional `force` | Stops Hartebeest runs by SIGINT, letting Hartebeest drain its Klipspringer tree |
+| `stop_instances` | `live_keys`, `instances`, or `all`; optional `force` | Stops Klipspringer steps by SIGINT, then reports whether the route's lease was released |
+| `stop_runs` | `runs` or `all`; optional `force` | Stops Hartebeest runs by SIGINT, then reports whether the lease was released |
 
 `start_instance` takes exactly one of:
 
@@ -286,9 +286,20 @@ until the stop timeout.
 
 `stop_runs` does the same for managed Hartebeest processes: it verifies the pid
 is a Hartebeest `run`/`resume`, sends SIGINT, waits, and optionally SIGKILLs.
-Hartebeest drains its own Klipspringer tree. It logs `stop-issued`,
-`stop-succeeded`/`stop-failed`, and `start-issued`/`start-failed` to the issue
-leaf named by the Hartebeest run record.
+Hartebeest handles SIGINT and SIGTERM as a normal stop, releases its lease and
+journals `lease-release` before exiting.
+
+Both stop paths check the consequence against the writer's `state/lease.json`
+and Kudu when the run held a lease. A process that stopped with the lease still
+held is reported as `lease-release-timeout`; a forced SIGKILL is
+`lease-release-bypassed` with the TTL expiry; a Kudu query that cannot answer is
+`lease-release-unverified`; a process that is still running keeps `lease-held`.
+The structured result carries the lease id, resources, expiry and error, and the
+intervention log records the same outcome. A plain `stopped` is never returned
+for a stale lease.
+
+Start and stop actions are appended to the same `@interventions` collection as
+automatic wakes, with `source: "mcp"`.
 
 Start and stop actions are appended to the same `@interventions` collection as
 automatic wakes, with `source: "mcp"`.
@@ -316,6 +327,7 @@ run with `adopted: yes`.
 | `--wake-text` | built-in prompt | literal wake text |
 | `--start-grace` | `2s` | how long `start_instance` waits before reporting the Hartebeest process started |
 | `--stop-timeout` | `30s` | how long a stop waits after SIGINT |
+| `--lease-store-root` | `<sassaby-root>/fleet` | mounted Kudu lease store used by admission and stop verification |
 | `--once` | `false` | scan once and exit; does not serve MCP |
 | `--mcp-servers` | empty | JSON list of MCP servers Eland starts, owns, and registers |
 

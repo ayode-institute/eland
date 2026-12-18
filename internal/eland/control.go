@@ -42,7 +42,11 @@ type StopResult struct {
 	PID      int    `json:"pid,omitempty"`
 	Ready    string `json:"readyFile,omitempty"`
 	Outcome  string `json:"outcome"`
-	Message  string `json:"message,omitempty"`
+	// ProcessOutcome preserves the signal result when the overall outcome is a
+	// lease problem (lease-release-timeout, ...).
+	ProcessOutcome string           `json:"processOutcome,omitempty"`
+	Message        string           `json:"message,omitempty"`
+	Lease          *LeaseStopResult `json:"lease,omitempty"`
 }
 
 type readyDocument struct {
@@ -62,6 +66,7 @@ type Controller struct {
 	logger      *log.Logger
 	host        string
 	run         string
+	leases      LeaseInspector
 }
 
 // NewController returns the Klipspringer view for one monitor and registry.
@@ -73,6 +78,12 @@ func NewController(monitor *Monitor, registry Registry, host, run string, stopTi
 		monitor: monitor, registry: registry, stopTimeout: stopTimeout,
 		logger: logger, host: host, run: run,
 	}
+}
+
+// SetLeaseInspector attaches the store that answers whether a stopped
+// Klipspringer step's route still holds a lease.
+func (c *Controller) SetLeaseInspector(inspector LeaseInspector) {
+	c.leases = inspector
 }
 
 // State enriches the monitor's instances with the supervisor pid from each ready
@@ -109,7 +120,7 @@ func (c *Controller) Stop(ctx context.Context, request StopRequest) ([]StopResul
 		if ctx.Err() != nil {
 			return results, ctx.Err()
 		}
-		results = append(results, c.stopOne(target, request.Force))
+		results = append(results, c.stopOne(ctx, target, request.Force))
 	}
 	return results, nil
 }
@@ -126,6 +137,7 @@ type stopTarget struct {
 	targetRun  string
 	targetHost string
 	sessionID  string
+	stateDir   string
 }
 
 func (c *Controller) stopTargets(request StopRequest) ([]stopTarget, error) {
@@ -144,6 +156,7 @@ func (c *Controller) stopTargets(request StopRequest) ([]stopTarget, error) {
 			instance: instance.Instance, agent: instance.Agent, liveKey: instance.LiveKey,
 			readyFile: instance.ReadyFile, pid: instance.TargetPID,
 			targetRun: instance.TargetRun, targetHost: instance.TargetHost,
+			stateDir: instance.StateDir,
 		}
 	}
 	if request.All {
@@ -194,47 +207,58 @@ func (c *Controller) stopTargets(request StopRequest) ([]stopTarget, error) {
 	return ordered, nil
 }
 
-func (c *Controller) stopOne(target stopTarget, force bool) StopResult {
+func (c *Controller) stopOne(ctx context.Context, target stopTarget, force bool) StopResult {
 	result := StopResult{
 		LiveKey: target.liveKey, Issue: target.issue, Step: target.step,
 		Instance: target.instance, PID: target.pid, Ready: target.readyFile,
 	}
-	fail := func(outcome, message string) StopResult {
-		result.Outcome = outcome
-		result.Message = message
-		_ = c.registry.Append(target.leaf, c.controlRow(target, "stop-failed", outcome, message))
-		return result
+	snapshot, _ := readLeaseSnapshotFile(target.stateDir)
+	processOutcome, message := "", ""
+	setFailure := func(outcome, detail string) {
+		processOutcome, message = outcome, detail
 	}
-	if target.readyFile == "" {
-		return fail("not-found", "no readyFile recorded for this instance")
+	switch {
+	case target.readyFile == "":
+		setFailure("not-found", "no readyFile recorded for this instance")
+	default:
+		ready, err := readReady(target.readyFile)
+		if err != nil {
+			setFailure("not-found", "ready file is unreadable: "+err.Error())
+			break
+		}
+		target.pid = ready.PID
+		result.PID = ready.PID
+		switch {
+		case ready.PID <= 0:
+			setFailure("not-found", "ready file names no supervisor pid")
+		case !klipspringerProcess(ready.PID):
+			setFailure("refused", fmt.Sprintf("pid %d is not a running Klipspringer process", ready.PID))
+		default:
+			c.monitor.Suppress(target.readyFile, time.Now().Add(c.stopTimeout+5*time.Second))
+			if err := c.registry.Append(target.leaf, c.controlRow(target, "stop-issued", "issued",
+				fmt.Sprintf("Stopping Klipspringer for issue %s at %s (pid %d)", target.issue, target.step, ready.PID))); err != nil {
+				c.logger.Printf("eland: append @interventions stop for %s: %v", target.leaf, err)
+			}
+			processOutcome, message = signalProcessAndWait(ready.PID, c.stopTimeout, force)
+		}
 	}
-	ready, err := readReady(target.readyFile)
-	if err != nil {
-		return fail("not-found", "ready file is unreadable: "+err.Error())
+	lease := verifyStopLease(ctx, c.leases, snapshot, processOutcome)
+	result.Lease = lease
+	result.ProcessOutcome = processOutcome
+	result.Outcome, result.Message = applyLeaseResult(processOutcome, message, lease)
+	if result.Outcome == processOutcome {
+		result.ProcessOutcome = ""
 	}
-	target.pid = ready.PID
-	result.PID = ready.PID
-	if ready.PID <= 0 {
-		return fail("not-found", "ready file names no supervisor pid")
-	}
-	if !klipspringerProcess(ready.PID) {
-		return fail("refused", fmt.Sprintf("pid %d is not a running Klipspringer process", ready.PID))
-	}
-	c.monitor.Suppress(target.readyFile, time.Now().Add(c.stopTimeout+5*time.Second))
-	if err := c.registry.Append(target.leaf, c.controlRow(target, "stop-issued", "issued",
-		fmt.Sprintf("Stopping Klipspringer for issue %s at %s (pid %d)", target.issue, target.step, ready.PID))); err != nil {
-		c.logger.Printf("eland: append @interventions stop for %s: %v", target.leaf, err)
-	}
-	outcome, detail := signalProcessAndWait(ready.PID, c.stopTimeout, force)
-	result.Outcome = outcome
-	result.Message = detail
-	switch outcome {
+	switch processOutcome {
 	case "stopped", "forced":
-		_ = c.registry.Append(target.leaf, c.controlRow(target, "stop-succeeded", outcome,
-			fmt.Sprintf("Stopped Klipspringer for issue %s at %s (pid %d, %s)", target.issue, target.step, ready.PID, outcome)))
-	case "timeout", "error", "refused":
-		_ = c.registry.Append(target.leaf, c.controlRow(target, "stop-failed", outcome,
-			fmt.Sprintf("Could not stop Klipspringer for issue %s at %s (pid %d): %s", target.issue, target.step, ready.PID, detail)))
+		_ = c.registry.Append(target.leaf, c.controlRow(target, "stop-succeeded", processOutcome,
+			fmt.Sprintf("Stopped Klipspringer for issue %s at %s (pid %d, %s)", target.issue, target.step, target.pid, processOutcome)))
+	case "timeout", "error", "refused", "not-found":
+		_ = c.registry.Append(target.leaf, c.controlRow(target, "stop-failed", processOutcome,
+			fmt.Sprintf("Could not stop Klipspringer for issue %s at %s (pid %d): %s", target.issue, target.step, target.pid, message)))
+	}
+	if lease != nil {
+		_ = c.registry.Append(target.leaf, c.controlRow(target, leaseAction(lease.Outcome), lease.Outcome, leaseMessage(lease)))
 	}
 	return result
 }

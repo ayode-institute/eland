@@ -731,9 +731,11 @@ func deriveLaunchResources(kind, path, issue, storageRoot string) ([]string, err
 }
 
 type launchLeaseSnapshot struct {
-	State   string   `json:"state"`
-	Keys    []string `json:"keys"`
-	Pending *struct {
+	State     string   `json:"state"`
+	LeaseID   string   `json:"leaseId"`
+	Keys      []string `json:"keys"`
+	ExpiresAt string   `json:"expiresAt"`
+	Pending   *struct {
 		Keys     []string `json:"keys"`
 		Blockers []struct {
 			Resource string `json:"resource"`
@@ -760,12 +762,8 @@ func readLaunchLeaseSnapshot(runDir, issue, storageRoot string) (launchLeaseSnap
 	if stateDir == "" {
 		return launchLeaseSnapshot{}, false
 	}
-	body, err := os.ReadFile(filepath.Join(stateDir, "lease.json"))
-	if err != nil {
-		return launchLeaseSnapshot{}, false
-	}
-	var snapshot launchLeaseSnapshot
-	if json.Unmarshal(body, &snapshot) != nil {
+	snapshot, ok := readLeaseSnapshotFile(stateDir)
+	if !ok {
 		return launchLeaseSnapshot{}, false
 	}
 	if snapshot.State == LaunchLeasePending {
@@ -776,6 +774,23 @@ func readLaunchLeaseSnapshot(runDir, issue, storageRoot string) (launchLeaseSnap
 			snapshot.Keys = append(snapshot.Keys, blocker.Resource)
 		}
 		snapshot.Keys = normalizeResources(snapshot.Keys)
+	}
+	return snapshot, true
+}
+
+// readLeaseSnapshotFile reads the writer's lease snapshot from one state
+// directory. A missing or malformed file is not a hold.
+func readLeaseSnapshotFile(stateDir string) (launchLeaseSnapshot, bool) {
+	if strings.TrimSpace(stateDir) == "" {
+		return launchLeaseSnapshot{}, false
+	}
+	body, err := os.ReadFile(filepath.Join(stateDir, "lease.json"))
+	if err != nil {
+		return launchLeaseSnapshot{}, false
+	}
+	var snapshot launchLeaseSnapshot
+	if json.Unmarshal(body, &snapshot) != nil {
+		return launchLeaseSnapshot{}, false
 	}
 	return snapshot, true
 }
@@ -827,6 +842,20 @@ type LeaseAvailability interface {
 	Held(context.Context) (map[string]bool, error)
 }
 
+// LeaseStatus is the part of a held lease a stop result reports.
+type LeaseStatus struct {
+	LeaseID   string
+	Resources []string
+	ExpiresAt string
+	Valid     bool
+}
+
+// LeaseInspector answers whether one lease id is still held. A nil result means
+// the store does not list it; Valid reports whether a listed lease has expired.
+type LeaseInspector interface {
+	Lease(context.Context, string) (*LeaseStatus, error)
+}
+
 // KuduLeases reads the live lease document from a mounted Kudu store.
 type KuduLeases struct{ Root string }
 
@@ -853,6 +882,41 @@ func (k KuduLeases) Held(ctx context.Context) (map[string]bool, error) {
 		}
 	}
 	return held, nil
+}
+
+// Lease reads one lease by id from the mounted store. A lease the store no
+// longer lists is a released lease; a listed lease with Valid false has expired
+// and is no longer a hold.
+func (k KuduLeases) Lease(ctx context.Context, leaseID string) (*LeaseStatus, error) {
+	if strings.TrimSpace(leaseID) == "" {
+		return nil, nil
+	}
+	if strings.TrimSpace(k.Root) == "" {
+		return nil, fmt.Errorf("lease store root is not configured")
+	}
+	client, err := kudu.OpenSassaby(k.Root, kudu.Options{Service: "eland"})
+	if err != nil {
+		return nil, err
+	}
+	status, err := client.Status(ctx, kudu.StatusRequest{LeaseID: leaseID})
+	if err != nil {
+		return nil, err
+	}
+	for _, lease := range status.Leases {
+		if lease.ID != leaseID {
+			continue
+		}
+		resources := make([]string, 0, len(lease.Resources))
+		for _, grant := range lease.Resources {
+			resources = append(resources, grant.Resource)
+		}
+		sort.Strings(resources)
+		return &LeaseStatus{
+			LeaseID: lease.ID, Resources: resources,
+			ExpiresAt: lease.ExpiresAt.UTC().Format(time.RFC3339), Valid: lease.Valid,
+		}, nil
+	}
+	return nil, nil
 }
 
 // RouteStarter starts one Hartebeest run or route. HartebeestController
