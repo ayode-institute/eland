@@ -8,6 +8,7 @@ package eland
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -21,19 +22,37 @@ import (
 // test binary is started with argv[0] set to "hartebeest" and a resume command
 // line, so /proc names it exactly as a real Hartebeest resume.
 func TestMain(m *testing.M) {
-	if os.Getenv("ELAND_TEST_CHILD") == "hartebeest" {
+	switch os.Getenv("ELAND_TEST_CHILD") {
+	case "hartebeest":
 		runDir := os.Getenv("ELAND_TEST_RUN_DIR")
 		lock, err := os.OpenFile(filepath.Join(runDir, "journal.jsonl.lock"), os.O_CREATE|os.O_RDWR, 0o600)
 		if err != nil {
 			os.Exit(2)
 		}
 		defer lock.Close()
-		signals := make(chan os.Signal, 1)
-		signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
-		<-signals
+		waitForStop()
+		os.Exit(0)
+	case "klipspringer":
+		ready := os.Getenv("ELAND_TEST_READY")
+		body := `{"url":"http://127.0.0.1:1","sessionID":"ses_fixture","pid":` + fmt.Sprint(os.Getpid()) + `}`
+		if err := os.WriteFile(ready, []byte(body), 0o600); err != nil {
+			os.Exit(2)
+		}
+		waitForStop()
 		os.Exit(0)
 	}
 	os.Exit(m.Run())
+}
+
+func waitForStop() {
+	signals := make(chan os.Signal, 1)
+	if os.Getenv("ELAND_TEST_IGNORE_INT") == "1" {
+		signal.Ignore(syscall.SIGINT)
+		signal.Notify(signals, syscall.SIGTERM)
+	} else {
+		signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+	}
+	<-signals
 }
 
 func TestHartebeestAdoptRunningResume(t *testing.T) {

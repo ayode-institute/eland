@@ -137,9 +137,16 @@ func run() int {
 	if err := monitor.Scan(ctx); err != nil {
 		log.Printf("eland: initial scan: %v", err)
 	}
+	leaseRoot := *leaseStoreRoot
+	if leaseRoot == "" {
+		leaseRoot = filepath.Join(*root, "fleet")
+	}
+	leaseInspector := eland.KuduLeases{Root: leaseRoot}
 	controller := eland.NewController(monitor, eland.SassabyRegistry{}, host, cfg.Run, *stopTimeout, log.Default())
+	controller.SetLeaseInspector(leaseInspector)
 	hartebeestController := eland.NewHartebeestController(monitor, eland.SassabyRegistry{},
 		*hartebeest, *klipspringer, host, cfg.Run, *startGrace, *stopTimeout, log.Default())
+	hartebeestController.SetLeaseInspector(*storageRoot, leaseInspector)
 	if adopted, adoptErr := hartebeestController.Adopt(); adoptErr != nil {
 		log.Printf("eland: adopt Hartebeest runs: %v", adoptErr)
 	} else if len(adopted) > 0 {
@@ -157,11 +164,7 @@ func run() int {
 			log.Printf("eland: launch queue: %v", err)
 			return 2
 		}
-		leaseRoot := *leaseStoreRoot
-		if leaseRoot == "" {
-			leaseRoot = filepath.Join(*root, "fleet")
-		}
-		scheduler, err = eland.NewLaunchScheduler(queue, eland.KuduLeases{Root: leaseRoot}, hartebeestController,
+		scheduler, err = eland.NewLaunchScheduler(queue, leaseInspector, hartebeestController,
 			*launchInterval, *launchMaxAttempts, *launchRetryBackoff, *startGrace, time.Now, log.Default())
 		if err != nil {
 			log.Printf("eland: launch scheduler: %v", err)

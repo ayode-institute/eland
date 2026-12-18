@@ -1,0 +1,152 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+package eland
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func writeHeldLease(t *testing.T, stateDir string) {
+	t.Helper()
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"v":1,"state":"held","leaseId":"lse_427","keys":["build:global","stack:development/x/blue"],"expiresAt":"2026-12-18T20:01:33Z"}`
+	if err := os.WriteFile(filepath.Join(stateDir, "lease.json"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func startHartebeestChild(t *testing.T, runDir string, ignoreInterrupt bool) *exec.Cmd {
+	t.Helper()
+	command := exec.Command(os.Args[0], "resume", "--run", runDir)
+	command.Args[0] = "hartebeest"
+	command.Env = append(os.Environ(), "ELAND_TEST_CHILD=hartebeest", "ELAND_TEST_RUN_DIR="+runDir)
+	if ignoreInterrupt {
+		command.Env = append(command.Env, "ELAND_TEST_IGNORE_INT=1")
+	}
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = command.Process.Kill()
+		_, _ = command.Process.Wait()
+	})
+	waitFor(t, func() bool { return hartebeestProcess(command.Process.Pid) })
+	return command
+}
+
+func startKlipspringerChild(t *testing.T, readyFile string) *exec.Cmd {
+	t.Helper()
+	command := exec.Command(os.Args[0], "run")
+	command.Args[0] = "klipspringer"
+	command.Env = append(os.Environ(), "ELAND_TEST_CHILD=klipspringer", "ELAND_TEST_READY="+readyFile)
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = command.Process.Kill()
+		_, _ = command.Process.Wait()
+	})
+	waitFor(t, func() bool {
+		_, err := os.Stat(readyFile)
+		return err == nil
+	})
+	return command
+}
+
+func waitFor(t *testing.T, ready func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !ready() {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for the test child")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// A stopped Hartebeest whose lease is still in Kudu is not a clean stop: the
+// result names the stale lease instead of reporting success.
+func TestHartebeestStopReportsAStaleLease(t *testing.T) {
+	runDir := t.TempDir()
+	stateDir := filepath.Join(runDir, "state")
+	writeHeldLease(t, stateDir)
+	if err := os.WriteFile(filepath.Join(runDir, "planning.json"), []byte(`{"stateDir":"`+stateDir+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	child := startHartebeestChild(t, runDir, false)
+	controller := NewHartebeestController(nil, &fakeRegistry{}, "/bin/true", "/bin/true",
+		"host", "run", time.Second, time.Second, nil)
+	controller.SetLeaseInspector("", &fakeLeaseInspector{status: &LeaseStatus{LeaseID: "lse_427", Valid: true}})
+	managed := &managedHartebeest{
+		key: "run", run: runDir, pid: child.Process.Pid, done: make(chan struct{}),
+	}
+	result := controller.stopOne(context.Background(), managed, false)
+	if result.Outcome != "lease-release-timeout" || result.ProcessOutcome != "stopped" {
+		t.Fatalf("result = %+v, want a stopped process with a stale lease", result)
+	}
+	if result.Lease == nil || result.Lease.ExpiresAt == "" || len(result.Lease.Resources) != 2 {
+		t.Fatalf("lease detail = %+v", result.Lease)
+	}
+}
+
+// SIGKILL cannot run the writer's release path, so a forced stop that held a
+// lease reports the TTL fallback rather than a release it cannot prove.
+func TestHartebeestForcedStopReportsABypassedRelease(t *testing.T) {
+	runDir := t.TempDir()
+	stateDir := filepath.Join(runDir, "state")
+	writeHeldLease(t, stateDir)
+	if err := os.WriteFile(filepath.Join(runDir, "planning.json"), []byte(`{"stateDir":"`+stateDir+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	child := startHartebeestChild(t, runDir, true)
+	controller := NewHartebeestController(nil, &fakeRegistry{}, "/bin/true", "/bin/true",
+		"host", "run", time.Second, 500*time.Millisecond, nil)
+	controller.SetLeaseInspector("", &fakeLeaseInspector{status: &LeaseStatus{LeaseID: "lse_427", Valid: true}})
+	managed := &managedHartebeest{
+		key: "run", run: runDir, pid: child.Process.Pid, done: make(chan struct{}),
+	}
+	result := controller.stopOne(context.Background(), managed, true)
+	if result.Outcome != "lease-release-bypassed" || result.ProcessOutcome != "forced" {
+		t.Fatalf("result = %+v, want a forced stop with a bypassed release", result)
+	}
+}
+
+// stop_instances checks the route's lease too. The Klipspringer child stops, but
+// the lease the run still holds stays visible.
+func TestKlipspringerStopReportsAStaleLease(t *testing.T) {
+	root, _ := newRoot(t)
+	now := time.Date(2026, 12, 18, 18, 0, 0, 0, time.UTC)
+	registry := &fakeRegistry{}
+	controller := testController(t, root, &now, &fakeSteer{}, registry, time.Second)
+	controller.SetLeaseInspector(&fakeLeaseInspector{status: &LeaseStatus{LeaseID: "lse_427", Valid: true}})
+	readyFile := filepath.Join(t.TempDir(), "ready.json")
+	child := startKlipspringerChild(t, readyFile)
+	stateDir := t.TempDir()
+	writeHeldLease(t, stateDir)
+	target := stopTarget{
+		issue: "owner/project#1", step: "implemented", instance: "inst-1",
+		readyFile: readyFile, pid: child.Process.Pid, stateDir: stateDir,
+	}
+	result := controller.stopOne(context.Background(), target, false)
+	if result.Outcome != "lease-release-timeout" || result.ProcessOutcome != "stopped" {
+		t.Fatalf("result = %+v, want a stopped child with a stale lease", result)
+	}
+	seen := map[string]bool{}
+	for _, row := range registry.rows {
+		seen[row.Action] = true
+	}
+	if !seen["stop-succeeded"] || !seen["lease-release-timeout"] {
+		t.Fatalf("intervention rows = %+v", registry.rows)
+	}
+}
