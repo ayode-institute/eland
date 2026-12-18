@@ -221,6 +221,8 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 			RequiredResources []string `json:"requiredResources"`
 			LogPath           string   `json:"log_path"`
 			Operation         string   `json:"operation"`
+			DependsOn         string   `json:"dependsOn"`
+			WakeWhen          string   `json:"wakeWhen"`
 		}
 		if err := decodeStrict(call.Arguments, &arguments); err != nil {
 			return mcpToolResult{}, err
@@ -232,6 +234,7 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 			Issue: arguments.Issue, Priority: arguments.Priority,
 			RequiredResources: arguments.RequiredResources,
 			LogPath:           arguments.LogPath, Operation: arguments.Operation,
+			DependsOn: arguments.DependsOn, WakeWhen: arguments.WakeWhen,
 		}
 		if call.Name == "enqueue_run" {
 			request.Kind, request.Path = LaunchKindRun, arguments.Run
@@ -283,6 +286,8 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 			Priority          int      `json:"priority"`
 			RequiredResources []string `json:"requiredResources"`
 			Operation         string   `json:"operation"`
+			DependsOn         string   `json:"dependsOn"`
+			WakeWhen          string   `json:"wakeWhen"`
 		}
 		if err := decodeStrict(call.Arguments, &arguments); err != nil {
 			return mcpToolResult{}, err
@@ -295,6 +300,7 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 				Run: arguments.Run, Route: arguments.Route, Issue: arguments.Issue,
 				Priority: arguments.Priority, RequiredResources: arguments.RequiredResources,
 				LogPath: arguments.LogPath, Operation: arguments.Operation,
+				DependsOn: arguments.DependsOn, WakeWhen: arguments.WakeWhen,
 			}
 			entry, created, err := server.launchQueue.Enqueue(request)
 			if err != nil {
@@ -374,18 +380,20 @@ func mcpTools() []mcpTool {
 					"priority":          map[string]any{"type": "integer", "description": "Higher starts first among eligible entries"},
 					"requiredResources": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional resource keys for the queued entry"},
 					"operation":         map[string]any{"type": "string", "description": "Optional idempotency suffix"},
+					"dependsOn":         map[string]any{"type": "string", "description": "Optional canonical issue, route, run or ticket:<n> this entry waits for; the entry is admitted as waiting-for-dependency"},
+					"wakeWhen":          map[string]any{"type": "string", "enum": []string{"completed", "abandoned"}, "description": "Terminal state the dependency must reach; defaults to completed"},
 				},
 				"additionalProperties": false,
 			},
 		},
 		{
 			Name:        "list_queue",
-			Description: "List the recoverable pending-launch queue with canonical workflow states: queued, active, waiting-for-lease, needs-human and failed, plus phase, issue, required resources, blockers, position, attempts and workflow attributes. legacyState names a mapped old token. The queue is Eland's admission state, not a Nyala work queue.",
+			Description: "List the recoverable pending-launch queue with canonical workflow states: queued, active, waiting-for-lease, waiting-for-dependency, needs-human and failed, plus phase, issue, required resources, blockers, position, attempts, dependency attributes (dependsOn, wakeWhen, parkedAt) and workflow attributes. legacyState names a mapped old token. The queue is Eland's admission state, not a Nyala work queue.",
 			InputSchema: emptySchema(),
 		},
 		{
 			Name:        "enqueue_run",
-			Description: "Put one Hartebeest run directory in the pending-launch queue as queued. A duplicate active request returns the existing ticket.",
+			Description: "Put one Hartebeest run directory in the pending-launch queue as queued, or as waiting-for-dependency when dependsOn is named. A duplicate active request returns the existing ticket.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -395,13 +403,15 @@ func mcpTools() []mcpTool {
 					"requiredResources": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional resource keys; derived from the route when omitted"},
 					"log_path":          map[string]any{"type": "string", "description": "Optional absolute Hartebeest log path"},
 					"operation":         map[string]any{"type": "string", "description": "Optional idempotency suffix"},
+					"dependsOn":         map[string]any{"type": "string", "description": "Optional canonical issue, route, run or ticket:<n> this entry waits for; the entry is admitted as waiting-for-dependency"},
+					"wakeWhen":          map[string]any{"type": "string", "enum": []string{"completed", "abandoned"}, "description": "Terminal state the dependency must reach; defaults to completed"},
 				},
 				"additionalProperties": false,
 			},
 		},
 		{
 			Name:        "enqueue_route",
-			Description: "Put one accepted route file in the pending-launch queue as queued. A duplicate active request returns the existing ticket.",
+			Description: "Put one accepted route file in the pending-launch queue as queued, or as waiting-for-dependency when dependsOn is named. A duplicate active request returns the existing ticket.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -411,6 +421,8 @@ func mcpTools() []mcpTool {
 					"requiredResources": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional resource keys; derived from the route when omitted"},
 					"log_path":          map[string]any{"type": "string", "description": "Optional absolute Hartebeest log path"},
 					"operation":         map[string]any{"type": "string", "description": "Optional idempotency suffix"},
+					"dependsOn":         map[string]any{"type": "string", "description": "Optional canonical issue, route, run or ticket:<n> this entry waits for; the entry is admitted as waiting-for-dependency"},
+					"wakeWhen":          map[string]any{"type": "string", "enum": []string{"completed", "abandoned"}, "description": "Terminal state the dependency must reach; defaults to completed"},
 				},
 				"additionalProperties": false,
 			},

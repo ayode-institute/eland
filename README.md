@@ -102,11 +102,21 @@ A ticket is durable:
 ```
 
 States are the canonical workflow set: `queued`, `active`,
-`waiting-for-lease`, `needs-human`, `failed`, `completed` and `abandoned`.
-`active` carries an internal `phase` of `starting` or `running`. `completed` and
-`abandoned` are terminal and remain in the collection for audit; `list_queue`
-reports the active entries. A duplicate active request for the same run/route
-(and optional idempotency operation) returns the existing ticket.
+`waiting-for-lease`, `waiting-for-dependency`, `needs-human`, `failed`,
+`completed` and `abandoned`. `active` carries an internal `phase` of `starting`
+or `running`. `completed` and `abandoned` are terminal and remain in the
+collection for audit; `list_queue` reports the active entries. A duplicate active
+request for the same run/route (and optional idempotency operation) returns the
+existing ticket.
+
+An entry admitted with `dependsOn` is `waiting-for-dependency` and is not
+started. It carries the dependency reference, the terminal state that wakes it
+(`wakeWhen`, normally `completed`) and `parkedAt`. The scheduler evaluates the
+dependency on each scan and on terminal transitions, never continuously: a
+completed dependency requeues the entry, an abandoned one moves it to
+`needs-human` with the dependency reason, and a failed one moves it to `failed`.
+A dependency with no recorded workflow state stays parked; Eland never infers a
+state it did not read.
 
 Readers accept the old tokens for one release and expose the mapped token as
 `legacyState`; writers emit only the canonical values:
@@ -117,14 +127,16 @@ Readers accept the old tokens for one release and expose the mapped token as
 | `starting` | `active` (`phase=starting`) |
 | `running` | `active` (`phase=running`) |
 | `lease-pending` | `waiting-for-lease` |
+| `lease pending` | `waiting-for-lease` |
 | `failed` | `failed` |
 | `done` | `completed` |
 | `cancelled` | `abandoned` (flagged if no authorized actor) |
 
 `waiting-for-lease` carries `pendingLease`, `heldBy`, `expiresAt` and
-`retryCount`; `needs-human` carries `question` and `finding`. These are
-attributes, never states. A gate failure is `gateResult=failed` on `active` or
-`needs-human`, never `gate-failed`.
+`retryCount`; `waiting-for-dependency` carries `dependsOn`, `wakeWhen` and
+`parkedAt`; `needs-human` carries `question` and `finding`. These are attributes,
+never states. A gate failure is `gateResult=failed` on `active` or `needs-human`,
+never `gate-failed`.
 
 `cancel_queue_entry` requires `actor` (`human:<identity>` or `policy:<name>`)
 and `reason`; without them the cancel is refused. An agent proposal to abandon
