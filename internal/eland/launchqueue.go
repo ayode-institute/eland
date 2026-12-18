@@ -1,0 +1,1010 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+package eland
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/ayode-institute/kudu"
+)
+
+// Launch queue states. The queue is Eland's own in-memory admission state; every
+// change is appended to the Sassaby collection _index/@pendingLeases, and a
+// restart replays the newest row per ticket. It is not a Nyala work queue.
+const (
+	LaunchKindRun   = "run"
+	LaunchKindRoute = "route"
+
+	LaunchPending      = "pending"
+	LaunchStarting     = "starting"
+	LaunchRunning      = "running"
+	LaunchLeasePending = "lease-pending"
+	LaunchFailed       = "failed"
+	LaunchDone         = "done"
+	LaunchCancelled    = "cancelled"
+)
+
+const launchRecordVersion = 1
+
+// PendingLeasesPath is the recoverable launch-queue record inside a Sassaby
+// root, beside _index/@agents and _index/@runs.
+func PendingLeasesPath(registryRoot string) string {
+	return filepath.Join(registryRoot, "_index", "@pendingLeases")
+}
+
+// LaunchEntry is one durable admission request. A row is a full snapshot: the
+// newest row for a ticket is its current state, and older rows are the audit
+// trail.
+type LaunchEntry struct {
+	Version           int      `json:"version"`
+	Ticket            uint64   `json:"ticket"`
+	IdempotencyKey    string   `json:"idempotencyKey"`
+	Kind              string   `json:"kind"`
+	Path              string   `json:"path"`
+	RunDir            string   `json:"runDir,omitempty"`
+	Issue             string   `json:"issue,omitempty"`
+	Priority          int      `json:"priority,omitempty"`
+	RequiredResources []string `json:"requiredResources"`
+	State             string   `json:"state"`
+	Action            string   `json:"action,omitempty"`
+	RequestedAt       string   `json:"requestedAt"`
+	UpdatedAt         string   `json:"updatedAt,omitempty"`
+	StartedAt         string   `json:"startedAt,omitempty"`
+	Attempts          int      `json:"attempts"`
+	LastAttemptAt     string   `json:"lastAttemptAt,omitempty"`
+	NextAttemptAt     string   `json:"nextAttemptAt,omitempty"`
+	LastError         string   `json:"lastError,omitempty"`
+	Blockers          []string `json:"blockers"`
+	Position          int      `json:"position,omitempty"`
+	PID               int      `json:"pid,omitempty"`
+	LogPath           string   `json:"logPath,omitempty"`
+}
+
+// LaunchRequest asks to put one run or route in the queue.
+type LaunchRequest struct {
+	Kind              string   `json:"kind,omitempty"`
+	Path              string   `json:"path,omitempty"`
+	Run               string   `json:"run,omitempty"`
+	Route             string   `json:"route,omitempty"`
+	Issue             string   `json:"issue,omitempty"`
+	Priority          int      `json:"priority,omitempty"`
+	RequiredResources []string `json:"requiredResources,omitempty"`
+	LogPath           string   `json:"logPath,omitempty"`
+	Operation         string   `json:"operation,omitempty"`
+}
+
+// LaunchQueueStatus is the queue as list_queue and list_state expose it.
+type LaunchQueueStatus struct {
+	Version    int           `json:"version"`
+	StoreRoot  string        `json:"storeRoot"`
+	LastScanAt string        `json:"lastScanAt,omitempty"`
+	LastError  string        `json:"lastError,omitempty"`
+	Entries    []LaunchEntry `json:"entries"`
+}
+
+// LaunchQueue is Eland's in-memory admission queue. The Sassaby collection is
+// the durable record; reading it is the only recovery step.
+type LaunchQueue struct {
+	mu          sync.Mutex
+	path        string
+	storageRoot string
+	now         func() time.Time
+	logger      *log.Logger
+	nextTicket  uint64
+	entries     map[uint64]LaunchEntry
+	lastScanAt  string
+	lastError   string
+	// plain is set when the queue is not on a Sassaby mount. The mount's
+	// [_count] selector is then unavailable, so the collection is appended
+	// directly; a recovered queue must also work on a plain test directory.
+	plain bool
+}
+
+// OpenLaunchQueue reads and replays _index/@pendingLeases. A malformed row is
+// refused: a partial queue is worse than a refused enqueue.
+func OpenLaunchQueue(registryRoot, storageRoot string, now func() time.Time, logger *log.Logger) (*LaunchQueue, error) {
+	if registryRoot == "" || !filepath.IsAbs(registryRoot) || filepath.Clean(registryRoot) != registryRoot {
+		return nil, fmt.Errorf("launch queue needs a clean absolute Sassaby root")
+	}
+	if storageRoot != "" && (!filepath.IsAbs(storageRoot) || filepath.Clean(storageRoot) != storageRoot) {
+		return nil, fmt.Errorf("launch queue storage root must be a clean absolute path")
+	}
+	if now == nil {
+		now = time.Now
+	}
+	if logger == nil {
+		logger = log.Default()
+	}
+	queue := &LaunchQueue{
+		path: PendingLeasesPath(registryRoot), storageRoot: storageRoot,
+		now: now, logger: logger, nextTicket: 1, entries: map[uint64]LaunchEntry{},
+	}
+	// A Sassaby mount provides the atomic [_count] append selector. A plain
+	// directory does not; it appends directly to the collection file, which keeps
+	// tests and a non-FUSE reader working without pretending the selector exists.
+	mount, err := SassabyMountFor(filepath.Dir(queue.path))
+	if err != nil {
+		return nil, fmt.Errorf("launch queue mount: %w", err)
+	}
+	queue.plain = mount == ""
+	body, err := os.ReadFile(queue.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return queue, nil
+		}
+		return nil, fmt.Errorf("read launch queue %s: %w", queue.path, err)
+	}
+	lines := strings.Split(string(body), "\n")
+	for index, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.Contains(line, `"_metadata"`) {
+			continue
+		}
+		var entry LaunchEntry
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			return nil, fmt.Errorf("launch queue %s line %d: %w", queue.path, index+1, err)
+		}
+		if entry.Version != launchRecordVersion || entry.Ticket == 0 || !knownLaunchState(entry.State) {
+			return nil, fmt.Errorf("launch queue %s line %d is incomplete", queue.path, index+1)
+		}
+		queue.entries[entry.Ticket] = entry
+		if entry.Ticket >= queue.nextTicket {
+			queue.nextTicket = entry.Ticket + 1
+		}
+	}
+	return queue, nil
+}
+
+// Path is the Sassaby collection this queue recovers from.
+func (q *LaunchQueue) Path() string { return q.path }
+
+// Enqueue stores one request idempotently. An active entry with the same key is
+// returned rather than given a second ticket.
+func (q *LaunchQueue) Enqueue(request LaunchRequest) (LaunchEntry, bool, error) {
+	kind, path, err := launchTarget(request)
+	if err != nil {
+		return LaunchEntry{}, false, err
+	}
+	operation := strings.TrimSpace(request.Operation)
+	key := kind + ":" + path
+	if operation != "" {
+		key += ":" + operation
+	}
+	issue := strings.TrimSpace(request.Issue)
+	if issue == "" {
+		issue, _ = readHartebeestLeaf(launchRunDir(kind, path))
+	}
+	resources := request.RequiredResources
+	if len(resources) == 0 {
+		resources, err = deriveLaunchResources(kind, path, issue, q.storageRoot)
+		if err != nil {
+			return LaunchEntry{}, false, err
+		}
+	}
+	resources = normalizeResources(resources)
+	logPath := strings.TrimSpace(request.LogPath)
+	if logPath != "" {
+		if !filepath.IsAbs(logPath) || filepath.Clean(logPath) != logPath {
+			return LaunchEntry{}, false, fmt.Errorf("log path %q must be a clean absolute path", logPath)
+		}
+	}
+
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, existing := range q.entries {
+		if existing.IdempotencyKey == key && activeLaunchState(existing.State) {
+			return existing, false, nil
+		}
+	}
+	now := q.now().UTC().Format(time.RFC3339Nano)
+	entry := LaunchEntry{
+		Version: launchRecordVersion, Ticket: q.nextTicket, IdempotencyKey: key,
+		Kind: kind, Path: path, RunDir: launchRunDir(kind, path), Issue: issue,
+		Priority: request.Priority, RequiredResources: resources,
+		State: LaunchPending, Action: "enqueue", RequestedAt: now, UpdatedAt: now,
+		Blockers: []string{}, LogPath: logPath,
+	}
+	if err := q.appendLocked(entry); err != nil {
+		return LaunchEntry{}, false, err
+	}
+	q.entries[entry.Ticket] = entry
+	q.nextTicket++
+	return entry, true, nil
+}
+
+// Cancel makes an entry terminal without touching the leaf or any run. A live
+// Hartebeest process must be stopped first; cancellation is not a process kill.
+func (q *LaunchQueue) Cancel(ticket uint64) (LaunchEntry, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	entry, ok := q.entries[ticket]
+	if !ok {
+		return LaunchEntry{}, fmt.Errorf("no queue entry for ticket %d", ticket)
+	}
+	if entry.State == LaunchCancelled || entry.State == LaunchDone {
+		return entry, fmt.Errorf("ticket %d is already terminal (%s)", ticket, entry.State)
+	}
+	if entry.PID > 0 && (entry.State == LaunchStarting || entry.State == LaunchRunning || entry.State == LaunchLeasePending) {
+		return entry, fmt.Errorf("ticket %d is owned by a live Hartebeest process (pid %d); stop it first", ticket, entry.PID)
+	}
+	entry.State = LaunchCancelled
+	entry.Action = "cancel"
+	entry.Blockers = []string{}
+	entry.LastError = ""
+	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
+	if err := q.appendLocked(entry); err != nil {
+		return entry, err
+	}
+	q.entries[ticket] = entry
+	return entry, nil
+}
+
+// Entries returns the active entries, sorted by priority then ticket, with
+// positions filled in. Terminal rows remain in the collection for audit.
+func (q *LaunchQueue) Entries() []LaunchEntry {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.entriesLocked()
+}
+
+func (q *LaunchQueue) entriesLocked() []LaunchEntry {
+	active := make([]LaunchEntry, 0, len(q.entries))
+	for _, entry := range q.entries {
+		if activeLaunchState(entry.State) {
+			active = append(active, entry)
+		}
+	}
+	sort.SliceStable(active, func(left, right int) bool {
+		if active[left].Priority != active[right].Priority {
+			return active[left].Priority > active[right].Priority
+		}
+		return active[left].Ticket < active[right].Ticket
+	})
+	for index := range active {
+		active[index].Position = index + 1
+	}
+	return active
+}
+
+// Status is the list_queue document.
+func (q *LaunchQueue) Status() LaunchQueueStatus {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return LaunchQueueStatus{
+		Version: launchRecordVersion, StoreRoot: q.path,
+		LastScanAt: q.lastScanAt, LastError: q.lastError,
+		Entries: q.entriesLocked(),
+	}
+}
+
+// SetScan records one scheduler pass and its failure, if any.
+func (q *LaunchQueue) SetScan(at time.Time, failure error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.lastScanAt = at.UTC().Format(time.RFC3339Nano)
+	q.lastError = ""
+	if failure != nil {
+		q.lastError = failure.Error()
+	}
+}
+
+// RefreshBlockers recomputes the blocker set of every pending entry and appends
+// a row only when it changes.
+func (q *LaunchQueue) RefreshBlockers(held map[string]bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for ticket, entry := range q.entries {
+		if entry.State != LaunchPending && entry.State != LaunchLeasePending {
+			continue
+		}
+		if entry.PID > 0 {
+			continue
+		}
+		blockers := blockersFor(entry.RequiredResources, held)
+		if sameStrings(entry.Blockers, blockers) {
+			continue
+		}
+		entry.Blockers = blockers
+		entry.Action = "blockers"
+		entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
+		if err := q.appendLocked(entry); err != nil {
+			q.logger.Printf("eland: launch queue append: %v", err)
+		} else {
+			q.entries[ticket] = entry
+		}
+	}
+}
+
+// ClaimNext starts the oldest eligible entry. It marks the entry starting and
+// returns it; the caller launches Hartebeest outside the queue lock.
+func (q *LaunchQueue) ClaimNext(at time.Time, held map[string]bool) (LaunchEntry, bool, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, entry := range q.entriesLocked() {
+		if entry.State != LaunchPending && entry.State != LaunchLeasePending {
+			continue
+		}
+		if entry.PID > 0 || len(entry.Blockers) > 0 {
+			continue
+		}
+		if entry.NextAttemptAt != "" {
+			next, ok := parseInstant(entry.NextAttemptAt)
+			if ok && next.After(at) {
+				continue
+			}
+		}
+		entry.State = LaunchStarting
+		entry.Action = "starting"
+		entry.Attempts++
+		entry.LastAttemptAt = at.UTC().Format(time.RFC3339Nano)
+		entry.StartedAt = ""
+		entry.NextAttemptAt = ""
+		entry.LastError = ""
+		entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
+		if err := q.appendLocked(entry); err != nil {
+			return LaunchEntry{}, false, err
+		}
+		q.entries[entry.Ticket] = entry
+		return entry, true, nil
+	}
+	return LaunchEntry{}, false, nil
+}
+
+// MarkStarted records the Hartebeest process for a claimed ticket.
+func (q *LaunchQueue) MarkStarted(ticket uint64, result HartebeestResult, at time.Time) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	entry, ok := q.entries[ticket]
+	if !ok {
+		return
+	}
+	entry.State = LaunchRunning
+	entry.Action = "start"
+	entry.PID = result.PID
+	entry.RunDir = result.Run
+	if entry.RunDir == "" && entry.Kind == LaunchKindRoute {
+		entry.RunDir = filepath.Dir(entry.Path)
+	}
+	entry.StartedAt = result.StartedAt
+	if entry.StartedAt == "" {
+		entry.StartedAt = at.UTC().Format(time.RFC3339Nano)
+	}
+	entry.LogPath = result.LogPath
+	entry.LastError = ""
+	entry.Blockers = []string{}
+	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
+	if err := q.appendLocked(entry); err != nil {
+		q.logger.Printf("eland: launch queue append: %v", err)
+	} else {
+		q.entries[ticket] = entry
+	}
+}
+
+// MarkStartFailed records a refused launch and schedules a bounded retry.
+func (q *LaunchQueue) MarkStartFailed(ticket uint64, reason string, at time.Time, backoff time.Duration, maxAttempts int) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	entry, ok := q.entries[ticket]
+	if !ok {
+		return
+	}
+	entry.PID = 0
+	entry.LastError = reason
+	if maxAttempts > 0 && entry.Attempts >= maxAttempts {
+		entry.State = LaunchFailed
+		entry.Action = "failed"
+	} else {
+		entry.State = LaunchPending
+		entry.Action = "start-failed"
+		delay := backoff
+		if delay <= 0 {
+			delay = 30 * time.Second
+		}
+		for attempt := 1; attempt < entry.Attempts; attempt++ {
+			delay *= 2
+			if delay >= 10*time.Minute {
+				delay = 10 * time.Minute
+				break
+			}
+		}
+		entry.NextAttemptAt = at.Add(delay).UTC().Format(time.RFC3339Nano)
+	}
+	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
+	if err := q.appendLocked(entry); err != nil {
+		q.logger.Printf("eland: launch queue append: %v", err)
+	} else {
+		q.entries[ticket] = entry
+	}
+}
+
+// MarkDone records a terminal run and keeps the row for audit.
+func (q *LaunchQueue) MarkDone(ticket uint64, reason string, at time.Time) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	entry, ok := q.entries[ticket]
+	if !ok {
+		return
+	}
+	entry.State = LaunchDone
+	entry.Action = "done"
+	entry.PID = 0
+	entry.Blockers = []string{}
+	entry.LastError = ""
+	if entry.StartedAt == "" {
+		entry.StartedAt = at.UTC().Format(time.RFC3339Nano)
+	}
+	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
+	if err := q.appendLocked(entry); err != nil {
+		q.logger.Printf("eland: launch queue append: %v", err)
+	} else {
+		q.entries[ticket] = entry
+	}
+}
+
+// MarkFailed records a terminal non-lease failure.
+func (q *LaunchQueue) MarkFailed(ticket uint64, reason string, at time.Time) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	entry, ok := q.entries[ticket]
+	if !ok {
+		return
+	}
+	entry.State = LaunchFailed
+	entry.Action = "failed"
+	entry.PID = 0
+	entry.LastError = reason
+	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
+	if err := q.appendLocked(entry); err != nil {
+		q.logger.Printf("eland: launch queue append: %v", err)
+	} else {
+		q.entries[ticket] = entry
+	}
+}
+
+// MarkLeasePending records that Hartebeest is alive and waiting for a lease, or
+// that it stopped on a lease denial and the entry is queued for a resume.
+func (q *LaunchQueue) MarkLeasePending(ticket uint64, pid int, blockers []string, reason string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	entry, ok := q.entries[ticket]
+	if !ok {
+		return
+	}
+	blockers = normalizeResources(blockers)
+	if entry.State == LaunchLeasePending && entry.PID == pid && sameStrings(entry.Blockers, blockers) {
+		return
+	}
+	entry.State = LaunchLeasePending
+	entry.Action = "lease-pending"
+	entry.PID = pid
+	entry.Blockers = blockers
+	entry.LastError = reason
+	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
+	if err := q.appendLocked(entry); err != nil {
+		q.logger.Printf("eland: launch queue append: %v", err)
+	} else {
+		q.entries[ticket] = entry
+	}
+}
+
+// MarkRunning returns a live process with no pending lease to running.
+func (q *LaunchQueue) MarkRunning(ticket uint64, pid int) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	entry, ok := q.entries[ticket]
+	if !ok {
+		return
+	}
+	if entry.State == LaunchRunning && entry.PID == pid {
+		return
+	}
+	entry.State = LaunchRunning
+	entry.Action = "running"
+	entry.PID = pid
+	entry.Blockers = []string{}
+	entry.LastError = ""
+	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
+	if err := q.appendLocked(entry); err != nil {
+		q.logger.Printf("eland: launch queue append: %v", err)
+	} else {
+		q.entries[ticket] = entry
+	}
+}
+
+// appendLocked writes one full snapshot to the Sassaby collection. The newest
+// row for a ticket is its state; the older rows are the audit trail.
+func (q *LaunchQueue) appendLocked(entry LaunchEntry) error {
+	entry.Version = launchRecordVersion
+	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
+	encoded, err := json.Marshal(entry)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(q.path), 0o700); err != nil {
+		return err
+	}
+	if q.plain {
+		return appendPlainQueueFile(q.path, encoded)
+	}
+	file, err := os.OpenFile(q.path+"[_count]", os.O_CREATE|os.O_WRONLY|os.O_TRUNC|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return err
+	}
+	_, writeErr := file.Write(append(encoded, '\n'))
+	if closeErr := file.Close(); writeErr == nil {
+		writeErr = closeErr
+	}
+	return writeErr
+}
+
+func appendPlainQueueFile(path string, encoded []byte) error {
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	_, writeErr := file.Write(append(encoded, '\n'))
+	if closeErr := file.Close(); writeErr == nil {
+		writeErr = closeErr
+	}
+	return writeErr
+}
+
+func launchTarget(request LaunchRequest) (kind, path string, err error) {
+	kind = strings.TrimSpace(request.Kind)
+	path = strings.TrimSpace(request.Path)
+	if path == "" {
+		if strings.TrimSpace(request.Run) != "" && strings.TrimSpace(request.Route) != "" {
+			return "", "", fmt.Errorf("enqueue takes exactly one of run or route")
+		}
+		if strings.TrimSpace(request.Run) != "" {
+			kind, path = LaunchKindRun, request.Run
+		} else if strings.TrimSpace(request.Route) != "" {
+			kind, path = LaunchKindRoute, request.Route
+		}
+	}
+	if kind == "" {
+		kind = LaunchKindRun
+	}
+	if kind != LaunchKindRun && kind != LaunchKindRoute {
+		return "", "", fmt.Errorf("kind must be %q or %q", LaunchKindRun, LaunchKindRoute)
+	}
+	path = strings.TrimSpace(path)
+	if path == "" || !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return "", "", fmt.Errorf("path %q must be a clean absolute path", path)
+	}
+	if kind == LaunchKindRun {
+		info, statErr := os.Stat(path)
+		if statErr != nil || !info.IsDir() {
+			return "", "", fmt.Errorf("run %q is not a directory", path)
+		}
+	} else {
+		info, statErr := os.Stat(path)
+		if statErr != nil || !info.Mode().IsRegular() {
+			return "", "", fmt.Errorf("route %q is not a regular file", path)
+		}
+	}
+	return kind, path, nil
+}
+
+func launchRunDir(kind, path string) string {
+	if kind == LaunchKindRun {
+		return path
+	}
+	return filepath.Dir(path)
+}
+
+func activeLaunchState(state string) bool {
+	switch state {
+	case LaunchPending, LaunchStarting, LaunchRunning, LaunchLeasePending, LaunchFailed:
+		return true
+	}
+	return false
+}
+
+func knownLaunchState(state string) bool {
+	switch state {
+	case LaunchPending, LaunchStarting, LaunchRunning, LaunchLeasePending, LaunchFailed, LaunchDone, LaunchCancelled:
+		return true
+	}
+	return false
+}
+
+func normalizeResources(resources []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(resources))
+	for _, resource := range resources {
+		resource = strings.TrimSpace(resource)
+		if resource == "" || seen[resource] || resource == "merge:development" {
+			continue
+		}
+		seen[resource] = true
+		out = append(out, resource)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func blockersFor(resources []string, held map[string]bool) []string {
+	out := []string{}
+	for _, resource := range resources {
+		if held[resource] {
+			out = append(out, resource)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func sameStrings(left, right []string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for index := range left {
+		if left[index] != right[index] {
+			return false
+		}
+	}
+	return true
+}
+
+type routeLeaseDocument struct {
+	Entry      string   `json:"entry"`
+	Terminal   []string `json:"terminal"`
+	NodeLeases []struct {
+		FromNode    string   `json:"fromNode"`
+		ThroughNode string   `json:"throughNode"`
+		AtNode      string   `json:"atNode"`
+		Leases      []string `json:"leases"`
+	} `json:"nodeLeases"`
+	Steps map[string]struct {
+		Locks []string `json:"locks"`
+	} `json:"steps"`
+}
+
+func readRouteLeaseDocument(path string) (routeLeaseDocument, error) {
+	var document routeLeaseDocument
+	body, err := os.ReadFile(path)
+	if err != nil {
+		return document, err
+	}
+	if err := json.Unmarshal(body, &document); err != nil {
+		return document, err
+	}
+	return document, nil
+}
+
+// deriveLaunchResources is intentionally conservative. A route admits on the
+// spans that open at its entry state; a run uses the writer's current lease
+// snapshot when it exists, otherwise the union of its non-merge spans. It never
+// reserves merge:development: that key belongs to the trunk write, not to a
+// planning or build launch.
+func deriveLaunchResources(kind, path, issue, storageRoot string) ([]string, error) {
+	routePath := path
+	if kind == LaunchKindRun {
+		routePath = filepath.Join(path, "route.accepted.json")
+	}
+	document, err := readRouteLeaseDocument(routePath)
+	if err != nil {
+		return nil, fmt.Errorf("read route for lease resources: %w", err)
+	}
+	if kind == LaunchKindRun {
+		if snapshot, ok := readLaunchLeaseSnapshot(path, issue, storageRoot); ok {
+			return normalizeResources(snapshot.Keys), nil
+		}
+	}
+	if kind == LaunchKindRoute && document.Entry != "" {
+		var keys []string
+		for _, span := range document.NodeLeases {
+			if span.AtNode == document.Entry || span.FromNode == document.Entry {
+				keys = append(keys, span.Leases...)
+			}
+		}
+		if len(keys) > 0 {
+			return normalizeResources(keys), nil
+		}
+	}
+	var keys []string
+	for _, span := range document.NodeLeases {
+		keys = append(keys, span.Leases...)
+	}
+	if len(keys) == 0 {
+		for _, step := range document.Steps {
+			keys = append(keys, step.Locks...)
+		}
+	}
+	return normalizeResources(keys), nil
+}
+
+type launchLeaseSnapshot struct {
+	State   string   `json:"state"`
+	Keys    []string `json:"keys"`
+	Pending *struct {
+		Keys     []string `json:"keys"`
+		Blockers []struct {
+			Resource string `json:"resource"`
+		} `json:"blockers"`
+	} `json:"pending"`
+}
+
+func readLaunchLeaseSnapshot(runDir, issue, storageRoot string) (launchLeaseSnapshot, bool) {
+	stateDir := ""
+	if body, err := os.ReadFile(filepath.Join(runDir, "planning.json")); err == nil {
+		var planning struct {
+			StateDir string `json:"stateDir"`
+		}
+		if json.Unmarshal(body, &planning) == nil {
+			stateDir = planning.StateDir
+		}
+	}
+	if stateDir == "" {
+		project, number, ok := splitIssueRef(issue)
+		if ok && storageRoot != "" {
+			stateDir = filepath.Join(storageRoot, project, number, "state")
+		}
+	}
+	if stateDir == "" {
+		return launchLeaseSnapshot{}, false
+	}
+	body, err := os.ReadFile(filepath.Join(stateDir, "lease.json"))
+	if err != nil {
+		return launchLeaseSnapshot{}, false
+	}
+	var snapshot launchLeaseSnapshot
+	if json.Unmarshal(body, &snapshot) != nil {
+		return launchLeaseSnapshot{}, false
+	}
+	if snapshot.State == LaunchLeasePending {
+		if snapshot.Pending != nil && len(snapshot.Pending.Keys) > 0 {
+			snapshot.Keys = append([]string(nil), snapshot.Pending.Keys...)
+		}
+		for _, blocker := range snapshot.Pending.Blockers {
+			snapshot.Keys = append(snapshot.Keys, blocker.Resource)
+		}
+		snapshot.Keys = normalizeResources(snapshot.Keys)
+	}
+	return snapshot, true
+}
+
+func leaseStopReason(reason string) bool {
+	lower := strings.ToLower(reason)
+	return strings.Contains(lower, "lease:") ||
+		strings.Contains(lower, "lease pending") ||
+		strings.Contains(lower, "resources are held") ||
+		strings.Contains(lower, "kudu:")
+}
+
+func routeTerminal(path, state string) bool {
+	if state == "" {
+		return false
+	}
+	document, err := readRouteLeaseDocument(path)
+	if err != nil {
+		return false
+	}
+	for _, terminal := range document.Terminal {
+		if terminal == state {
+			return true
+		}
+	}
+	return false
+}
+
+func lastStopReason(runDir string) string {
+	lines := tailLines(filepath.Join(runDir, "journal.jsonl"), recordWindow)
+	for index := len(lines) - 1; index >= 0; index-- {
+		var row struct {
+			Outcome string `json:"outcome"`
+			Reason  string `json:"reason"`
+		}
+		if json.Unmarshal([]byte(lines[index]), &row) != nil {
+			continue
+		}
+		if row.Outcome == "stopped" {
+			return row.Reason
+		}
+	}
+	return ""
+}
+
+// LeaseAvailability is the slice of Kudu a scheduler needs. The production
+// implementation queries the mounted lease store; tests inject a map.
+type LeaseAvailability interface {
+	Held(context.Context) (map[string]bool, error)
+}
+
+// KuduLeases reads the live lease document from a mounted Kudu store.
+type KuduLeases struct{ Root string }
+
+// Held returns every resource currently held by a valid lease.
+func (k KuduLeases) Held(ctx context.Context) (map[string]bool, error) {
+	if strings.TrimSpace(k.Root) == "" {
+		return nil, fmt.Errorf("lease store root is not configured")
+	}
+	client, err := kudu.OpenSassaby(k.Root, kudu.Options{Service: "eland"})
+	if err != nil {
+		return nil, err
+	}
+	status, err := client.Status(ctx, kudu.StatusRequest{})
+	if err != nil {
+		return nil, err
+	}
+	held := map[string]bool{}
+	for _, lease := range status.Leases {
+		if !lease.Valid {
+			continue
+		}
+		for _, grant := range lease.Resources {
+			held[grant.Resource] = true
+		}
+	}
+	return held, nil
+}
+
+// RouteStarter starts one Hartebeest run or route. HartebeestController
+// implements it; tests inject a fake.
+type RouteStarter interface {
+	Start(context.Context, HartebeestStart) (HartebeestResult, error)
+}
+
+// LaunchScheduler drives the queue: it reconciles running entries, refreshes
+// blockers from Kudu, and starts the oldest eligible entry.
+type LaunchScheduler struct {
+	queue        *LaunchQueue
+	leases       LeaseAvailability
+	starter      RouteStarter
+	interval     time.Duration
+	maxAttempts  int
+	retryBackoff time.Duration
+	startGrace   time.Duration
+	now          func() time.Time
+	processAlive func(int) bool
+	logger       *log.Logger
+}
+
+// NewLaunchScheduler validates and builds a scheduler. The process check is a
+// field so tests can decide whether a recorded PID is alive.
+func NewLaunchScheduler(queue *LaunchQueue, leases LeaseAvailability, starter RouteStarter, interval time.Duration, maxAttempts int, retryBackoff, startGrace time.Duration, now func() time.Time, logger *log.Logger) (*LaunchScheduler, error) {
+	if queue == nil || leases == nil || starter == nil {
+		return nil, fmt.Errorf("launch scheduler needs a queue, a lease source and a starter")
+	}
+	if interval <= 0 {
+		interval = 10 * time.Second
+	}
+	if maxAttempts <= 0 {
+		maxAttempts = 5
+	}
+	if retryBackoff <= 0 {
+		retryBackoff = 30 * time.Second
+	}
+	if startGrace <= 0 {
+		startGrace = 30 * time.Second
+	}
+	if now == nil {
+		now = time.Now
+	}
+	if logger == nil {
+		logger = log.Default()
+	}
+	return &LaunchScheduler{
+		queue: queue, leases: leases, starter: starter, interval: interval,
+		maxAttempts: maxAttempts, retryBackoff: retryBackoff, startGrace: startGrace,
+		now: now, logger: logger, processAlive: hartebeestProcess,
+	}, nil
+}
+
+// Run reconciles immediately, then on the configured interval.
+func (s *LaunchScheduler) Run(ctx context.Context) {
+	if err := s.Reconcile(ctx); err != nil && ctx.Err() == nil {
+		s.logger.Printf("eland: launch queue: %v", err)
+	}
+	ticker := time.NewTicker(s.interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := s.Reconcile(ctx); err != nil && ctx.Err() == nil {
+				s.logger.Printf("eland: launch queue: %v", err)
+			}
+		}
+	}
+}
+
+// Reconcile performs one admission pass.
+func (s *LaunchScheduler) Reconcile(ctx context.Context) error {
+	now := s.now()
+	for _, entry := range s.queue.Entries() {
+		if entry.PID > 0 {
+			if s.processAlive(entry.PID) {
+				if snapshot, ok := readLaunchLeaseSnapshot(entry.RunDir, entry.Issue, s.queue.storageRoot); ok && snapshot.State == LaunchLeasePending {
+					s.queue.MarkLeasePending(entry.Ticket, entry.PID, snapshot.Keys, "Hartebeest is waiting for a lease")
+				} else if entry.State == LaunchLeasePending {
+					s.queue.MarkRunning(entry.Ticket, entry.PID)
+				}
+				continue
+			}
+			s.settleExited(entry, now)
+			continue
+		}
+		if entry.State == LaunchStarting {
+			if started, ok := parseInstant(entry.LastAttemptAt); ok && now.Sub(started) >= s.startGrace {
+				s.queue.MarkStartFailed(entry.Ticket, "start never produced a Hartebeest pid", now, s.retryBackoff, s.maxAttempts)
+			}
+		}
+	}
+	held, err := s.leases.Held(ctx)
+	if err != nil {
+		s.queue.SetScan(now, err)
+		return err
+	}
+	s.queue.RefreshBlockers(held)
+	claim, ok, err := s.queue.ClaimNext(now, held)
+	if err != nil {
+		s.queue.SetScan(now, err)
+		return err
+	}
+	if ok {
+		request := HartebeestStart{LogPath: claim.LogPath}
+		if claim.Kind == LaunchKindRoute {
+			request.Route = claim.Path
+		} else {
+			request.Run = claim.Path
+		}
+		result, startErr := s.starter.Start(ctx, request)
+		if startErr != nil {
+			s.queue.MarkStartFailed(claim.Ticket, startErr.Error(), s.now(), s.retryBackoff, s.maxAttempts)
+		} else {
+			s.queue.MarkStarted(claim.Ticket, result, s.now())
+		}
+	}
+	s.queue.SetScan(now, nil)
+	return nil
+}
+
+func (s *LaunchScheduler) settleExited(entry LaunchEntry, now time.Time) {
+	runDir := entry.RunDir
+	if runDir == "" {
+		runDir = launchRunDir(entry.Kind, entry.Path)
+	}
+	state, _, _, outcome := latestHartebeestState(runDir)
+	routePath := entry.Path
+	if entry.Kind == LaunchKindRun {
+		routePath = filepath.Join(runDir, "route.accepted.json")
+	}
+	if routeTerminal(routePath, state) {
+		s.queue.MarkDone(entry.Ticket, "route reached terminal state "+state, now)
+		return
+	}
+	if snapshot, ok := readLaunchLeaseSnapshot(runDir, entry.Issue, s.queue.storageRoot); ok && snapshot.State == LaunchLeasePending {
+		s.queue.MarkLeasePending(entry.Ticket, 0, snapshot.Keys, "Hartebeest stopped waiting for a lease")
+		return
+	}
+	reason := ""
+	if outcome == "stopped" {
+		reason = lastStopReason(runDir)
+	}
+	if leaseStopReason(reason) {
+		s.queue.MarkLeasePending(entry.Ticket, 0, nil, reason)
+		return
+	}
+	if reason == "" {
+		reason = "Hartebeest exited at state " + valueOr(state, "unknown")
+	}
+	s.queue.MarkFailed(entry.Ticket, reason, now)
+}

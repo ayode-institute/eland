@@ -45,6 +45,11 @@ func run() int {
 	klipspringer := flag.String("klipspringer", "klipspringer", "klipspringer executable used for steer and by Hartebeest")
 	wakeText := flag.String("wake-text", "", "literal wake text; empty uses the built-in progress prompt")
 	registryConfigPath := flag.String("registry-config", eland.DefaultRegistryConfigPath(), "registry mount configuration path")
+	launchQueue := flag.Bool("launch-queue", false, "enable the recoverable pending-launch queue")
+	launchInterval := flag.Duration("launch-interval", 10*time.Second, "how often the pending-launch queue checks Kudu and starts an eligible entry")
+	launchMaxAttempts := flag.Int("launch-max-attempts", 5, "attempts before a queued launch is marked failed")
+	launchRetryBackoff := flag.Duration("launch-retry-backoff", 30*time.Second, "base backoff after a failed queued launch")
+	leaseStoreRoot := flag.String("lease-store-root", "", "Kudu lease store root (default <sassaby-root>/fleet)")
 	once := flag.Bool("once", false, "scan once and exit")
 	flag.CommandLine.SetOutput(os.Stderr)
 	flag.Parse()
@@ -127,14 +132,6 @@ func run() int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if *once {
-		if err := monitor.Scan(ctx); err != nil {
-			log.Printf("eland: scan: %v", err)
-			return 1
-		}
-		return 0
-	}
-
 	// Populate the first snapshot before the MCP listener accepts a request; the
 	// monitor ticker then continues from the same state.
 	if err := monitor.Scan(ctx); err != nil {
@@ -148,6 +145,42 @@ func run() int {
 	} else if len(adopted) > 0 {
 		log.Printf("eland: adopted %d running Hartebeest run(s)", len(adopted))
 	}
+	var queue *eland.LaunchQueue
+	var scheduler *eland.LaunchScheduler
+	if *launchQueue {
+		if *storageRoot == "" {
+			log.Printf("eland: --launch-queue needs --storage-root so the lease snapshot can be read")
+			return 2
+		}
+		queue, err = eland.OpenLaunchQueue(*root, *storageRoot, time.Now, log.Default())
+		if err != nil {
+			log.Printf("eland: launch queue: %v", err)
+			return 2
+		}
+		leaseRoot := *leaseStoreRoot
+		if leaseRoot == "" {
+			leaseRoot = filepath.Join(*root, "fleet")
+		}
+		scheduler, err = eland.NewLaunchScheduler(queue, eland.KuduLeases{Root: leaseRoot}, hartebeestController,
+			*launchInterval, *launchMaxAttempts, *launchRetryBackoff, *startGrace, time.Now, log.Default())
+		if err != nil {
+			log.Printf("eland: launch scheduler: %v", err)
+			return 2
+		}
+		if !*once {
+			go scheduler.Run(ctx)
+		}
+		log.Printf("eland: launch queue enabled at %s", queue.Path())
+	}
+	if *once {
+		if queue != nil && scheduler != nil {
+			if err := scheduler.Reconcile(ctx); err != nil {
+				log.Printf("eland: launch queue: %v", err)
+				return 1
+			}
+		}
+		return 0
+	}
 
 	var server *http.Server
 	serverErr := make(chan error, 1)
@@ -158,7 +191,7 @@ func run() int {
 			return 2
 		}
 		server = &http.Server{
-			Handler:           eland.NewMCPHandler(controller, hartebeestController),
+			Handler:           eland.NewMCPHandler(controller, hartebeestController, queue),
 			ReadHeaderTimeout: 15 * time.Second,
 		}
 		go func() {

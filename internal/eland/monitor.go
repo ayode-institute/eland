@@ -112,6 +112,8 @@ type StateSnapshot struct {
 	LastScanError  string          `json:"lastScanError,omitempty"`
 	Instances      []InstanceState `json:"instances"`
 	Hartebeest     []HartebeestRun `json:"hartebeest,omitempty"`
+	// LaunchQueue is the recoverable pending-launch queue, when enabled.
+	LaunchQueue *LaunchQueueStatus `json:"launchQueue,omitempty"`
 }
 
 // Monitor is one Eland process's view of the instances that currently hold a

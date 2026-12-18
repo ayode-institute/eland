@@ -24,8 +24,9 @@ const (
 )
 
 type mcpHandler struct {
-	controller *Controller
-	hartebeest *HartebeestController
+	controller  *Controller
+	hartebeest  *HartebeestController
+	launchQueue *LaunchQueue
 }
 
 type jsonRPCRequest struct {
@@ -70,8 +71,8 @@ type mcpToolCallParams struct {
 }
 
 // NewMCPHandler returns the index and MCP JSON-RPC endpoints.
-func NewMCPHandler(controller *Controller, hartebeest *HartebeestController) http.Handler {
-	server := &mcpHandler{controller: controller, hartebeest: hartebeest}
+func NewMCPHandler(controller *Controller, hartebeest *HartebeestController, launchQueue *LaunchQueue) http.Handler {
+	server := &mcpHandler{controller: controller, hartebeest: hartebeest, launchQueue: launchQueue}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", server.index)
 	mux.HandleFunc("/mcp", server.mcp)
@@ -197,7 +198,70 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 		}
 		state := server.controller.State()
 		state.Hartebeest = server.hartebeest.State()
+		if server.launchQueue != nil {
+			queue := server.launchQueue.Status()
+			state.LaunchQueue = &queue
+		}
 		return toolResult(renderState(state), state), nil
+	case "list_queue":
+		if err := noArguments(call.Arguments); err != nil {
+			return mcpToolResult{}, err
+		}
+		if server.launchQueue == nil {
+			return toolResultError("launch queue is disabled"), nil
+		}
+		status := server.launchQueue.Status()
+		return toolResult(renderLaunchQueue(status), status), nil
+	case "enqueue_run", "enqueue_route":
+		var arguments struct {
+			Run               string   `json:"run"`
+			Route             string   `json:"route"`
+			Issue             string   `json:"issue"`
+			Priority          int      `json:"priority"`
+			RequiredResources []string `json:"requiredResources"`
+			LogPath           string   `json:"log_path"`
+			Operation         string   `json:"operation"`
+		}
+		if err := decodeStrict(call.Arguments, &arguments); err != nil {
+			return mcpToolResult{}, err
+		}
+		if server.launchQueue == nil {
+			return toolResultError("launch queue is disabled"), nil
+		}
+		request := LaunchRequest{
+			Issue: arguments.Issue, Priority: arguments.Priority,
+			RequiredResources: arguments.RequiredResources,
+			LogPath:           arguments.LogPath, Operation: arguments.Operation,
+		}
+		if call.Name == "enqueue_run" {
+			request.Kind, request.Path = LaunchKindRun, arguments.Run
+		} else {
+			request.Kind, request.Path = LaunchKindRoute, arguments.Route
+		}
+		entry, created, err := server.launchQueue.Enqueue(request)
+		if err != nil {
+			return toolResultError("enqueue failed: " + err.Error()), nil
+		}
+		summary := renderLaunchEntry(entry)
+		if !created {
+			summary = "already queued; " + summary
+		}
+		return toolResult(summary, entry), nil
+	case "cancel_queue_entry":
+		var arguments struct {
+			Ticket uint64 `json:"ticket"`
+		}
+		if err := decodeStrict(call.Arguments, &arguments); err != nil {
+			return mcpToolResult{}, err
+		}
+		if server.launchQueue == nil {
+			return toolResultError("launch queue is disabled"), nil
+		}
+		entry, err := server.launchQueue.Cancel(arguments.Ticket)
+		if err != nil {
+			return toolResultError("cancel failed: " + err.Error()), nil
+		}
+		return toolResult(renderLaunchEntry(entry), entry), nil
 	case "list_instances":
 		if err := noArguments(call.Arguments); err != nil {
 			return mcpToolResult{}, err
@@ -209,12 +273,36 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 		), nil
 	case "start_instance":
 		var arguments struct {
-			Run     string `json:"run"`
-			Route   string `json:"route"`
-			LogPath string `json:"log_path"`
+			Run               string   `json:"run"`
+			Route             string   `json:"route"`
+			LogPath           string   `json:"log_path"`
+			Queue             bool     `json:"queue"`
+			Issue             string   `json:"issue"`
+			Priority          int      `json:"priority"`
+			RequiredResources []string `json:"requiredResources"`
+			Operation         string   `json:"operation"`
 		}
 		if err := decodeStrict(call.Arguments, &arguments); err != nil {
 			return mcpToolResult{}, err
+		}
+		if arguments.Queue {
+			if server.launchQueue == nil {
+				return toolResultError("launch queue is disabled"), nil
+			}
+			request := LaunchRequest{
+				Run: arguments.Run, Route: arguments.Route, Issue: arguments.Issue,
+				Priority: arguments.Priority, RequiredResources: arguments.RequiredResources,
+				LogPath: arguments.LogPath, Operation: arguments.Operation,
+			}
+			entry, created, err := server.launchQueue.Enqueue(request)
+			if err != nil {
+				return toolResultError("enqueue failed: " + err.Error()), nil
+			}
+			summary := renderLaunchEntry(entry)
+			if !created {
+				summary = "already queued; " + summary
+			}
+			return toolResult(summary, entry), nil
 		}
 		result, err := server.hartebeest.Start(ctx, HartebeestStart{Run: arguments.Run, Route: arguments.Route, LogPath: arguments.LogPath})
 		if err != nil {
@@ -276,10 +364,64 @@ func mcpTools() []mcpTool {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"run":      map[string]any{"type": "string", "description": "Absolute Hartebeest run directory to resume"},
-					"route":    map[string]any{"type": "string", "description": "Absolute accepted route file for a new Hartebeest run"},
-					"log_path": map[string]any{"type": "string", "description": "Optional absolute path for Hartebeest's stdout and stderr"},
+					"run":               map[string]any{"type": "string", "description": "Absolute Hartebeest run directory to resume"},
+					"route":             map[string]any{"type": "string", "description": "Absolute accepted route file for a new Hartebeest run"},
+					"log_path":          map[string]any{"type": "string", "description": "Optional absolute path for Hartebeest's stdout and stderr"},
+					"queue":             map[string]any{"type": "boolean", "description": "Queue instead of starting immediately"},
+					"issue":             map[string]any{"type": "string", "description": "Optional canonical issue reference for the queued entry"},
+					"priority":          map[string]any{"type": "integer", "description": "Higher starts first among eligible entries"},
+					"requiredResources": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional resource keys for the queued entry"},
+					"operation":         map[string]any{"type": "string", "description": "Optional idempotency suffix"},
 				},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "list_queue",
+			Description: "List the recoverable pending-launch queue: ticket, state, issue, required resources, blockers, position and attempts. The queue is Eland's admission state, not a Nyala work queue.",
+			InputSchema: emptySchema(),
+		},
+		{
+			Name:        "enqueue_run",
+			Description: "Put one Hartebeest run directory in the pending-launch queue. A duplicate active request returns the existing ticket.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"run":               map[string]any{"type": "string", "description": "Absolute Hartebeest run directory"},
+					"issue":             map[string]any{"type": "string", "description": "Optional canonical issue reference"},
+					"priority":          map[string]any{"type": "integer", "description": "Higher starts first among eligible entries"},
+					"requiredResources": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional resource keys; derived from the route when omitted"},
+					"log_path":          map[string]any{"type": "string", "description": "Optional absolute Hartebeest log path"},
+					"operation":         map[string]any{"type": "string", "description": "Optional idempotency suffix"},
+				},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "enqueue_route",
+			Description: "Put one accepted route file in the pending-launch queue. A duplicate active request returns the existing ticket.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"route":             map[string]any{"type": "string", "description": "Absolute accepted route file"},
+					"issue":             map[string]any{"type": "string", "description": "Optional canonical issue reference"},
+					"priority":          map[string]any{"type": "integer", "description": "Higher starts first among eligible entries"},
+					"requiredResources": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional resource keys; derived from the route when omitted"},
+					"log_path":          map[string]any{"type": "string", "description": "Optional absolute Hartebeest log path"},
+					"operation":         map[string]any{"type": "string", "description": "Optional idempotency suffix"},
+				},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "cancel_queue_entry",
+			Description: "Cancel one pending queue entry by ticket. A running process must be stopped first; cancellation never kills Hartebeest.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"ticket": map[string]any{"type": "integer", "description": "Queue ticket to cancel"},
+				},
+				"required":             []string{"ticket"},
 				"additionalProperties": false,
 			},
 		},
