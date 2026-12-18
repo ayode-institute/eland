@@ -5,8 +5,11 @@ claim. It watches their local state snapshots on a repeating timer, wakes a live
 but stalled instance through the established `klipspringer steer` path, and
 writes every action it takes to the issue leaf as `@interventions`.
 
-Eland is deliberately small. It does not dispatch work, own a queue or database,
-assign trains or stacks, restart or kill processes, or scan run directories.
+Eland is deliberately small. It does not dispatch work, plan routes, assign
+agents or models, restart or kill processes, scan run directories, or own the
+Nyala deferred-delivery queue. It does own one recoverable admission queue for
+route launches, described below; it is Eland's own state, not a Nyala work
+queue.
 
 ![A common eland young bull in Etosha National Park, Namibia](https://upload.wikimedia.org/wikipedia/commons/thumb/3/31/Taurotragus_oryx_-_young_bull_-_Etosha_2015.jpg/960px-Taurotragus_oryx_-_young_bull_-_Etosha_2015.jpg)
 
@@ -64,6 +67,66 @@ For each entry in `_live`, Eland:
 No run-tree scan, process-tree search, or ready-file discovery is performed. The
 leaf is self-sufficient because the `@session` ready row records the absolute
 `readyFile` the launcher supplied.
+
+## Pending-launch queue
+
+`--launch-queue` enables Eland's admission queue for Hartebeest launches and
+resumes. The queue is **in-memory** while Eland runs and **recovered from
+Sassaby** on startup: every change is appended to the collection
+
+```text
+<sassaby-root>/_index/@pendingLeases
+```
+
+and a restart replays the newest row per ticket. There is no local queue
+document, and this is not the Nyala work queue.
+
+A ticket is durable:
+
+```json
+{
+  "version": 1,
+  "ticket": 1842,
+  "idempotencyKey": "run:/home/.../logs/20261218T044304Z-184db1b7c2b27d55:resume:4",
+  "kind": "run",
+  "path": "/home/.../8591/logs/20261218T170123Z-bd83f75761db498f",
+  "issue": "ayode-institute/codermerlin.academy-backend#8591",
+  "priority": 0,
+  "requiredResources": ["build:global"],
+  "state": "pending",
+  "action": "enqueue",
+  "requestedAt": "2026-12-18T18:00:00Z",
+  "attempts": 0,
+  "blockers": []
+}
+```
+
+States are `pending`, `starting`, `running`, `lease-pending`, `failed`, `done`
+and `cancelled`. `done` and `cancelled` are terminal and remain in the collection
+for audit; `list_queue` reports the active entries. A duplicate active request
+for the same run/route (and optional idempotency operation) returns the existing
+ticket.
+
+The scheduler starts the **oldest eligible** entry, not simply the head: an
+entry waiting on `build:global` does not idle an unrelated route whose stack
+lease is free. A route uses the spans that open at its entry state; a run uses
+the writer's current `lease.json` snapshot when it exists, otherwise the union of
+its non-merge spans. `merge:development` is never reserved by admission. Kudu
+remains authoritative and the queue is advisory: a client outside Eland can take
+a resource after the check, and Hartebeest's lease-pending retry is the backstop.
+
+```sh
+eland --launch-queue \
+  --lease-store-root "$HOME/sassaby/registry/fleet" \
+  --launch-interval 10s
+```
+
+`--launch-interval` (default 10s) controls the Kudu/queue pass.
+`--launch-max-attempts` (default 5) and `--launch-retry-backoff` (default 30s)
+bound start retries. A denied launch is retried; an entry that stopped on a
+lease denial is re-queued as `lease-pending`, not failed. A live Hartebeest
+process is never started twice: on restart the recorded pid is checked and a
+live process is adopted rather than relaunched.
 
 ## Local state and fallback
 
@@ -194,7 +257,11 @@ and storage root.
 |---|---|---|
 | `list_state` | none | Full monitor state: daemon configuration including storage root, last scan, every Klipspringer `_live` instance with its state dir/source, and every Hartebeest run Eland started |
 | `list_instances` | none | Lightweight running Klipspringer list: `live_key`, issue, step, instance, agent, pid, verdict, leaf, ready file, state dir/source |
-| `start_instance` | `run` or `route`; optional `log_path` | Starts one **Hartebeest** run: `resume` an existing run, or execute a new accepted route |
+| `start_instance` | `run` or `route`; optional `log_path`, `queue`, `issue`, `priority`, `requiredResources`, `operation` | Starts one **Hartebeest** run, or enqueues it when `queue` is true |
+| `list_queue` | none | Active pending-launch entries with ticket, state, issue, required resources, blockers, position and attempts |
+| `enqueue_run` | `run`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation` | Enqueues a run resume; a duplicate active request returns the existing ticket |
+| `enqueue_route` | `route`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation` | Enqueues a new accepted route |
+| `cancel_queue_entry` | `ticket` | Cancels one pending entry; a live Hartebeest process must be stopped first |
 | `stop_instances` | `live_keys`, `instances`, or `all`; optional `force` | Stops Klipspringer steps by SIGINT to the Klipspringer supervisor |
 | `stop_runs` | `runs` or `all`; optional `force` | Stops Hartebeest runs by SIGINT, letting Hartebeest drain its Klipspringer tree |
 

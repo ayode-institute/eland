@@ -94,11 +94,15 @@ func testControllerWithStorage(t *testing.T, root, storageRoot string, now *time
 }
 
 func testHandler(t *testing.T, controller *Controller, hartebeest *HartebeestController) http.Handler {
+	return testHandlerWithQueue(t, controller, hartebeest, nil)
+}
+
+func testHandlerWithQueue(t *testing.T, controller *Controller, hartebeest *HartebeestController, queue *LaunchQueue) http.Handler {
 	t.Helper()
 	if hartebeest == nil {
 		hartebeest = NewHartebeestController(controller.monitor, &fakeRegistry{}, "/bin/true", "/bin/true", "eland-host", "eland/run", time.Second, time.Second, nil)
 	}
-	return NewMCPHandler(controller, hartebeest)
+	return NewMCPHandler(controller, hartebeest, queue)
 }
 
 func fakeKlipspringer(t *testing.T) string {
@@ -181,7 +185,7 @@ func TestMCPInitializeListsToolsAndRejectsBadRequests(t *testing.T) {
 	for _, tool := range tools.Tools {
 		names[tool.Name] = true
 	}
-	for _, name := range []string{"list_state", "list_instances", "start_instance", "stop_instances", "stop_runs"} {
+	for _, name := range []string{"list_state", "list_instances", "start_instance", "stop_instances", "stop_runs", "list_queue", "enqueue_run", "enqueue_route", "cancel_queue_entry"} {
 		if !names[name] {
 			t.Fatalf("tools/list is missing %s: %+v", name, tools.Tools)
 		}
@@ -441,5 +445,105 @@ func TestMCPStartHartebeestFailureIsRecorded(t *testing.T) {
 	}
 	if len(registry.rows) != 1 || registry.rows[0].Action != "start-failed" {
 		t.Fatalf("start failure rows = %+v", registry.rows)
+	}
+}
+
+func TestMCPLaunchQueueTools(t *testing.T) {
+	root, _ := newRoot(t)
+	now := time.Date(2026, 12, 18, 18, 0, 0, 0, time.UTC)
+	controller := testController(t, root, &now, &fakeSteer{}, &fakeRegistry{}, time.Second)
+	queue, err := OpenLaunchQueue(root, t.TempDir(), func() time.Time { return now }, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(testHandlerWithQueue(t, controller, nil, queue))
+	defer server.Close()
+
+	rpc, status := rpcCall(t, server.URL, "tools/list", nil, testProtocol, "")
+	if status != http.StatusOK || rpc.Error != nil {
+		t.Fatalf("tools/list: %d %+v", status, rpc.Error)
+	}
+	var tools struct {
+		Tools []mcpTool `json:"tools"`
+	}
+	if err := json.Unmarshal(rpc.Result, &tools); err != nil {
+		t.Fatal(err)
+	}
+	names := map[string]bool{}
+	for _, tool := range tools.Tools {
+		names[tool.Name] = true
+	}
+	for _, name := range []string{"list_queue", "enqueue_run", "enqueue_route", "cancel_queue_entry"} {
+		if !names[name] {
+			t.Fatalf("tools/list is missing %s", name)
+		}
+	}
+
+	route := writeLaunchRoute(t, filepath.Join(t.TempDir(), "route.json"), "planned", []string{"delivered"}, nil)
+	result := toolCall(t, server.URL, "enqueue_route", map[string]any{"route": route, "requiredResources": []string{"build:global"}})
+	if result.IsError {
+		t.Fatalf("enqueue_route = %+v", result)
+	}
+	var entry LaunchEntry
+	if err := json.Unmarshal(result.StructuredContent, &entry); err != nil {
+		t.Fatal(err)
+	}
+	if entry.Ticket == 0 || entry.State != LaunchPending || entry.RequiredResources[0] != "build:global" {
+		t.Fatalf("entry = %+v", entry)
+	}
+
+	result = toolCall(t, server.URL, "list_queue", map[string]any{})
+	var queueStatus LaunchQueueStatus
+	if err := json.Unmarshal(result.StructuredContent, &queueStatus); err != nil {
+		t.Fatal(err)
+	}
+	if len(queueStatus.Entries) != 1 || queueStatus.Entries[0].Ticket != entry.Ticket {
+		t.Fatalf("queue = %+v", queueStatus)
+	}
+
+	result = toolCall(t, server.URL, "cancel_queue_entry", map[string]any{"ticket": entry.Ticket})
+	if result.IsError {
+		t.Fatalf("cancel = %+v", result)
+	}
+	result = toolCall(t, server.URL, "list_queue", map[string]any{})
+	if err := json.Unmarshal(result.StructuredContent, &queueStatus); err != nil {
+		t.Fatal(err)
+	}
+	if len(queueStatus.Entries) != 0 {
+		t.Fatalf("cancelled queue = %+v", queueStatus)
+	}
+}
+
+func TestMCPStartInstanceQueuesAndListStateCarriesTheQueue(t *testing.T) {
+	root, _ := newRoot(t)
+	now := time.Date(2026, 12, 18, 18, 0, 0, 0, time.UTC)
+	controller := testController(t, root, &now, &fakeSteer{}, &fakeRegistry{}, time.Second)
+	queue, err := OpenLaunchQueue(root, t.TempDir(), func() time.Time { return now }, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(testHandlerWithQueue(t, controller, nil, queue))
+	defer server.Close()
+
+	runDir := writeLaunchRun(t, t.TempDir(), "planned", []string{"delivered"}, nil)
+	result := toolCall(t, server.URL, "start_instance", map[string]any{"run": runDir, "queue": true})
+	if result.IsError {
+		t.Fatalf("start_instance queue = %+v", result)
+	}
+	var entry LaunchEntry
+	if err := json.Unmarshal(result.StructuredContent, &entry); err != nil {
+		t.Fatal(err)
+	}
+	if entry.Kind != LaunchKindRun || entry.Path != runDir || entry.Ticket == 0 {
+		t.Fatalf("entry = %+v", entry)
+	}
+
+	stateResult := toolCall(t, server.URL, "list_state", map[string]any{})
+	var state StateSnapshot
+	if err := json.Unmarshal(stateResult.StructuredContent, &state); err != nil {
+		t.Fatal(err)
+	}
+	if state.LaunchQueue == nil || len(state.LaunchQueue.Entries) != 1 {
+		t.Fatalf("state queue = %+v", state.LaunchQueue)
 	}
 }

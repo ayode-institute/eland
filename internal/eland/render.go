@@ -136,6 +136,12 @@ func renderState(state StateSnapshot) string {
 		fmt.Fprintf(&out, "last scan error: %s\n", state.LastScanError)
 	}
 	fmt.Fprintf(&out, "\nHartebeest runs: %d\n%s\n", len(state.Hartebeest), renderHartebeest(state.Hartebeest))
+	if state.LaunchQueue != nil {
+		fmt.Fprintf(&out, "\nPending launches: %d\n%s\n", len(state.LaunchQueue.Entries), renderLaunchQueue(*state.LaunchQueue))
+		if state.LaunchQueue.LastError != "" {
+			fmt.Fprintf(&out, "queue error: %s\n", state.LaunchQueue.LastError)
+		}
+	}
 	fmt.Fprintf(&out, "\nKlipspringer instances: %d\n%s", len(state.Instances), renderInstances(state.Instances))
 	return out.String()
 }
@@ -205,4 +211,51 @@ func valueOr(value, fallback string) string {
 		return fallback
 	}
 	return value
+}
+
+// renderLaunchQueue is the human-readable queue list. The structured content is
+// the same rows; the text names why each entry is waiting.
+func renderLaunchQueue(status LaunchQueueStatus) string {
+	if len(status.Entries) == 0 {
+		return "No pending launches."
+	}
+	var out strings.Builder
+	for index, entry := range status.Entries {
+		if index > 0 {
+			out.WriteString("\n")
+		}
+		out.WriteString(renderLaunchEntry(entry))
+	}
+	return strings.TrimRight(out.String(), "\n")
+}
+
+func renderLaunchEntry(entry LaunchEntry) string {
+	var out strings.Builder
+	fmt.Fprintf(&out, "ticket %d: %s", entry.Ticket, valueOr(entry.State, "unknown"))
+	if entry.Position > 0 {
+		fmt.Fprintf(&out, " (position %d)", entry.Position)
+	}
+	if entry.Issue != "" {
+		fmt.Fprintf(&out, " — %s", entry.Issue)
+	}
+	fmt.Fprintf(&out, "\n%s %s", entry.Kind, entry.Path)
+	if entry.PID > 0 {
+		fmt.Fprintf(&out, "\npid: %d", entry.PID)
+	}
+	if len(entry.RequiredResources) > 0 {
+		fmt.Fprintf(&out, "\nresources: %s", strings.Join(entry.RequiredResources, ", "))
+	}
+	if len(entry.Blockers) > 0 {
+		fmt.Fprintf(&out, "\nblocked by: %s", strings.Join(entry.Blockers, ", "))
+	}
+	if entry.Attempts > 0 {
+		fmt.Fprintf(&out, "\nattempts: %d", entry.Attempts)
+	}
+	if entry.LastError != "" {
+		fmt.Fprintf(&out, "\nlast error: %s", entry.LastError)
+	}
+	if entry.RequestedAt != "" {
+		fmt.Fprintf(&out, "\nrequested: %s", entry.RequestedAt)
+	}
+	return out.String()
 }
