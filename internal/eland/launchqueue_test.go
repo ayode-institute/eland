@@ -35,10 +35,17 @@ func (f *fakeLaunchLeases) Held(context.Context) (map[string]bool, error) {
 }
 
 type fakeLaunchStarter struct {
-	mu     sync.Mutex
-	calls  []HartebeestStart
-	result HartebeestResult
-	errs   []error
+	mu      sync.Mutex
+	calls   []HartebeestStart
+	result  HartebeestResult
+	errs    []error
+	running []HartebeestRun
+}
+
+func (f *fakeLaunchStarter) State() []HartebeestRun {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]HartebeestRun(nil), f.running...)
 }
 
 func (f *fakeLaunchStarter) Start(_ context.Context, request HartebeestStart) (HartebeestResult, error) {
@@ -430,5 +437,33 @@ func TestLaunchRequiredResources(t *testing.T) {
 	}
 	if strings.Join(resources, ",") != "build:global" {
 		t.Fatalf("resources = %v, want build:global only", resources)
+	}
+}
+
+// A queue entry recovered without its PID adopts the Hartebeest run the
+// controller is already managing instead of starting a duplicate.
+func TestLaunchQueueAdoptsAnAlreadyRunningRun(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	runDir := writeLaunchRun(t, filepath.Join(t.TempDir(), "run"), "planned", []string{"delivered"}, nil)
+	entry, _, err := queue.Enqueue(LaunchRequest{Kind: LaunchKindRun, Path: runDir, Issue: "owner/project#1", RequiredResources: []string{"build:global"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	starter := &fakeLaunchStarter{running: []HartebeestRun{{
+		Run: runDir, PID: 4242, Status: "running", Issue: "owner/project#1",
+		StartedAt: "2026-12-18T20:00:00Z",
+	}}}
+	scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, starter, now, 3, time.Second, time.Second)
+	if err := scheduler.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if calls := starter.called(); len(calls) != 0 {
+		t.Fatalf("scheduler started a duplicate: %+v", calls)
+	}
+	got := queue.entries[entry.Ticket]
+	if got.State != LaunchActive || got.Phase != "running" || got.PID != 4242 {
+		t.Fatalf("entry = %+v, want the adopted running run", got)
 	}
 }
