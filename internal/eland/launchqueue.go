@@ -30,13 +30,14 @@ const (
 	LaunchKindRun   = "run"
 	LaunchKindRoute = "route"
 
-	LaunchQueued          = "queued"
-	LaunchActive          = "active"
-	LaunchWaitingForLease = "waiting-for-lease"
-	LaunchNeedsHuman      = "needs-human"
-	LaunchFailed          = "failed"
-	LaunchCompleted       = "completed"
-	LaunchAbandoned       = "abandoned"
+	LaunchQueued               = "queued"
+	LaunchActive               = "active"
+	LaunchWaitingForLease      = "waiting-for-lease"
+	LaunchWaitingForDependency = "waiting-for-dependency"
+	LaunchNeedsHuman           = "needs-human"
+	LaunchFailed               = "failed"
+	LaunchCompleted            = "completed"
+	LaunchAbandoned            = "abandoned"
 )
 
 // launchLegacyStates maps old persisted tokens to the canonical state and the
@@ -49,6 +50,7 @@ var launchLegacyStates = map[string]struct {
 	"starting":      {state: LaunchActive, phase: "starting"},
 	"running":       {state: LaunchActive, phase: "running"},
 	"lease-pending": {state: LaunchWaitingForLease},
+	"lease pending": {state: LaunchWaitingForLease},
 	"done":          {state: LaunchCompleted},
 	"cancelled":     {state: LaunchAbandoned},
 }
@@ -58,8 +60,8 @@ var launchLegacyStates = map[string]struct {
 // rewriting the row.
 func CanonicalLaunchState(raw string) (state, phase string, legacy bool, err error) {
 	switch raw {
-	case LaunchQueued, LaunchActive, LaunchWaitingForLease, LaunchNeedsHuman,
-		LaunchFailed, LaunchCompleted, LaunchAbandoned:
+	case LaunchQueued, LaunchActive, LaunchWaitingForLease, LaunchWaitingForDependency,
+		LaunchNeedsHuman, LaunchFailed, LaunchCompleted, LaunchAbandoned:
 		return raw, "", false, nil
 	}
 	if mapped, ok := launchLegacyStates[raw]; ok {
@@ -81,6 +83,27 @@ func ValidateAbandonedEntry(actor, reason, decidedAt string) error {
 		return fmt.Errorf("decidedAt %q is not RFC3339: %v", decidedAt, err)
 	}
 	return nil
+}
+
+// ValidateDependency is the write-time shape of a dependency wait. The
+// dependency is a canonical issue or route reference; wakeWhen is the terminal
+// state it must reach, normally completed.
+func ValidateDependency(dependsOn, wakeWhen string) (string, string, error) {
+	dependsOn = strings.TrimSpace(dependsOn)
+	wakeWhen = strings.TrimSpace(wakeWhen)
+	if dependsOn == "" {
+		if wakeWhen != "" {
+			return "", "", fmt.Errorf("wakeWhen %q needs dependsOn", wakeWhen)
+		}
+		return "", "", nil
+	}
+	if wakeWhen == "" {
+		wakeWhen = LaunchCompleted
+	}
+	if wakeWhen != LaunchCompleted && wakeWhen != LaunchAbandoned {
+		return "", "", fmt.Errorf("wakeWhen %q is not a terminal state (completed or abandoned)", wakeWhen)
+	}
+	return dependsOn, wakeWhen, nil
 }
 
 const launchRecordVersion = 1
@@ -121,17 +144,23 @@ type LaunchEntry struct {
 	PID           int      `json:"pid,omitempty"`
 	LogPath       string   `json:"logPath,omitempty"`
 	// Workflow attributes. They are not states.
-	Gate          string   `json:"gate,omitempty"`
-	GateResult    string   `json:"gateResult,omitempty"`
-	Question      string   `json:"question,omitempty"`
-	Finding       string   `json:"finding,omitempty"`
-	PendingLease  []string `json:"pendingLease,omitempty"`
-	HeldBy        string   `json:"heldBy,omitempty"`
-	ExpiresAt     string   `json:"expiresAt,omitempty"`
-	RetryCount    int      `json:"retryCount,omitempty"`
-	AbandonedBy   string   `json:"abandonedBy,omitempty"`
-	AbandonReason string   `json:"abandonReason,omitempty"`
-	DecidedAt     string   `json:"decidedAt,omitempty"`
+	Gate         string   `json:"gate,omitempty"`
+	GateResult   string   `json:"gateResult,omitempty"`
+	Question     string   `json:"question,omitempty"`
+	Finding      string   `json:"finding,omitempty"`
+	PendingLease []string `json:"pendingLease,omitempty"`
+	HeldBy       string   `json:"heldBy,omitempty"`
+	ExpiresAt    string   `json:"expiresAt,omitempty"`
+	RetryCount   int      `json:"retryCount,omitempty"`
+	// Dependency attributes. A waiting-for-dependency entry names the issue or
+	// route it is parked on, the terminal state that wakes it, and when it was
+	// parked. They are attributes, never states.
+	DependsOn     string `json:"dependsOn,omitempty"`
+	WakeWhen      string `json:"wakeWhen,omitempty"`
+	ParkedAt      string `json:"parkedAt,omitempty"`
+	AbandonedBy   string `json:"abandonedBy,omitempty"`
+	AbandonReason string `json:"abandonReason,omitempty"`
+	DecidedAt     string `json:"decidedAt,omitempty"`
 	// LegacyState and AuthorityError are reader annotations. appendLocked clears
 	// them before persisting, so they never rewrite historical rows.
 	LegacyState    string `json:"legacyState,omitempty"`
@@ -149,6 +178,10 @@ type LaunchRequest struct {
 	RequiredResources []string `json:"requiredResources,omitempty"`
 	LogPath           string   `json:"logPath,omitempty"`
 	Operation         string   `json:"operation,omitempty"`
+	// DependsOn and WakeWhen admit the entry into waiting-for-dependency instead
+	// of queued. WakeWhen defaults to completed.
+	DependsOn string `json:"dependsOn,omitempty"`
+	WakeWhen  string `json:"wakeWhen,omitempty"`
 }
 
 // LaunchQueueStatus is the queue as list_queue and list_state expose it.
@@ -282,6 +315,13 @@ func (q *LaunchQueue) Enqueue(request LaunchRequest) (LaunchEntry, bool, error) 
 			return LaunchEntry{}, false, fmt.Errorf("log path %q must be a clean absolute path", logPath)
 		}
 	}
+	dependsOn, wakeWhen, err := ValidateDependency(request.DependsOn, request.WakeWhen)
+	if err != nil {
+		return LaunchEntry{}, false, err
+	}
+	if dependsOn != "" && (dependsOn == issue || dependsOn == path || dependsOn == key) {
+		return LaunchEntry{}, false, fmt.Errorf("dependency %q names the entry itself", dependsOn)
+	}
 
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -291,14 +331,19 @@ func (q *LaunchQueue) Enqueue(request LaunchRequest) (LaunchEntry, bool, error) 
 		}
 	}
 	now := q.now().UTC().Format(time.RFC3339Nano)
+	state, action, parkedAt := LaunchQueued, "enqueue", ""
+	if dependsOn != "" {
+		state, action, parkedAt = LaunchWaitingForDependency, "parked", now
+	}
 	entry := LaunchEntry{
 		Version: launchRecordVersion, Ticket: q.nextTicket, IdempotencyKey: key,
 		Kind: kind, Path: path, RunDir: launchRunDir(kind, path), Issue: issue,
 		Priority: request.Priority, RequiredResources: resources,
-		State: LaunchQueued, Action: "enqueue", RequestedAt: now, UpdatedAt: now,
+		State: state, Action: action, RequestedAt: now, UpdatedAt: now,
+		DependsOn: dependsOn, WakeWhen: wakeWhen, ParkedAt: parkedAt,
 		Blockers: []string{}, LogPath: logPath,
 	}
-	if err := q.appendLocked(entry); err != nil {
+	if err := q.appendLocked(&entry); err != nil {
 		return LaunchEntry{}, false, err
 	}
 	q.entries[entry.Ticket] = entry
@@ -343,7 +388,7 @@ func (q *LaunchQueue) Cancel(ticket uint64, actor, reason string) (LaunchEntry, 
 	entry.Question = ""
 	entry.Finding = ""
 	entry.UpdatedAt = now
-	if err := q.appendLocked(entry); err != nil {
+	if err := q.appendLocked(&entry); err != nil {
 		return entry, err
 	}
 	q.entries[ticket] = entry
@@ -418,7 +463,7 @@ func (q *LaunchQueue) RefreshBlockers(held map[string]bool) {
 		entry.Blockers = blockers
 		entry.Action = "blockers"
 		entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
-		if err := q.appendLocked(entry); err != nil {
+		if err := q.appendLocked(&entry); err != nil {
 			q.logger.Printf("eland: launch queue append: %v", err)
 		} else {
 			q.entries[ticket] = entry
@@ -459,7 +504,7 @@ func (q *LaunchQueue) ClaimNext(at time.Time, held map[string]bool) (LaunchEntry
 		entry.NextAttemptAt = ""
 		entry.LastError = ""
 		entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
-		if err := q.appendLocked(entry); err != nil {
+		if err := q.appendLocked(&entry); err != nil {
 			return LaunchEntry{}, false, err
 		}
 		q.entries[entry.Ticket] = entry
@@ -498,7 +543,7 @@ func (q *LaunchQueue) MarkStarted(ticket uint64, result HartebeestResult, at tim
 	entry.Question = ""
 	entry.Finding = ""
 	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
-	if err := q.appendLocked(entry); err != nil {
+	if err := q.appendLocked(&entry); err != nil {
 		q.logger.Printf("eland: launch queue append: %v", err)
 	} else {
 		q.entries[ticket] = entry
@@ -543,7 +588,7 @@ func (q *LaunchQueue) MarkStartFailed(ticket uint64, reason string, at time.Time
 		entry.NextAttemptAt = at.Add(delay).UTC().Format(time.RFC3339Nano)
 	}
 	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
-	if err := q.appendLocked(entry); err != nil {
+	if err := q.appendLocked(&entry); err != nil {
 		q.logger.Printf("eland: launch queue append: %v", err)
 	} else {
 		q.entries[ticket] = entry
@@ -574,7 +619,7 @@ func (q *LaunchQueue) MarkDone(ticket uint64, reason string, at time.Time) {
 		entry.StartedAt = at.UTC().Format(time.RFC3339Nano)
 	}
 	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
-	if err := q.appendLocked(entry); err != nil {
+	if err := q.appendLocked(&entry); err != nil {
 		q.logger.Printf("eland: launch queue append: %v", err)
 	} else {
 		q.entries[ticket] = entry
@@ -602,7 +647,7 @@ func (q *LaunchQueue) MarkFailed(ticket uint64, reason string, at time.Time) {
 	entry.Finding = ""
 	entry.LastError = reason
 	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
-	if err := q.appendLocked(entry); err != nil {
+	if err := q.appendLocked(&entry); err != nil {
 		q.logger.Printf("eland: launch queue append: %v", err)
 	} else {
 		q.entries[ticket] = entry
@@ -638,11 +683,222 @@ func (q *LaunchQueue) MarkLeasePending(ticket uint64, pid int, pendingLease []st
 	entry.Question = ""
 	entry.Finding = ""
 	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
-	if err := q.appendLocked(entry); err != nil {
+	if err := q.appendLocked(&entry); err != nil {
 		q.logger.Printf("eland: launch queue append: %v", err)
 	} else {
 		q.entries[ticket] = entry
 	}
+}
+
+// MarkWaitingForDependency parks an entry until another issue or route reaches
+// its wake state. The dependency is named by the writer; it is never inferred.
+// The scheduler evaluates it on the normal scan, not continuously.
+func (q *LaunchQueue) MarkWaitingForDependency(ticket uint64, pid int, dependsOn, wakeWhen, parkedAt, reason string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	entry, ok := q.entries[ticket]
+	if !ok {
+		return
+	}
+	dependsOn, wakeWhen, err := ValidateDependency(dependsOn, wakeWhen)
+	if err != nil || dependsOn == "" {
+		// The state without a named dependency is not a wait this scheduler can
+		// evaluate. Do not invent one: ask for the decision.
+		finding := reason
+		if err != nil {
+			finding = err.Error()
+		} else {
+			finding = "waiting-for-dependency without dependsOn"
+		}
+		entry.State = LaunchNeedsHuman
+		entry.Phase = ""
+		entry.Action = "needs-human"
+		entry.PID = 0
+		entry.Blockers = []string{}
+		entry.PendingLease = nil
+		entry.HeldBy = ""
+		entry.ExpiresAt = ""
+		entry.Question = "The writer recorded waiting-for-dependency without a named dependency; inspect the run."
+		entry.Finding = finding
+		entry.LastError = finding
+		entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
+		if appendErr := q.appendLocked(&entry); appendErr != nil {
+			q.logger.Printf("eland: launch queue append: %v", appendErr)
+		} else {
+			q.entries[ticket] = entry
+		}
+		return
+	}
+	if parkedAt == "" {
+		parkedAt = q.now().UTC().Format(time.RFC3339Nano)
+	}
+	if entry.State == LaunchWaitingForDependency && entry.PID == pid &&
+		entry.DependsOn == dependsOn && entry.WakeWhen == wakeWhen && entry.ParkedAt == parkedAt {
+		return
+	}
+	entry.State = LaunchWaitingForDependency
+	entry.Phase = ""
+	entry.Action = "waiting-for-dependency"
+	entry.PID = pid
+	entry.Blockers = []string{}
+	entry.PendingLease = nil
+	entry.HeldBy = ""
+	entry.ExpiresAt = ""
+	entry.DependsOn = dependsOn
+	entry.WakeWhen = wakeWhen
+	entry.ParkedAt = parkedAt
+	entry.LastError = reason
+	entry.Question = ""
+	entry.Finding = ""
+	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
+	if err := q.appendLocked(&entry); err != nil {
+		q.logger.Printf("eland: launch queue append: %v", err)
+	} else {
+		q.entries[ticket] = entry
+	}
+}
+
+// DependencyState resolves the recorded workflow state of one named dependency.
+// recorded is false when the dependency has no workflow record: a missing record
+// is not a terminal state and is never guessed.
+type DependencyState func(ref string) (state string, recorded bool, err error)
+
+// Lookup resolves one dependency reference to its newest queue row. A reference
+// may name a ticket, an issue, a run/route path or an idempotency key. Terminal
+// rows stay in the collection, so a completed dependency is still answerable.
+func (q *LaunchQueue) Lookup(ref string) (LaunchEntry, bool) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return LaunchEntry{}, false
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if ticket, ok := dependencyTicket(ref); ok {
+		entry, found := q.entries[ticket]
+		return entry, found
+	}
+	var best LaunchEntry
+	found := false
+	for _, entry := range q.entries {
+		if entry.Issue != ref && entry.Path != ref && entry.IdempotencyKey != ref {
+			continue
+		}
+		if !found || entry.Ticket > best.Ticket {
+			best, found = entry, true
+		}
+	}
+	return best, found
+}
+
+// dependencyTicket reads a ticket:<n> reference.
+func dependencyTicket(ref string) (uint64, bool) {
+	const prefix = "ticket:"
+	if !strings.HasPrefix(ref, prefix) {
+		return 0, false
+	}
+	var ticket uint64
+	for _, character := range ref[len(prefix):] {
+		if character < '0' || character > '9' {
+			return 0, false
+		}
+		ticket = ticket*10 + uint64(character-'0')
+	}
+	return ticket, ticket > 0
+}
+
+// EvaluateDependencies moves every waiting-for-dependency entry according to the
+// dependency's recorded state. The wake state requeues the entry; an abandoned
+// dependency asks for a decision; a failed dependency fails the entry; a
+// non-terminal or unrecorded dependency stays parked. It returns the tickets it
+// moved.
+func (q *LaunchQueue) EvaluateDependencies(resolve DependencyState) []uint64 {
+	if resolve == nil {
+		return nil
+	}
+	type wait struct {
+		ticket    uint64
+		dependsOn string
+		wakeWhen  string
+	}
+	type decision struct {
+		ticket uint64
+		state  string
+		reason string
+	}
+	q.mu.Lock()
+	waits := make([]wait, 0)
+	for _, entry := range q.entries {
+		if entry.State == LaunchWaitingForDependency {
+			waits = append(waits, wait{ticket: entry.Ticket, dependsOn: entry.DependsOn, wakeWhen: entry.WakeWhen})
+		}
+	}
+	q.mu.Unlock()
+	decisions := make([]decision, 0, len(waits))
+	for _, waiting := range waits {
+		if strings.TrimSpace(waiting.dependsOn) == "" {
+			continue
+		}
+		state, recorded, err := resolve(waiting.dependsOn)
+		if err != nil || !recorded {
+			continue
+		}
+		wakeWhen := waiting.wakeWhen
+		if wakeWhen == "" {
+			wakeWhen = LaunchCompleted
+		}
+		switch {
+		case state == wakeWhen:
+			decisions = append(decisions, decision{ticket: waiting.ticket, state: LaunchQueued})
+		case state == LaunchAbandoned:
+			decisions = append(decisions, decision{ticket: waiting.ticket, state: LaunchNeedsHuman,
+				reason: fmt.Sprintf("dependency %s was abandoned and cannot satisfy the wait for %s", waiting.dependsOn, wakeWhen)})
+		case state == LaunchFailed:
+			decisions = append(decisions, decision{ticket: waiting.ticket, state: LaunchFailed,
+				reason: fmt.Sprintf("dependency %s failed", waiting.dependsOn)})
+		case state == LaunchCompleted:
+			decisions = append(decisions, decision{ticket: waiting.ticket, state: LaunchNeedsHuman,
+				reason: fmt.Sprintf("dependency %s completed but the wait requires %s", waiting.dependsOn, wakeWhen)})
+		}
+	}
+	if len(decisions) == 0 {
+		return nil
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	now := q.now().UTC().Format(time.RFC3339Nano)
+	moved := make([]uint64, 0, len(decisions))
+	for _, decision := range decisions {
+		entry, ok := q.entries[decision.ticket]
+		if !ok || entry.State != LaunchWaitingForDependency {
+			continue
+		}
+		switch decision.state {
+		case LaunchQueued:
+			entry.State = LaunchQueued
+			entry.Action = "dependency-satisfied"
+			entry.LastError = ""
+		case LaunchFailed:
+			entry.State = LaunchFailed
+			entry.Action = "dependency-failed"
+			entry.LastError = decision.reason
+		default:
+			entry.State = LaunchNeedsHuman
+			entry.Action = "dependency-unsatisfied"
+			entry.Question = "The dependency reached a terminal state that cannot satisfy the wait; continue, revise, or abandon?"
+			entry.Finding = decision.reason
+			entry.LastError = decision.reason
+		}
+		entry.Phase = ""
+		entry.ParkedAt = ""
+		entry.UpdatedAt = now
+		if err := q.appendLocked(&entry); err != nil {
+			q.logger.Printf("eland: launch queue append: %v", err)
+			continue
+		}
+		q.entries[decision.ticket] = entry
+		moved = append(moved, decision.ticket)
+	}
+	return moved
 }
 
 // MarkNeedsHuman parks an entry for an authorized decision. It is never claimed
@@ -669,7 +925,7 @@ func (q *LaunchQueue) MarkNeedsHuman(ticket uint64, question, finding, reason st
 	entry.Finding = finding
 	entry.LastError = reason
 	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
-	if err := q.appendLocked(entry); err != nil {
+	if err := q.appendLocked(&entry); err != nil {
 		q.logger.Printf("eland: launch queue append: %v", err)
 	} else {
 		q.entries[ticket] = entry
@@ -703,7 +959,7 @@ func (q *LaunchQueue) MarkAbandoned(ticket uint64, actor, reason, decidedAt stri
 	entry.Finding = ""
 	entry.LastError = ""
 	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
-	if err := q.appendLocked(entry); err != nil {
+	if err := q.appendLocked(&entry); err != nil {
 		return err
 	}
 	q.entries[ticket] = entry
@@ -731,7 +987,7 @@ func (q *LaunchQueue) MarkRunning(ticket uint64, pid int) {
 	entry.ExpiresAt = ""
 	entry.LastError = ""
 	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
-	if err := q.appendLocked(entry); err != nil {
+	if err := q.appendLocked(&entry); err != nil {
 		q.logger.Printf("eland: launch queue append: %v", err)
 	} else {
 		q.entries[ticket] = entry
@@ -740,13 +996,20 @@ func (q *LaunchQueue) MarkRunning(ticket uint64, pid int) {
 
 // appendLocked writes one full snapshot to the Sassaby collection. The newest
 // row for a ticket is its state; the older rows are the audit trail.
-func (q *LaunchQueue) appendLocked(entry LaunchEntry) error {
+func (q *LaunchQueue) appendLocked(entry *LaunchEntry) error {
 	entry.Version = launchRecordVersion
 	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
+	// Dependency attributes belong to the wait. Any other state drops them in
+	// place, so a caller cannot persist "parked on" beside an active row.
+	if entry.State != LaunchWaitingForDependency {
+		entry.DependsOn = ""
+		entry.WakeWhen = ""
+		entry.ParkedAt = ""
+	}
 	entry.LegacyState = ""
 	entry.AuthorityError = ""
 	entry.Position = 0
-	encoded, err := json.Marshal(entry)
+	encoded, err := json.Marshal(*entry)
 	if err != nil {
 		return err
 	}
@@ -825,7 +1088,8 @@ func launchRunDir(kind, path string) string {
 
 func activeLaunchState(state string) bool {
 	switch state {
-	case LaunchQueued, LaunchActive, LaunchWaitingForLease, LaunchNeedsHuman, LaunchFailed:
+	case LaunchQueued, LaunchActive, LaunchWaitingForLease, LaunchWaitingForDependency,
+		LaunchNeedsHuman, LaunchFailed:
 		return true
 	}
 	return false
@@ -1023,6 +1287,9 @@ type workflowSnapshot struct {
 	PendingLease   []string `json:"pendingLease,omitempty"`
 	HeldBy         string   `json:"heldBy,omitempty"`
 	ExpiresAt      string   `json:"expiresAt,omitempty"`
+	DependsOn      string   `json:"dependsOn,omitempty"`
+	WakeWhen       string   `json:"wakeWhen,omitempty"`
+	ParkedAt       string   `json:"parkedAt,omitempty"`
 	Question       string   `json:"question,omitempty"`
 	Finding        string   `json:"finding,omitempty"`
 	AbandonedBy    string   `json:"abandonedBy,omitempty"`
@@ -1271,6 +1538,10 @@ func (s *LaunchScheduler) Run(ctx context.Context) {
 // Reconcile performs one admission pass.
 func (s *LaunchScheduler) Reconcile(ctx context.Context) error {
 	now := s.now()
+	// A dependency wait is evaluated on the normal scan, never polled on a
+	// timer of its own: a satisfied dependency requeues the parked entry, and
+	// an abandoned or failed one asks for a decision or fails the entry.
+	s.queue.EvaluateDependencies(s.dependencyState)
 	// A queue entry can be recovered without the PID that started it: Eland may
 	// have restarted after the launch but before MarkStarted committed. Adopt the
 	// exact run the controller is already managing instead of starting a second
@@ -1303,6 +1574,10 @@ func (s *LaunchScheduler) Reconcile(ctx context.Context) error {
 						s.queue.MarkLeasePending(entry.Ticket, entry.PID, snapshot.PendingLease,
 							snapshot.HeldBy, snapshot.ExpiresAt, snapshot.RetryCount, snapshot.LastError)
 						continue
+					case LaunchWaitingForDependency:
+						s.queue.MarkWaitingForDependency(entry.Ticket, entry.PID, snapshot.DependsOn,
+							snapshot.WakeWhen, snapshot.ParkedAt, snapshot.LastError)
+						continue
 					case LaunchActive:
 						s.queue.MarkRunning(entry.Ticket, entry.PID)
 						continue
@@ -1324,6 +1599,10 @@ func (s *LaunchScheduler) Reconcile(ctx context.Context) error {
 			}
 		}
 	}
+	// A terminal transition discovered above — completed, abandoned or failed —
+	// is a dependency transition too: evaluate once more in the same pass so a
+	// parked entry does not wait for the next scan to notice it.
+	s.queue.EvaluateDependencies(s.dependencyState)
 	held, err := s.leases.Held(ctx)
 	if err != nil {
 		s.queue.SetScan(now, err)
@@ -1351,6 +1630,37 @@ func (s *LaunchScheduler) Reconcile(ctx context.Context) error {
 	}
 	s.queue.SetScan(now, nil)
 	return nil
+}
+
+// dependencyState resolves the recorded workflow state of a named dependency.
+// Eland's own queue is the first authority; a run or route path and a canonical
+// issue reference read the writer's workflow record. A dependency with no
+// record is reported as unrecorded, never guessed.
+func (s *LaunchScheduler) dependencyState(ref string) (string, bool, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return "", false, nil
+	}
+	if entry, ok := s.queue.Lookup(ref); ok {
+		return entry.State, true, nil
+	}
+	if filepath.IsAbs(ref) {
+		runDir := ref
+		if info, err := os.Stat(ref); err == nil && info.Mode().IsRegular() {
+			runDir = filepath.Dir(ref)
+		}
+		if snapshot, ok := readWorkflowSnapshot(runDir, "", s.queue.storageRoot); ok && snapshot.State != "" {
+			return snapshot.State, true, nil
+		}
+		return "", false, nil
+	}
+	if project, number, ok := splitIssueRef(ref); ok && s.queue.storageRoot != "" {
+		stateDir := filepath.Join(s.queue.storageRoot, project, number, "state")
+		if snapshot, ok := readWorkflowSnapshotFile(stateDir); ok && snapshot.State != "" {
+			return snapshot.State, true, nil
+		}
+	}
+	return "", false, nil
 }
 
 // managedRuns indexes the controller's runs by run directory. A starter that
@@ -1436,6 +1746,9 @@ func (s *LaunchScheduler) applyWorkflowSnapshot(entry LaunchEntry, snapshot work
 	case LaunchWaitingForLease:
 		s.queue.MarkLeasePending(entry.Ticket, 0, snapshot.PendingLease,
 			snapshot.HeldBy, snapshot.ExpiresAt, snapshot.RetryCount, snapshot.LastError)
+	case LaunchWaitingForDependency:
+		s.queue.MarkWaitingForDependency(entry.Ticket, 0, snapshot.DependsOn,
+			snapshot.WakeWhen, snapshot.ParkedAt, snapshot.LastError)
 	case LaunchActive:
 		s.queue.MarkFailed(entry.Ticket, "Hartebeest exited while the workflow recorded active", now)
 	case LaunchQueued:

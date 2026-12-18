@@ -260,6 +260,15 @@ func renderLaunchEntry(entry LaunchEntry) string {
 	if entry.ExpiresAt != "" {
 		fmt.Fprintf(&out, "\nexpires: %s", entry.ExpiresAt)
 	}
+	if entry.DependsOn != "" {
+		fmt.Fprintf(&out, "\nparked on: %s", entry.DependsOn)
+	}
+	if entry.WakeWhen != "" {
+		fmt.Fprintf(&out, "\nwake when: %s", entry.WakeWhen)
+	}
+	if entry.ParkedAt != "" {
+		fmt.Fprintf(&out, "\nparked at: %s", entry.ParkedAt)
+	}
 	if len(entry.Blockers) > 0 {
 		fmt.Fprintf(&out, "\nblocked by: %s", strings.Join(entry.Blockers, ", "))
 	}

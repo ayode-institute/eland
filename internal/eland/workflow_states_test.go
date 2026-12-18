@@ -7,6 +7,7 @@
 package eland
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -199,5 +200,258 @@ func TestLaunchQueueRecoversCanonicalStatesWithoutDuplicatingALiveRun(t *testing
 		if !seen[want] {
 			t.Fatalf("missing %s in %+v", want, entries)
 		}
+	}
+}
+
+func TestWaitingForDependencyIsAdmittedAndNotClaimed(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	route := writeLaunchRoute(t, filepath.Join(t.TempDir(), "parked.json"), "planned", []string{"delivered"}, nil)
+	entry, created, err := queue.Enqueue(LaunchRequest{
+		Kind: LaunchKindRoute, Path: route, Issue: "owner/project#2",
+		DependsOn: "owner/project#1", WakeWhen: "completed",
+	})
+	if err != nil || !created {
+		t.Fatalf("enqueue = %+v created=%t err=%v", entry, created, err)
+	}
+	if entry.State != LaunchWaitingForDependency || entry.DependsOn != "owner/project#1" ||
+		entry.WakeWhen != LaunchCompleted || entry.ParkedAt != now().UTC().Format(time.RFC3339Nano) {
+		t.Fatalf("entry = %+v", entry)
+	}
+	if claimed, ok, err := queue.ClaimNext(now(), map[string]bool{}); err != nil || ok {
+		t.Fatalf("dependency entry was claimed: %+v ok=%t err=%v", claimed, ok, err)
+	}
+}
+
+func TestValidateDependency(t *testing.T) {
+	for _, tc := range []struct {
+		dependsOn, wakeWhen string
+		wantDependsOn       string
+		wantWakeWhen        string
+		wantErr             bool
+	}{
+		{"", "", "", "", false},
+		{"owner/project#1", "", "owner/project#1", LaunchCompleted, false},
+		{"ticket:4", "abandoned", "ticket:4", LaunchAbandoned, false},
+		{"", "completed", "", "", true},
+		{"owner/project#1", "active", "", "", true},
+	} {
+		dependsOn, wakeWhen, err := ValidateDependency(tc.dependsOn, tc.wakeWhen)
+		if (err != nil) != tc.wantErr {
+			t.Fatalf("ValidateDependency(%q, %q) error = %v, want %v", tc.dependsOn, tc.wakeWhen, err, tc.wantErr)
+		}
+		if err != nil {
+			continue
+		}
+		if dependsOn != tc.wantDependsOn || wakeWhen != tc.wantWakeWhen {
+			t.Fatalf("ValidateDependency(%q, %q) = %q, %q; want %q, %q",
+				tc.dependsOn, tc.wakeWhen, dependsOn, wakeWhen, tc.wantDependsOn, tc.wantWakeWhen)
+		}
+	}
+}
+
+func TestDependencyCompletionRequeuesAndStartsTheEntry(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	first := writeLaunchRoute(t, filepath.Join(t.TempDir(), "first.json"), "planned", []string{"delivered"}, nil)
+	second := writeLaunchRoute(t, filepath.Join(t.TempDir(), "second.json"), "planned", []string{"delivered"}, nil)
+	dependency := enqueueRoute(t, queue, first, nil)
+	parked, _, err := queue.Enqueue(LaunchRequest{
+		Kind: LaunchKindRoute, Path: second, Issue: "owner/project#2", RequiredResources: []string{},
+		DependsOn: "ticket:1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	starter := &fakeLaunchStarter{}
+	scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, starter, now, 3, time.Second, time.Second)
+	queue.MarkDone(dependency.Ticket, "route reached terminal state delivered", now())
+	if err := scheduler.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := queue.entries[parked.Ticket]; got.State != LaunchActive {
+		t.Fatalf("parked entry = %+v, want active after the dependency completed", got)
+	}
+	calls := starter.called()
+	if len(calls) != 1 || calls[0].Route != second {
+		t.Fatalf("starter calls = %+v, want the parked route restarted", calls)
+	}
+}
+
+func TestAbandonedDependencyAsksForADecision(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	first := writeLaunchRoute(t, filepath.Join(t.TempDir(), "first.json"), "planned", []string{"delivered"}, nil)
+	second := writeLaunchRoute(t, filepath.Join(t.TempDir(), "second.json"), "planned", []string{"delivered"}, nil)
+	dependency := enqueueRoute(t, queue, first, nil)
+	parked, _, err := queue.Enqueue(LaunchRequest{
+		Kind: LaunchKindRoute, Path: second, Issue: "owner/project#2", RequiredResources: []string{},
+		DependsOn: "ticket:1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, &fakeLaunchStarter{}, now, 3, time.Second, time.Second)
+	if err := queue.MarkAbandoned(dependency.Ticket, "human:operator", "scope withdrawn", now().UTC().Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	if err := scheduler.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := queue.entries[parked.Ticket]
+	if got.State != LaunchNeedsHuman || !strings.Contains(got.Finding, "abandoned") {
+		t.Fatalf("parked entry = %+v, want needs-human with the dependency reason", got)
+	}
+}
+
+func TestFailedDependencyFailsTheEntry(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	first := writeLaunchRoute(t, filepath.Join(t.TempDir(), "first.json"), "planned", []string{"delivered"}, nil)
+	second := writeLaunchRoute(t, filepath.Join(t.TempDir(), "second.json"), "planned", []string{"delivered"}, nil)
+	dependency := enqueueRoute(t, queue, first, nil)
+	parked, _, err := queue.Enqueue(LaunchRequest{
+		Kind: LaunchKindRoute, Path: second, Issue: "owner/project#2", RequiredResources: []string{},
+		DependsOn: "ticket:1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, &fakeLaunchStarter{}, now, 3, time.Second, time.Second)
+	queue.MarkFailed(dependency.Ticket, "launch refused", now())
+	if err := scheduler.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := queue.entries[parked.Ticket]
+	if got.State != LaunchFailed || !strings.Contains(got.LastError, "failed") {
+		t.Fatalf("parked entry = %+v, want failed with the dependency reason", got)
+	}
+}
+
+func TestUnrecordedDependencyStaysParked(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	route := writeLaunchRoute(t, filepath.Join(t.TempDir(), "parked.json"), "planned", []string{"delivered"}, nil)
+	parked, _, err := queue.Enqueue(LaunchRequest{
+		Kind: LaunchKindRoute, Path: route, Issue: "owner/project#2", RequiredResources: []string{},
+		DependsOn: "owner/project#99",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, &fakeLaunchStarter{}, now, 3, time.Second, time.Second)
+	if err := scheduler.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := queue.entries[parked.Ticket]; got.State != LaunchWaitingForDependency {
+		t.Fatalf("parked entry = %+v, want waiting-for-dependency while the dependency is unrecorded", got)
+	}
+}
+
+func TestDependencyWorkflowRecordResolvesByIssue(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	route := writeLaunchRoute(t, filepath.Join(t.TempDir(), "parked.json"), "planned", []string{"delivered"}, nil)
+	parked, _, err := queue.Enqueue(LaunchRequest{
+		Kind: LaunchKindRoute, Path: route, Issue: "owner/project#2", RequiredResources: []string{},
+		DependsOn: "owner/dependency#7",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Join(storage, "dependency", "7", "state")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(map[string]any{"v": 1, "state": "completed"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, "workflow.json"), append(body, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, &fakeLaunchStarter{}, now, 3, time.Second, time.Second)
+	if err := scheduler.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := queue.entries[parked.Ticket]; got.State != LaunchActive {
+		t.Fatalf("parked entry = %+v, want active after the dependency's workflow record completed", got)
+	}
+}
+
+func TestWaitingForDependencyRecoveryPreservesItsAttributes(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	writeRawQueue(t, storage,
+		map[string]any{"version": 1, "ticket": 1, "idempotencyKey": "run:/a", "kind": "run", "path": "/a",
+			"state": "waiting-for-dependency", "dependsOn": "owner/project#9", "wakeWhen": "completed",
+			"parkedAt": "2026-12-18T17:00:00Z", "requestedAt": "2026-12-18T18:00:00Z", "blockers": []string{}},
+		map[string]any{"version": 1, "ticket": 2, "idempotencyKey": "run:/b", "kind": "run", "path": "/b",
+			"state": "lease pending", "requestedAt": "2026-12-18T18:00:00Z", "blockers": []string{}},
+	)
+	queue, err := OpenLaunchQueue(storage, storage, now, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := queue.entries[1]
+	if entry.State != LaunchWaitingForDependency || entry.DependsOn != "owner/project#9" ||
+		entry.WakeWhen != LaunchCompleted || entry.ParkedAt != "2026-12-18T17:00:00Z" {
+		t.Fatalf("dependency row = %+v", entry)
+	}
+	legacy := queue.entries[2]
+	if legacy.State != LaunchWaitingForLease || legacy.LegacyState != "lease pending" {
+		t.Fatalf("legacy lease row = %+v", legacy)
+	}
+}
+
+func TestDependencyCannotNameTheEntryItself(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	route := writeLaunchRoute(t, filepath.Join(t.TempDir(), "parked.json"), "planned", []string{"delivered"}, nil)
+	if _, _, err := queue.Enqueue(LaunchRequest{
+		Kind: LaunchKindRoute, Path: route, Issue: "owner/project#2",
+		DependsOn: "owner/project#2",
+	}); err == nil || !strings.Contains(err.Error(), "itself") {
+		t.Fatalf("a self-dependency was accepted: %v", err)
+	}
+}
+
+func TestDependencyWaitWithoutADependencyAsksForADecision(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	entry := enqueueRoute(t, queue, writeLaunchRoute(t, filepath.Join(t.TempDir(), "parked.json"), "planned", []string{"delivered"}, nil), nil)
+	queue.MarkWaitingForDependency(entry.Ticket, 0, "", "", "", "writer recorded a dependency wait")
+	got := queue.entries[entry.Ticket]
+	if got.State != LaunchNeedsHuman || got.Question == "" || got.Finding == "" {
+		t.Fatalf("entry = %+v, want needs-human with the missing dependency named", got)
+	}
+}
+
+func TestCancelAbandonsAParkedDependency(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	route := writeLaunchRoute(t, filepath.Join(t.TempDir(), "parked.json"), "planned", []string{"delivered"}, nil)
+	entry, _, err := queue.Enqueue(LaunchRequest{
+		Kind: LaunchKindRoute, Path: route, Issue: "owner/project#2",
+		DependsOn: "owner/project#1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelled, err := queue.Cancel(entry.Ticket, "human:operator", "scope withdrawn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cancelled.State != LaunchAbandoned || cancelled.AbandonedBy != "human:operator" {
+		t.Fatalf("cancelled = %+v", cancelled)
 	}
 }
