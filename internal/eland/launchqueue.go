@@ -1271,7 +1271,30 @@ func (s *LaunchScheduler) Run(ctx context.Context) {
 // Reconcile performs one admission pass.
 func (s *LaunchScheduler) Reconcile(ctx context.Context) error {
 	now := s.now()
+	// A queue entry can be recovered without the PID that started it: Eland may
+	// have restarted after the launch but before MarkStarted committed. Adopt the
+	// exact run the controller is already managing instead of starting a second
+	// Hartebeest for the same run directory.
+	running, exited := s.managedRuns()
 	for _, entry := range s.queue.Entries() {
+		if entry.PID == 0 && (entry.State == LaunchQueued || entry.State == LaunchWaitingForLease) {
+			runDir := entry.RunDir
+			if runDir == "" {
+				runDir = launchRunDir(entry.Kind, entry.Path)
+			}
+			if run, ok := running[runDir]; ok {
+				s.queue.MarkStarted(entry.Ticket, HartebeestResult{
+					PID: run.PID, Run: run.Run, Route: run.Route,
+					LogPath: run.LogPath, StartedAt: run.StartedAt,
+					Issue: run.Issue, Leaf: run.Leaf,
+				}, now)
+				continue
+			}
+			if _, ok := exited[runDir]; ok {
+				s.settleExited(entry, now)
+				continue
+			}
+		}
 		if entry.PID > 0 {
 			if s.processAlive(entry.PID) {
 				if snapshot, ok := readWorkflowSnapshot(entry.RunDir, entry.Issue, s.queue.storageRoot); ok {
@@ -1328,6 +1351,29 @@ func (s *LaunchScheduler) Reconcile(ctx context.Context) error {
 	}
 	s.queue.SetScan(now, nil)
 	return nil
+}
+
+// managedRuns indexes the controller's runs by run directory. A starter that
+// cannot enumerate its runs (a test fake) yields empty maps and leaves the
+// existing queue behaviour unchanged.
+func (s *LaunchScheduler) managedRuns() (running, exited map[string]HartebeestRun) {
+	running = map[string]HartebeestRun{}
+	exited = map[string]HartebeestRun{}
+	lister, ok := s.starter.(interface{ State() []HartebeestRun })
+	if !ok {
+		return running, exited
+	}
+	for _, run := range lister.State() {
+		if run.Run == "" {
+			continue
+		}
+		if run.Status == "running" {
+			running[run.Run] = run
+		} else {
+			exited[run.Run] = run
+		}
+	}
+	return running, exited
 }
 
 func (s *LaunchScheduler) settleExited(entry LaunchEntry, now time.Time) {
