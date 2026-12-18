@@ -52,6 +52,9 @@ func waitForStop() {
 	} else {
 		signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
 	}
+	if marker := os.Getenv("ELAND_TEST_SIGNAL_READY"); marker != "" {
+		_ = os.WriteFile(marker, []byte("ready\n"), 0o600)
+	}
 	<-signals
 }
 

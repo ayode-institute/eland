@@ -250,6 +250,8 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 	case "cancel_queue_entry":
 		var arguments struct {
 			Ticket uint64 `json:"ticket"`
+			Actor  string `json:"actor"`
+			Reason string `json:"reason"`
 		}
 		if err := decodeStrict(call.Arguments, &arguments); err != nil {
 			return mcpToolResult{}, err
@@ -257,7 +259,7 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 		if server.launchQueue == nil {
 			return toolResultError("launch queue is disabled"), nil
 		}
-		entry, err := server.launchQueue.Cancel(arguments.Ticket)
+		entry, err := server.launchQueue.Cancel(arguments.Ticket, arguments.Actor, arguments.Reason)
 		if err != nil {
 			return toolResultError("cancel failed: " + err.Error()), nil
 		}
@@ -378,12 +380,12 @@ func mcpTools() []mcpTool {
 		},
 		{
 			Name:        "list_queue",
-			Description: "List the recoverable pending-launch queue: ticket, state, issue, required resources, blockers, position and attempts. The queue is Eland's admission state, not a Nyala work queue.",
+			Description: "List the recoverable pending-launch queue with canonical workflow states: queued, active, waiting-for-lease, needs-human and failed, plus phase, issue, required resources, blockers, position, attempts and workflow attributes. legacyState names a mapped old token. The queue is Eland's admission state, not a Nyala work queue.",
 			InputSchema: emptySchema(),
 		},
 		{
 			Name:        "enqueue_run",
-			Description: "Put one Hartebeest run directory in the pending-launch queue. A duplicate active request returns the existing ticket.",
+			Description: "Put one Hartebeest run directory in the pending-launch queue as queued. A duplicate active request returns the existing ticket.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -399,7 +401,7 @@ func mcpTools() []mcpTool {
 		},
 		{
 			Name:        "enqueue_route",
-			Description: "Put one accepted route file in the pending-launch queue. A duplicate active request returns the existing ticket.",
+			Description: "Put one accepted route file in the pending-launch queue as queued. A duplicate active request returns the existing ticket.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -415,13 +417,15 @@ func mcpTools() []mcpTool {
 		},
 		{
 			Name:        "cancel_queue_entry",
-			Description: "Cancel one pending queue entry by ticket. A running process must be stopped first; cancellation never kills Hartebeest.",
+			Description: "Abandon one queue entry by ticket with an authorized decision. A running process must be stopped first; cancellation never kills Hartebeest. The state becomes abandoned only with an actor and reason.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"ticket": map[string]any{"type": "integer", "description": "Queue ticket to cancel"},
+					"ticket": map[string]any{"type": "integer", "description": "Queue ticket to abandon"},
+					"actor":  map[string]any{"type": "string", "description": "Authorized actor: human:<identity> or policy:<name>"},
+					"reason": map[string]any{"type": "string", "description": "The authorized reason for abandoning the entry"},
 				},
-				"required":             []string{"ticket"},
+				"required":             []string{"ticket", "actor", "reason"},
 				"additionalProperties": false,
 			},
 		},
