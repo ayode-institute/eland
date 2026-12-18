@@ -410,6 +410,19 @@ func TestWaitingForDependencyRecoveryPreservesItsAttributes(t *testing.T) {
 	}
 }
 
+func TestDependencyCannotNameTheEntryItself(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	route := writeLaunchRoute(t, filepath.Join(t.TempDir(), "parked.json"), "planned", []string{"delivered"}, nil)
+	if _, _, err := queue.Enqueue(LaunchRequest{
+		Kind: LaunchKindRoute, Path: route, Issue: "owner/project#2",
+		DependsOn: "owner/project#2",
+	}); err == nil || !strings.Contains(err.Error(), "itself") {
+		t.Fatalf("a self-dependency was accepted: %v", err)
+	}
+}
+
 func TestDependencyWaitWithoutADependencyAsksForADecision(t *testing.T) {
 	storage := t.TempDir()
 	_, now := launchClock(t)

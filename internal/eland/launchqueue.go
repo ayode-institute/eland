@@ -319,6 +319,9 @@ func (q *LaunchQueue) Enqueue(request LaunchRequest) (LaunchEntry, bool, error) 
 	if err != nil {
 		return LaunchEntry{}, false, err
 	}
+	if dependsOn != "" && (dependsOn == issue || dependsOn == path || dependsOn == key) {
+		return LaunchEntry{}, false, fmt.Errorf("dependency %q names the entry itself", dependsOn)
+	}
 
 	q.mu.Lock()
 	defer q.mu.Unlock()
