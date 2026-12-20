@@ -35,40 +35,18 @@ type projectHandler struct {
 	Env         []string `json:"env,omitempty"`
 }
 
-// ComposeQueueHandlers merges the host's base handler file with the enabled
-// project-owned board handlers into one registry for Nyala. Nyala loads a
-// single JSON array, so this is the host-side composition step; a project file
-// never registers itself.
+// ComposeQueueHandlers merges the enabled project-owned board handlers into one
+// registry for Nyala. Nyala loads a single JSON array, so this is the host-side
+// composition step; a project file never registers itself.
 func ComposeQueueHandlers(config RegistryConfig) (string, error) {
 	if len(config.Projects) == 0 {
-		return strings.TrimSpace(config.Queue.Handlers), nil
+		return "", fmt.Errorf("%w: queue needs at least one project", ErrRegistryConfig)
 	}
 	if strings.TrimSpace(config.StorageRoot) == "" {
 		return "", fmt.Errorf("%w: queue projects need storageRoot for the composed handlers file", ErrRegistryConfig)
 	}
 	handlers := make([]map[string]any, 0)
 	seen := map[string]bool{}
-	if base := strings.TrimSpace(config.Queue.Handlers); base != "" {
-		raw, err := os.ReadFile(base)
-		if err != nil {
-			return "", fmt.Errorf("%w: queue.handlers %s: %v", ErrRegistryConfig, base, err)
-		}
-		var declared []map[string]any
-		if err := json.Unmarshal(raw, &declared); err != nil {
-			return "", fmt.Errorf("%w: queue.handlers %s: %v", ErrRegistryConfig, base, err)
-		}
-		for _, handler := range declared {
-			kind, _ := handler["kind"].(string)
-			if strings.TrimSpace(kind) == "" {
-				return "", fmt.Errorf("%w: queue.handlers %s: every handler needs a kind", ErrRegistryConfig, base)
-			}
-			if seen[kind] {
-				return "", fmt.Errorf("%w: queue.handlers %s repeats kind %q", ErrRegistryConfig, base, kind)
-			}
-			seen[kind] = true
-			handlers = append(handlers, handler)
-		}
-	}
 	for _, root := range config.Projects {
 		mapPath := filepath.Join(root, ".agents", "board", "transition-map.json")
 		raw, err := os.ReadFile(mapPath)
@@ -181,19 +159,12 @@ func EnsureQueueWorker(config RegistryConfig, logger *log.Logger) error {
 		logger.Printf("eland: nyala worker already draining %s (pid %d)", storeRoot, pid)
 		return nil
 	}
-	handlers := strings.TrimSpace(queue.Handlers)
-	if len(config.Projects) > 0 {
-		composed, err := ComposeQueueHandlers(config)
-		if err != nil {
-			return err
-		}
-		handlers = composed
-	}
-	if handlers == "" {
-		return fmt.Errorf("%w: queue.ensure needs queue.handlers or projects (the declared handlers a worker may run)", ErrRegistryConfig)
+	handlers, err := ComposeQueueHandlers(config)
+	if err != nil {
+		return err
 	}
 	if _, err := os.Stat(handlers); err != nil {
-		return fmt.Errorf("%w: queue.handlers %s: %v", ErrRegistryConfig, handlers, err)
+		return fmt.Errorf("%w: composed handlers %s: %v", ErrRegistryConfig, handlers, err)
 	}
 	binary := strings.TrimSpace(queue.Binary)
 	if binary == "" {

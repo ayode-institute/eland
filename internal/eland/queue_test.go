@@ -31,9 +31,9 @@ func fakeWorker(t *testing.T, dir string) string {
 	return path
 }
 
-// TestEnsureQueueWorkerRefusesWithoutAHandlersFile pins the configuration rule:
-// a worker with no declared handlers would refuse every job it claimed.
-func TestEnsureQueueWorkerRefusesWithoutAHandlersFile(t *testing.T) {
+// TestEnsureQueueWorkerRefusesWithoutProjects pins the configuration rule: a
+// worker with no project handlers would refuse every job it claimed.
+func TestEnsureQueueWorkerRefusesWithoutProjects(t *testing.T) {
 	logger := log.New(os.Stderr, "", 0)
 	previousCheck := queueMountCheck
 	queueMountCheck = func(string) (string, error) { return "/mount", nil }
@@ -42,8 +42,8 @@ func TestEnsureQueueWorkerRefusesWithoutAHandlersFile(t *testing.T) {
 		RegistryDirectory: t.TempDir(),
 		Queue:             QueueConfig{Ensure: true},
 	}, logger)
-	if err == nil || !strings.Contains(err.Error(), "queue.handlers") {
-		t.Fatalf("error = %v, want a refusal naming queue.handlers", err)
+	if err == nil || !strings.Contains(err.Error(), "project") {
+		t.Fatalf("error = %v, want a refusal naming projects", err)
 	}
 }
 
@@ -52,14 +52,14 @@ func TestEnsureQueueWorkerRefusesWithoutAHandlersFile(t *testing.T) {
 // would turn a claim into an overwrite.
 func TestEnsureQueueWorkerRefusesAPlainDirectory(t *testing.T) {
 	dir := t.TempDir()
-	handlers := filepath.Join(dir, "handlers.json")
-	if err := os.WriteFile(handlers, []byte("[]"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	project := filepath.Join(dir, "oribi")
+	writeProjectBoard(t, project, true, "board-transition-oribi")
 	logger := log.New(os.Stderr, "", 0)
 	err := EnsureQueueWorker(RegistryConfig{
 		RegistryDirectory: dir,
-		Queue:             QueueConfig{Ensure: true, Handlers: handlers},
+		StorageRoot:       filepath.Join(dir, "state"),
+		Projects:          []string{project},
+		Queue:             QueueConfig{Ensure: true},
 	}, logger)
 	if err == nil || !strings.Contains(err.Error(), "not on a Sassaby mount") {
 		t.Fatalf("error = %v, want a refusal naming the mount", err)
@@ -101,17 +101,16 @@ func TestWorkerRunningAdoptsOnlyItsOwnProcess(t *testing.T) {
 // starting a second one.
 func TestEnsureQueueWorkerLaunchesOnceAndAttaches(t *testing.T) {
 	dir := t.TempDir()
-	handlers := filepath.Join(dir, "handlers.json")
-	if err := os.WriteFile(handlers, []byte("[]"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	project := filepath.Join(dir, "oribi")
+	writeProjectBoard(t, project, true, "board-transition-oribi")
 	config := RegistryConfig{
 		RegistryDirectory: dir,
+		StorageRoot:       filepath.Join(dir, "state"),
+		Projects:          []string{project},
 		Queue: QueueConfig{
 			Ensure:     true,
 			Binary:     fakeWorker(t, dir),
 			StoreRoot:  dir, // the guard is skipped by the test hook below
-			Handlers:   handlers,
 			WaitMillis: 200,
 		},
 	}
@@ -249,15 +248,11 @@ func writeProjectBoard(t *testing.T, root string, enabled bool, kind string) {
 
 func TestComposeQueueHandlersMergesEnabledProjects(t *testing.T) {
 	root := t.TempDir()
-	base := filepath.Join(root, "base.json")
-	if err := os.WriteFile(base, []byte(`[{"kind":"board-transition-old","program":"/bin/true"}]`), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	project := filepath.Join(root, "oribi")
 	writeProjectBoard(t, project, true, "board-transition-oribi")
 	config := RegistryConfig{
 		StorageRoot: filepath.Join(root, "state"),
-		Queue:       QueueConfig{Ensure: true, Handlers: base},
+		Queue:       QueueConfig{Ensure: true},
 		Projects:    []string{project},
 	}
 	composed, err := ComposeQueueHandlers(config)
@@ -272,13 +267,13 @@ func TestComposeQueueHandlersMergesEnabledProjects(t *testing.T) {
 	if err := json.Unmarshal(raw, &handlers); err != nil {
 		t.Fatal(err)
 	}
-	if len(handlers) != 2 {
-		t.Fatalf("handlers = %v, want base and project", handlers)
+	if len(handlers) != 1 {
+		t.Fatalf("handlers = %v, want one project handler", handlers)
 	}
-	if handlers[1]["kind"] != "board-transition-oribi" {
-		t.Fatalf("project kind = %v", handlers[1]["kind"])
+	if handlers[0]["kind"] != "board-transition-oribi" {
+		t.Fatalf("project kind = %v", handlers[0]["kind"])
 	}
-	if program, _ := handlers[1]["program"].(string); !filepath.IsAbs(program) {
+	if program, _ := handlers[0]["program"].(string); !filepath.IsAbs(program) {
 		t.Fatalf("project program was not resolved: %v", program)
 	}
 }
@@ -298,16 +293,14 @@ func TestComposeQueueHandlersSkipsDisabledProjects(t *testing.T) {
 
 func TestComposeQueueHandlersRefusesDuplicateKind(t *testing.T) {
 	root := t.TempDir()
-	project := filepath.Join(root, "oribi")
-	writeProjectBoard(t, project, true, "board-transition-same")
-	base := filepath.Join(root, "base.json")
-	if err := os.WriteFile(base, []byte(`[{"kind":"board-transition-same","program":"/bin/true"}]`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	first := filepath.Join(root, "oribi")
+	second := filepath.Join(root, "blesbok")
+	writeProjectBoard(t, first, true, "board-transition-same")
+	writeProjectBoard(t, second, true, "board-transition-same")
 	_, err := ComposeQueueHandlers(RegistryConfig{
 		StorageRoot: filepath.Join(root, "state"),
-		Queue:       QueueConfig{Handlers: base},
-		Projects:    []string{project},
+		Queue:       QueueConfig{Ensure: true},
+		Projects:    []string{first, second},
 	})
 	if err == nil || !strings.Contains(err.Error(), "already declared") {
 		t.Fatalf("duplicate kind error = %v", err)

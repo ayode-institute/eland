@@ -29,19 +29,19 @@ type RegistryConfig struct {
 	// pid file and log, which cannot sit inside the document store.
 	StorageRoot string `json:"storageRoot,omitempty"`
 	// Projects are checkout roots whose .agents/board/transition-handlers.json
-	// the queue worker may run. Empty keeps queue.handlers as the only registry.
-	// A project's board is composed only when its map sets enabled: true.
+	// the queue worker may run. A project's board is composed only when its map
+	// sets enabled: true.
 	Projects []string `json:"projects,omitempty"`
 }
 
 // QueueConfig declares the Nyala worker Eland ensures. Ensure is opt-in, and it
-// requires a handlers file: a worker with no declared handlers would refuse every
-// job it claimed, which is a configuration defect rather than a worker.
+// requires at least one project handler: a worker with no declared handlers
+// would refuse every job it claimed, which is a configuration defect rather
+// than a worker.
 type QueueConfig struct {
 	Ensure      bool   `json:"ensure"`
 	Binary      string `json:"binary,omitempty"`
 	StoreRoot   string `json:"storeRoot,omitempty"`
-	Handlers    string `json:"handlers,omitempty"`
 	Concurrency int    `json:"concurrency,omitempty"`
 	PIDFile     string `json:"pidFile,omitempty"`
 	LogPath     string `json:"logPath,omitempty"`
@@ -138,7 +138,6 @@ func LoadRegistryConfig(path string) (RegistryConfig, error) {
 	for name, value := range map[string]*string{
 		"queue.binary":    &config.Queue.Binary,
 		"queue.storeRoot": &config.Queue.StoreRoot,
-		"queue.handlers":  &config.Queue.Handlers,
 		"queue.pidFile":   &config.Queue.PIDFile,
 		"queue.logPath":   &config.Queue.LogPath,
 	} {
@@ -172,8 +171,8 @@ func LoadRegistryConfig(path string) (RegistryConfig, error) {
 		}
 		config.Projects[i] = filepath.Clean(resolved)
 	}
-	if config.Queue.Ensure && strings.TrimSpace(config.Queue.Handlers) == "" && len(config.Projects) == 0 {
-		return RegistryConfig{}, fmt.Errorf("%w: %s: queue.ensure needs queue.handlers or projects", ErrRegistryConfig, expanded)
+	if config.Queue.Ensure && len(config.Projects) == 0 {
+		return RegistryConfig{}, fmt.Errorf("%w: %s: queue.ensure needs projects", ErrRegistryConfig, expanded)
 	}
 	return config, nil
 }

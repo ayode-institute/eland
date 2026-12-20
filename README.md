@@ -117,8 +117,8 @@ launchable without that explicit re-open.
 
 `projects` in the registry configuration lists checkout roots whose
 `.agents/board/` the host may run. When `queue.ensure` is true, Eland composes
-each root's enabled `transition-handlers.json` with the host's `queue.handlers`
-into `<storageRoot>/.build/queue-handlers.json` and starts Nyala with that one
+each root's enabled `transition-handlers.json` into
+`<storageRoot>/.build/queue-handlers.json` and starts Nyala with that one
 registry. A project whose `transition-map.json` sets `enabled: false` is skipped;
 duplicate kinds are refused; a relative handler `program` resolves against the
 project root. The project's `enqueue-transition.sh` is the per-route hook; the
