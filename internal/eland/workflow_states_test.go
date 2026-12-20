@@ -68,8 +68,8 @@ func TestLaunchQueueLegacyRecoveryMapsCanonicalStates(t *testing.T) {
 		t.Fatal(err)
 	}
 	entries := queue.Status().Entries
-	if len(entries) != 3 {
-		t.Fatalf("active entries = %+v, want queued/active/waiting", entries)
+	if len(entries) != 5 {
+		t.Fatalf("entries = %+v, want every ticket including the settled rows", entries)
 	}
 	byTicket := map[uint64]LaunchEntry{}
 	for _, entry := range entries {
@@ -149,12 +149,14 @@ func TestWorkflowSnapshotOverridesQueueState(t *testing.T) {
 			storage := t.TempDir()
 			clock, now := launchClock(t)
 			runDir := writeLaunchRun(t, filepath.Join(t.TempDir(), "run"), "planned", []string{"delivered"}, nil)
-			writeWorkflowFile(t, runDir, tc.document)
 			queue := openTestQueue(t, storage, now)
 			entry, _, err := queue.Enqueue(LaunchRequest{Kind: LaunchKindRun, Path: runDir, Issue: "owner/project#1", RequiredResources: []string{"build:global"}})
 			if err != nil {
 				t.Fatal(err)
 			}
+			// The writer publishes its terminal record when the run exits, after
+			// admission; enqueueing a pre-finished leaf is refused separately.
+			writeWorkflowFile(t, runDir, tc.document)
 			scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, &fakeLaunchStarter{}, now, 3, time.Second, time.Second)
 			scheduler.settleExited(entry, now())
 			got := queue.entries[entry.Ticket]

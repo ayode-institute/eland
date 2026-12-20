@@ -161,6 +161,10 @@ type LaunchEntry struct {
 	AbandonedBy   string `json:"abandonedBy,omitempty"`
 	AbandonReason string `json:"abandonReason,omitempty"`
 	DecidedAt     string `json:"decidedAt,omitempty"`
+	// Reopened records that admission was an explicit new attempt or re-open.
+	// Such a ticket may start even while the issue leaf still records a
+	// terminal state.
+	Reopened bool `json:"reopened,omitempty"`
 	// LegacyState and AuthorityError are reader annotations. appendLocked clears
 	// them before persisting, so they never rewrite historical rows.
 	LegacyState    string `json:"legacyState,omitempty"`
@@ -182,6 +186,13 @@ type LaunchRequest struct {
 	// of queued. WakeWhen defaults to completed.
 	DependsOn string `json:"dependsOn,omitempty"`
 	WakeWhen  string `json:"wakeWhen,omitempty"`
+	// NewAttempt is the caller's explicit decision to start a new attempt for an
+	// issue that already has an active ticket, or whose leaf records a terminal
+	// state. The existing active ticket is superseded in the same transition.
+	NewAttempt bool `json:"newAttempt,omitempty"`
+	// Reopen is the explicit re-open that admits an issue whose leaf records a
+	// terminal state. It is synonymous with NewAttempt.
+	Reopen bool `json:"reopen,omitempty"`
 }
 
 // LaunchQueueStatus is the queue as list_queue and list_state expose it.
@@ -297,9 +308,10 @@ func (q *LaunchQueue) Enqueue(request LaunchRequest) (LaunchEntry, bool, error) 
 	if operation != "" {
 		key += ":" + operation
 	}
+	runDir := launchRunDir(kind, path)
 	issue := strings.TrimSpace(request.Issue)
 	if issue == "" {
-		issue, _ = readHartebeestLeaf(launchRunDir(kind, path))
+		issue, _ = readHartebeestLeaf(runDir)
 	}
 	resources := request.RequiredResources
 	if len(resources) == 0 {
@@ -322,11 +334,83 @@ func (q *LaunchQueue) Enqueue(request LaunchRequest) (LaunchEntry, bool, error) 
 	if dependsOn != "" && (dependsOn == issue || dependsOn == path || dependsOn == key) {
 		return LaunchEntry{}, false, fmt.Errorf("dependency %q names the entry itself", dependsOn)
 	}
+	// Read the issue's own leaf before admission. A terminal record is not
+	// launchable again without the caller saying so explicitly, and the reason
+	// names the ticket that recorded it whenever the queue can identify one.
+	snapshot, hasSnapshot := readWorkflowSnapshot(runDir, issue, q.storageRoot)
+	authoritativeLeaf := false
+	if stateDir := derivedStateDir(q.storageRoot, issue); stateDir != "" {
+		if leaf, ok := readWorkflowSnapshotFile(stateDir); ok {
+			// The issue's own leaf is authoritative for whether the issue is
+			// finished; a run directory may hold an older record.
+			snapshot, hasSnapshot = leaf, true
+			authoritativeLeaf = true
+		}
+	}
+	explicit := request.NewAttempt || request.Reopen
 
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if issue != "" && !explicit {
+		leafState := ""
+		if hasSnapshot && terminalLaunchState(snapshot.State) {
+			leafState = snapshot.State
+		}
+		recorded, hasTicket := q.terminalTicketLocked(issue)
+		if leafState == "" && !authoritativeLeaf {
+			// The issue leaf has not been published; an existing ticket's run
+			// directory can still record the terminal state that started this
+			// condition.
+			for _, entry := range q.entries {
+				if entry.Issue != issue {
+					continue
+				}
+				candidate, ok := q.entryTerminalSnapshot(entry)
+				if !ok {
+					continue
+				}
+				if !hasTicket || entry.Ticket > recorded.Ticket {
+					recorded, hasTicket = entry, true
+				}
+				snapshot, leafState = candidate, candidate.State
+			}
+		}
+		if leafState == "" && !hasSnapshot && hasTicket {
+			// No leaf record survives: the terminal ticket is the durable
+			// evidence that the issue already finished. An active ticket means
+			// the issue was already re-opened, so it is returned below instead.
+			if _, active := q.oldestActiveForIssueLocked(issue); !active {
+				leafState = recorded.State
+			}
+		}
+		if leafState != "" {
+			if hasTicket {
+				return LaunchEntry{}, false, fmt.Errorf(
+					"issue %s is not launchable: terminal state %s recorded by ticket %d; enqueue requires an explicit re-open",
+					issue, leafState, recorded.Ticket)
+			}
+			if ticket, ok := q.runTicketLocked(issue, snapshot.Run); ok {
+				return LaunchEntry{}, false, fmt.Errorf(
+					"issue %s is not launchable: terminal state %s recorded by ticket %d; enqueue requires an explicit re-open",
+					issue, leafState, ticket)
+			}
+			if ticket, ok := q.newestTicketLocked(issue); ok {
+				return LaunchEntry{}, false, fmt.Errorf(
+					"issue %s is not launchable: terminal state %s recorded by ticket %d; enqueue requires an explicit re-open",
+					issue, leafState, ticket)
+			}
+			return LaunchEntry{}, false, fmt.Errorf(
+				"issue %s is not launchable: terminal state %s recorded by the issue leaf and no queue ticket recorded it; enqueue requires an explicit re-open",
+				issue, leafState)
+		}
+	}
 	for _, existing := range q.entries {
 		if existing.IdempotencyKey == key && activeLaunchState(existing.State) {
+			return existing, false, nil
+		}
+	}
+	if issue != "" && !explicit {
+		if existing, ok := q.oldestActiveForIssueLocked(issue); ok {
 			return existing, false, nil
 		}
 	}
@@ -335,13 +419,20 @@ func (q *LaunchQueue) Enqueue(request LaunchRequest) (LaunchEntry, bool, error) 
 	if dependsOn != "" {
 		state, action, parkedAt = LaunchWaitingForDependency, "parked", now
 	}
+	ticket := q.nextTicket
+	if issue != "" && explicit {
+		// A legitimate new attempt supersedes the issue's active tickets in the
+		// same transition. Settlement is a policy decision, and the row says so.
+		q.settleIssueLocked(issue, LaunchAbandoned, "policy:superseded",
+			fmt.Sprintf("superseded by ticket %d", ticket), now, 0)
+	}
 	entry := LaunchEntry{
-		Version: launchRecordVersion, Ticket: q.nextTicket, IdempotencyKey: key,
+		Version: launchRecordVersion, Ticket: ticket, IdempotencyKey: key,
 		Kind: kind, Path: path, RunDir: launchRunDir(kind, path), Issue: issue,
 		Priority: request.Priority, RequiredResources: resources,
 		State: state, Action: action, RequestedAt: now, UpdatedAt: now,
 		DependsOn: dependsOn, WakeWhen: wakeWhen, ParkedAt: parkedAt,
-		Blockers: []string{}, LogPath: logPath,
+		Blockers: []string{}, LogPath: logPath, Reopened: explicit,
 	}
 	if err := q.appendLocked(&entry); err != nil {
 		return LaunchEntry{}, false, err
@@ -395,8 +486,9 @@ func (q *LaunchQueue) Cancel(ticket uint64, actor, reason string) (LaunchEntry, 
 	return entry, nil
 }
 
-// Entries returns the active entries, sorted by priority then ticket, with
-// positions filled in. Terminal rows remain in the collection for audit.
+// Entries returns every ticket: active entries first, sorted by priority then
+// ticket with positions filled in, followed by the settled rows. A settled
+// ticket is reported with its terminal state, not omitted.
 func (q *LaunchQueue) Entries() []LaunchEntry {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -404,22 +496,31 @@ func (q *LaunchQueue) Entries() []LaunchEntry {
 }
 
 func (q *LaunchQueue) entriesLocked() []LaunchEntry {
-	active := make([]LaunchEntry, 0, len(q.entries))
+	entries := make([]LaunchEntry, 0, len(q.entries))
 	for _, entry := range q.entries {
-		if activeLaunchState(entry.State) {
-			active = append(active, entry)
-		}
+		entries = append(entries, entry)
 	}
-	sort.SliceStable(active, func(left, right int) bool {
-		if active[left].Priority != active[right].Priority {
-			return active[left].Priority > active[right].Priority
+	sort.SliceStable(entries, func(left, right int) bool {
+		leftActive := activeLaunchState(entries[left].State)
+		rightActive := activeLaunchState(entries[right].State)
+		if leftActive != rightActive {
+			return leftActive
 		}
-		return active[left].Ticket < active[right].Ticket
+		if entries[left].Priority != entries[right].Priority {
+			return entries[left].Priority > entries[right].Priority
+		}
+		return entries[left].Ticket < entries[right].Ticket
 	})
-	for index := range active {
-		active[index].Position = index + 1
+	position := 0
+	for index := range entries {
+		if activeLaunchState(entries[index].State) {
+			position++
+			entries[index].Position = position
+			continue
+		}
+		entries[index].Position = 0
 	}
-	return active
+	return entries
 }
 
 // Status is the list_queue document.
@@ -482,6 +583,13 @@ func (q *LaunchQueue) ClaimNext(at time.Time, held map[string]bool) (LaunchEntry
 		}
 		if entry.PID > 0 || len(entry.Blockers) > 0 {
 			continue
+		}
+		// An issue whose leaf records a terminal state is not launched again
+		// unless the ticket was admitted as an explicit new attempt.
+		if entry.Issue != "" && !entry.Reopened {
+			if _, terminal := q.entryTerminalSnapshot(entry); terminal {
+				continue
+			}
 		}
 		if entry.NextAttemptAt != "" {
 			next, ok := parseInstant(entry.NextAttemptAt)
@@ -595,6 +703,79 @@ func (q *LaunchQueue) MarkStartFailed(ticket uint64, reason string, at time.Time
 	}
 }
 
+// SettleIssue settles every active ticket of one issue with an appended row.
+// A completed route completes them; any other terminal outcome abandons them.
+// It never rewrites an earlier row.
+func (q *LaunchQueue) SettleIssue(issue, state, actor, reason, decidedAt string) []LaunchEntry {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.settleIssueLocked(issue, state, actor, reason, decidedAt, 0)
+}
+
+// settleIssueLocked appends one terminal row for every other active ticket of
+// the issue. A completed route completes its siblings; any other terminal
+// outcome abandons them. Settlement never rewrites an earlier row, and an
+// automatic abandonment names its policy actor.
+func (q *LaunchQueue) settleIssueLocked(issue, state, actor, reason, decidedAt string, except uint64) []LaunchEntry {
+	issue = strings.TrimSpace(issue)
+	if issue == "" || !terminalLaunchState(state) {
+		return nil
+	}
+	now := q.now().UTC()
+	if state == LaunchAbandoned {
+		decidedAt = strings.TrimSpace(decidedAt)
+		if decidedAt == "" {
+			decidedAt = now.Format(time.RFC3339Nano)
+		}
+		if err := ValidateAbandonedEntry(actor, reason, decidedAt); err != nil {
+			// Settlement is a policy decision when the triggering record does
+			// not itself carry an authorized human decision.
+			actor = "policy:terminal"
+			if strings.TrimSpace(reason) == "" {
+				reason = "issue reached a terminal state that is not completed"
+			}
+			decidedAt = now.Format(time.RFC3339Nano)
+		}
+	}
+	tickets := make([]uint64, 0)
+	for ticket, entry := range q.entries {
+		if ticket == except || entry.Issue != issue || !activeLaunchState(entry.State) {
+			continue
+		}
+		tickets = append(tickets, ticket)
+	}
+	sort.Slice(tickets, func(left, right int) bool { return tickets[left] < tickets[right] })
+	settled := make([]LaunchEntry, 0, len(tickets))
+	for _, ticket := range tickets {
+		entry := q.entries[ticket]
+		entry.State = state
+		entry.Phase = ""
+		entry.Action = "settled"
+		entry.PID = 0
+		entry.Blockers = []string{}
+		entry.PendingLease = nil
+		entry.HeldBy = ""
+		entry.ExpiresAt = ""
+		entry.RetryCount = 0
+		entry.Question = ""
+		entry.Finding = ""
+		entry.LastError = ""
+		if state == LaunchAbandoned {
+			entry.AbandonedBy = strings.TrimSpace(actor)
+			entry.AbandonReason = strings.TrimSpace(reason)
+			entry.DecidedAt = decidedAt
+		}
+		entry.UpdatedAt = now.Format(time.RFC3339Nano)
+		if err := q.appendLocked(&entry); err != nil {
+			q.logger.Printf("eland: launch queue append: %v", err)
+			continue
+		}
+		q.entries[ticket] = entry
+		settled = append(settled, entry)
+	}
+	return settled
+}
+
 // MarkDone records a terminal run and keeps the row for audit.
 func (q *LaunchQueue) MarkDone(ticket uint64, reason string, at time.Time) {
 	q.mu.Lock()
@@ -624,6 +805,9 @@ func (q *LaunchQueue) MarkDone(ticket uint64, reason string, at time.Time) {
 	} else {
 		q.entries[ticket] = entry
 	}
+	// A completed route settles every other ticket for the same issue in the
+	// same transition; the append-only rows keep the whole history.
+	q.settleIssueLocked(entry.Issue, LaunchCompleted, "", "", "", ticket)
 }
 
 // MarkFailed records a terminal non-lease failure.
@@ -963,6 +1147,9 @@ func (q *LaunchQueue) MarkAbandoned(ticket uint64, actor, reason, decidedAt stri
 		return err
 	}
 	q.entries[ticket] = entry
+	// The authorized abandonment also settles the issue's other active tickets;
+	// they inherit the decision's actor and reason.
+	q.settleIssueLocked(entry.Issue, LaunchAbandoned, entry.AbandonedBy, entry.AbandonReason, entry.DecidedAt, ticket)
 	return nil
 }
 
@@ -1093,6 +1280,122 @@ func activeLaunchState(state string) bool {
 		return true
 	}
 	return false
+}
+
+// terminalLaunchState reports whether a queue or workflow state ends a ticket.
+func terminalLaunchState(state string) bool {
+	return state == LaunchCompleted || state == LaunchAbandoned
+}
+
+// terminalTicketLocked returns the newest terminal ticket for an issue. A
+// ticket that reached the terminal state itself (not a sibling settled from it)
+// is preferred: that is the ticket which recorded the finished route.
+func (q *LaunchQueue) terminalTicketLocked(issue string) (LaunchEntry, bool) {
+	issue = strings.TrimSpace(issue)
+	var best, settled LaunchEntry
+	found, settledFound := false, false
+	for _, entry := range q.entries {
+		if issue == "" || entry.Issue != issue || !terminalLaunchState(entry.State) {
+			continue
+		}
+		if entry.Action == "settled" {
+			if !settledFound || entry.Ticket > settled.Ticket {
+				settled, settledFound = entry, true
+			}
+			continue
+		}
+		if !found || entry.Ticket > best.Ticket {
+			best, found = entry, true
+		}
+	}
+	if found {
+		return best, true
+	}
+	return settled, settledFound
+}
+
+// oldestActiveForIssueLocked returns the issue's oldest active ticket, whatever
+// path admitted it.
+func (q *LaunchQueue) oldestActiveForIssueLocked(issue string) (LaunchEntry, bool) {
+	issue = strings.TrimSpace(issue)
+	var best LaunchEntry
+	found := false
+	for _, entry := range q.entries {
+		if issue == "" || entry.Issue != issue || !activeLaunchState(entry.State) {
+			continue
+		}
+		if !found || entry.Ticket < best.Ticket {
+			best, found = entry, true
+		}
+	}
+	return best, found
+}
+
+// entryTerminalSnapshot reads the issue leaf for an entry and reports it only
+// when the recorded state is terminal. The issue's own leaf is authoritative;
+// a run directory may hold an older record.
+func (q *LaunchQueue) entryTerminalSnapshot(entry LaunchEntry) (workflowSnapshot, bool) {
+	if strings.TrimSpace(entry.Issue) == "" {
+		return workflowSnapshot{}, false
+	}
+	runDir := entry.RunDir
+	if runDir == "" {
+		runDir = launchRunDir(entry.Kind, entry.Path)
+	}
+	snapshot, ok := readWorkflowSnapshot(runDir, entry.Issue, q.storageRoot)
+	if stateDir := derivedStateDir(q.storageRoot, entry.Issue); stateDir != "" {
+		if leaf, leafOK := readWorkflowSnapshotFile(stateDir); leafOK {
+			snapshot, ok = leaf, true
+		}
+	}
+	if !ok || !terminalLaunchState(snapshot.State) {
+		return workflowSnapshot{}, false
+	}
+	return snapshot, true
+}
+
+// newestTicketLocked returns the newest ticket for an issue, whatever its
+// state. It is only used to name a ticket in a refusal when the leaf record is
+// terminal but no terminal ticket row exists yet.
+func (q *LaunchQueue) newestTicketLocked(issue string) (uint64, bool) {
+	issue = strings.TrimSpace(issue)
+	var ticket uint64
+	for _, entry := range q.entries {
+		if issue == "" || entry.Issue != issue {
+			continue
+		}
+		if entry.Ticket > ticket {
+			ticket = entry.Ticket
+		}
+	}
+	return ticket, ticket > 0
+}
+
+// runTicketLocked maps a workflow record's run id to the queue ticket that
+// launched it. This is only used to name the ticket in a refusal when no
+// terminal ticket row is available.
+func (q *LaunchQueue) runTicketLocked(issue, run string) (uint64, bool) {
+	run = strings.TrimSpace(run)
+	if run == "" {
+		return 0, false
+	}
+	var ticket uint64
+	for _, entry := range q.entries {
+		if entry.Issue != issue {
+			continue
+		}
+		runDir := entry.RunDir
+		if runDir == "" {
+			runDir = launchRunDir(entry.Kind, entry.Path)
+		}
+		if filepath.Base(runDir) != run {
+			continue
+		}
+		if entry.Ticket > ticket {
+			ticket = entry.Ticket
+		}
+	}
+	return ticket, ticket > 0
 }
 
 func knownLaunchState(state string) bool {
@@ -1279,6 +1582,7 @@ func readLeaseSnapshotFile(stateDir string) (launchLeaseSnapshot, bool) {
 // <stateDir>/workflow.json. It is separate from the lease state.
 type workflowSnapshot struct {
 	State          string   `json:"state"`
+	Run            string   `json:"run,omitempty"`
 	Phase          string   `json:"phase,omitempty"`
 	Gate           string   `json:"gate,omitempty"`
 	GateResult     string   `json:"gateResult,omitempty"`
@@ -1301,10 +1605,18 @@ type workflowSnapshot struct {
 
 func readWorkflowSnapshot(runDir, issue, storageRoot string) (workflowSnapshot, bool) {
 	stateDir := launchStateDir(runDir, issue, storageRoot)
-	if stateDir == "" {
-		return workflowSnapshot{}, false
+	if stateDir != "" {
+		if snapshot, ok := readWorkflowSnapshotFile(stateDir); ok {
+			return snapshot, true
+		}
 	}
-	return readWorkflowSnapshotFile(stateDir)
+	// A route directory can carry its own state/ without a planning receipt.
+	if strings.TrimSpace(runDir) != "" {
+		if snapshot, ok := readWorkflowSnapshotFile(filepath.Join(runDir, "state")); ok {
+			return snapshot, true
+		}
+	}
+	return workflowSnapshot{}, false
 }
 
 func readWorkflowSnapshotFile(stateDir string) (workflowSnapshot, bool) {
@@ -1542,12 +1854,21 @@ func (s *LaunchScheduler) Reconcile(ctx context.Context) error {
 	// timer of its own: a satisfied dependency requeues the parked entry, and
 	// an abandoned or failed one asks for a decision or fails the entry.
 	s.queue.EvaluateDependencies(s.dependencyState)
+	// A terminal leaf discovered on a scan settles the issue's stale tickets,
+	// including tickets recovered from a queue written before the transition was
+	// observed. Without this they would remain active and eligible.
+	s.settleTerminalIssues()
 	// A queue entry can be recovered without the PID that started it: Eland may
 	// have restarted after the launch but before MarkStarted committed. Adopt the
 	// exact run the controller is already managing instead of starting a second
 	// Hartebeest for the same run directory.
 	running, exited := s.managedRuns()
 	for _, entry := range s.queue.Entries() {
+		// Settled rows are reported by the queue for audit but are no longer
+		// reconciled or launched.
+		if !activeLaunchState(entry.State) {
+			continue
+		}
 		if entry.PID == 0 && (entry.State == LaunchQueued || entry.State == LaunchWaitingForLease) {
 			runDir := entry.RunDir
 			if runDir == "" {
@@ -1630,6 +1951,47 @@ func (s *LaunchScheduler) Reconcile(ctx context.Context) error {
 	}
 	s.queue.SetScan(now, nil)
 	return nil
+}
+
+// settleTerminalIssues settles the active tickets of every issue whose leaf
+// already records a terminal state. An issue with an explicit re-open ticket is
+// exempt: that ticket is the authorized new attempt and may still start.
+func (s *LaunchScheduler) settleTerminalIssues() {
+	issues := map[string][]LaunchEntry{}
+	for _, entry := range s.queue.Entries() {
+		if !activeLaunchState(entry.State) || strings.TrimSpace(entry.Issue) == "" {
+			continue
+		}
+		issues[entry.Issue] = append(issues[entry.Issue], entry)
+	}
+	for issue, entries := range issues {
+		reopened := false
+		for _, entry := range entries {
+			if entry.Reopened {
+				reopened = true
+				break
+			}
+		}
+		if reopened {
+			continue
+		}
+		var snapshot workflowSnapshot
+		terminal := false
+		for _, entry := range entries {
+			if candidate, ok := s.queue.entryTerminalSnapshot(entry); ok {
+				snapshot, terminal = candidate, true
+				break
+			}
+		}
+		if !terminal {
+			continue
+		}
+		actor, reason, decidedAt := "", fmt.Sprintf("issue leaf recorded terminal state %s", snapshot.State), ""
+		if snapshot.State == LaunchAbandoned {
+			actor, reason, decidedAt = snapshot.AbandonedBy, snapshot.AbandonReason, snapshot.DecidedAt
+		}
+		s.queue.SettleIssue(issue, snapshot.State, actor, reason, decidedAt)
+	}
 }
 
 // dependencyState resolves the recorded workflow state of a named dependency.

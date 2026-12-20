@@ -105,9 +105,13 @@ States are the canonical workflow set: `queued`, `active`,
 `waiting-for-lease`, `waiting-for-dependency`, `needs-human`, `failed`,
 `completed` and `abandoned`. `active` carries an internal `phase` of `starting`
 or `running`. `completed` and `abandoned` are terminal and remain in the
-collection for audit; `list_queue` reports the active entries. A duplicate active
-request for the same run/route (and optional idempotency operation) returns the
-existing ticket.
+collection for audit; `list_queue` reports every ticket, active first, so a
+settled row stays visible with its terminal state. Admission is issue-scoped:
+while one ticket for an issue is active, a request through another path returns
+that ticket rather than adding a second active one. An explicit `newAttempt` (or
+`reopen`) supersedes the active ticket in the same transition, appending the
+settlement row. An issue whose leaf records `completed` or `abandoned` is not
+launchable without that explicit re-open.
 
 An entry admitted with `dependsOn` is `waiting-for-dependency` and is not
 started. It carries the dependency reference, the terminal state that wakes it
@@ -142,7 +146,10 @@ never `gate-failed`.
 and `reason`; without them the cancel is refused. An agent proposal to abandon
 writes `needs-human`; it cannot write `abandoned`. Eland also reads the writer's
 `state/workflow.json` when a run exits and settles the queue entry from that
-record before falling back to the lease snapshot.
+record before falling back to the lease snapshot. A terminal route settles the
+issue's other active tickets in the same transition: `completed` when the route
+completed, `abandoned` with the decision's actor and reason otherwise. Settlement
+appends new rows; it never rewrites the log.
 
 The scheduler starts the **oldest eligible** entry, not simply the head: an
 entry waiting on `build:global` does not idle an unrelated route whose stack
@@ -294,10 +301,10 @@ and storage root.
 |---|---|---|
 | `list_state` | none | Full monitor state: daemon configuration including storage root, last scan, every Klipspringer `_live` instance with its state dir/source, and every Hartebeest run Eland started |
 | `list_instances` | none | Lightweight running Klipspringer list: `live_key`, issue, step, instance, agent, pid, verdict, leaf, ready file, state dir/source |
-| `start_instance` | `run` or `route`; optional `log_path`, `queue`, `issue`, `priority`, `requiredResources`, `operation` | Starts one **Hartebeest** run, or enqueues it when `queue` is true |
-| `list_queue` | none | Active entries with canonical workflow state, phase, issue, required resources, blockers, position, attempts and workflow attributes; `legacyState` names a mapped old token |
-| `enqueue_run` | `run`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation` | Enqueues a run resume; a duplicate active request returns the existing ticket |
-| `enqueue_route` | `route`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation` | Enqueues a new accepted route |
+| `start_instance` | `run` or `route`; optional `log_path`, `queue`, `issue`, `priority`, `requiredResources`, `operation`, `dependsOn`, `wakeWhen`, `newAttempt`, `reopen` | Starts one **Hartebeest** run, or enqueues it when `queue` is true |
+| `list_queue` | none | Every ticket with canonical workflow state, phase, issue, required resources, blockers, position, attempts and workflow attributes; active entries come first and settled rows stay visible; `legacyState` names a mapped old token |
+| `enqueue_run` | `run`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation`, `newAttempt`, `reopen` | Enqueues a run resume; a duplicate active request for the issue returns the existing ticket, and an explicit new attempt supersedes it |
+| `enqueue_route` | `route`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation`, `newAttempt`, `reopen` | Enqueues a new accepted route; a duplicate active request for the issue returns the existing ticket, and an explicit new attempt supersedes it |
 | `cancel_queue_entry` | `ticket`, `actor`, `reason` | Abandons one entry with an authorized decision; a live Hartebeest process must be stopped first |
 | `stop_instances` | `live_keys`, `instances`, or `all`; optional `force` | Stops Klipspringer steps by SIGINT, then reports whether the route's lease was released |
 | `stop_runs` | `runs` or `all`; optional `force` | Stops Hartebeest runs by SIGINT, then reports whether the lease was released |
