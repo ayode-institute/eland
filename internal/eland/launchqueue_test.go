@@ -133,8 +133,13 @@ func writeLaunchRun(t *testing.T, dir, entry string, terminal []string, spans []
 
 func enqueueRoute(t *testing.T, queue *LaunchQueue, path string, resources []string) LaunchEntry {
 	t.Helper()
+	return enqueueRouteForIssue(t, queue, path, "owner/project#1", resources)
+}
+
+func enqueueRouteForIssue(t *testing.T, queue *LaunchQueue, path, issue string, resources []string) LaunchEntry {
+	t.Helper()
 	entry, _, err := queue.Enqueue(LaunchRequest{
-		Kind: LaunchKindRoute, Path: path, Issue: "owner/project#1",
+		Kind: LaunchKindRoute, Path: path, Issue: issue,
 		RequiredResources: resources,
 	})
 	if err != nil {
@@ -158,8 +163,8 @@ func TestLaunchQueueFIFO(t *testing.T) {
 	storage := t.TempDir()
 	clock, now := launchClock(t)
 	queue := openTestQueue(t, storage, now)
-	a := enqueueRoute(t, queue, writeLaunchRoute(t, filepath.Join(t.TempDir(), "a.json"), "planned", []string{"delivered"}, nil), nil)
-	b := enqueueRoute(t, queue, writeLaunchRoute(t, filepath.Join(t.TempDir(), "b.json"), "planned", []string{"delivered"}, nil), nil)
+	a := enqueueRouteForIssue(t, queue, writeLaunchRoute(t, filepath.Join(t.TempDir(), "a.json"), "planned", []string{"delivered"}, nil), "owner/project#1", nil)
+	b := enqueueRouteForIssue(t, queue, writeLaunchRoute(t, filepath.Join(t.TempDir(), "b.json"), "planned", []string{"delivered"}, nil), "owner/project#2", nil)
 	starter := &fakeLaunchStarter{}
 	scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, starter, now, 3, time.Second, time.Second)
 
@@ -185,8 +190,8 @@ func TestLaunchQueueStartsOldestEligible(t *testing.T) {
 	storage := t.TempDir()
 	_, now := launchClock(t)
 	queue := openTestQueue(t, storage, now)
-	blocked := enqueueRoute(t, queue, writeLaunchRoute(t, filepath.Join(t.TempDir(), "blocked.json"), "planned", []string{"delivered"}, nil), []string{"build:global"})
-	eligible := enqueueRoute(t, queue, writeLaunchRoute(t, filepath.Join(t.TempDir(), "eligible.json"), "planned", []string{"delivered"}, nil), []string{"stack:development/example/blue"})
+	blocked := enqueueRouteForIssue(t, queue, writeLaunchRoute(t, filepath.Join(t.TempDir(), "blocked.json"), "planned", []string{"delivered"}, nil), "owner/project#1", []string{"build:global"})
+	eligible := enqueueRouteForIssue(t, queue, writeLaunchRoute(t, filepath.Join(t.TempDir(), "eligible.json"), "planned", []string{"delivered"}, nil), "owner/project#2", []string{"stack:development/example/blue"})
 	starter := &fakeLaunchStarter{}
 	scheduler := testScheduler(t, queue, &fakeLaunchLeases{held: map[string]bool{"build:global": true}}, starter, now, 3, time.Second, time.Second)
 	if err := scheduler.Reconcile(context.Background()); err != nil {
@@ -321,8 +326,9 @@ func TestLaunchQueueCancelIsTerminalAndAudited(t *testing.T) {
 	if _, err := queue.Cancel(entry.Ticket, "human:test", "test"); err != nil {
 		t.Fatal(err)
 	}
-	if entries := queue.Entries(); len(entries) != 0 {
-		t.Fatalf("cancelled entry is still active: %+v", entries)
+	entries := queue.Entries()
+	if len(entries) != 1 || entries[0].Ticket != entry.Ticket || entries[0].State != LaunchAbandoned {
+		t.Fatalf("cancelled entry is absent or active: %+v", entries)
 	}
 	if _, err := queue.Cancel(entry.Ticket, "human:test", "test"); err == nil {
 		t.Fatal("a terminal ticket was cancelled twice")

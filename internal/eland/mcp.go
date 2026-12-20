@@ -223,6 +223,8 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 			Operation         string   `json:"operation"`
 			DependsOn         string   `json:"dependsOn"`
 			WakeWhen          string   `json:"wakeWhen"`
+			NewAttempt        bool     `json:"newAttempt"`
+			Reopen            bool     `json:"reopen"`
 		}
 		if err := decodeStrict(call.Arguments, &arguments); err != nil {
 			return mcpToolResult{}, err
@@ -235,6 +237,7 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 			RequiredResources: arguments.RequiredResources,
 			LogPath:           arguments.LogPath, Operation: arguments.Operation,
 			DependsOn: arguments.DependsOn, WakeWhen: arguments.WakeWhen,
+			NewAttempt: arguments.NewAttempt, Reopen: arguments.Reopen,
 		}
 		if call.Name == "enqueue_run" {
 			request.Kind, request.Path = LaunchKindRun, arguments.Run
@@ -288,6 +291,8 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 			Operation         string   `json:"operation"`
 			DependsOn         string   `json:"dependsOn"`
 			WakeWhen          string   `json:"wakeWhen"`
+			NewAttempt        bool     `json:"newAttempt"`
+			Reopen            bool     `json:"reopen"`
 		}
 		if err := decodeStrict(call.Arguments, &arguments); err != nil {
 			return mcpToolResult{}, err
@@ -301,6 +306,7 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 				Priority: arguments.Priority, RequiredResources: arguments.RequiredResources,
 				LogPath: arguments.LogPath, Operation: arguments.Operation,
 				DependsOn: arguments.DependsOn, WakeWhen: arguments.WakeWhen,
+				NewAttempt: arguments.NewAttempt, Reopen: arguments.Reopen,
 			}
 			entry, created, err := server.launchQueue.Enqueue(request)
 			if err != nil {
@@ -382,18 +388,20 @@ func mcpTools() []mcpTool {
 					"operation":         map[string]any{"type": "string", "description": "Optional idempotency suffix"},
 					"dependsOn":         map[string]any{"type": "string", "description": "Optional canonical issue, route, run or ticket:<n> this entry waits for; the entry is admitted as waiting-for-dependency"},
 					"wakeWhen":          map[string]any{"type": "string", "enum": []string{"completed", "abandoned"}, "description": "Terminal state the dependency must reach; defaults to completed"},
+					"newAttempt":        map[string]any{"type": "boolean", "description": "Explicitly start a new attempt for an issue that already has an active ticket or whose leaf records a terminal state; the previous active ticket is superseded"},
+					"reopen":            map[string]any{"type": "boolean", "description": "Explicitly re-open an issue whose leaf records a terminal state"},
 				},
 				"additionalProperties": false,
 			},
 		},
 		{
 			Name:        "list_queue",
-			Description: "List the recoverable pending-launch queue with canonical workflow states: queued, active, waiting-for-lease, waiting-for-dependency, needs-human and failed, plus phase, issue, required resources, blockers, position, attempts, dependency attributes (dependsOn, wakeWhen, parkedAt) and workflow attributes. legacyState names a mapped old token. The queue is Eland's admission state, not a Nyala work queue.",
+			Description: "List the recoverable launch queue with canonical workflow states: queued, active, waiting-for-lease, waiting-for-dependency, needs-human and failed, plus the settled completed and abandoned rows, with phase, issue, required resources, blockers, position, attempts, dependency attributes (dependsOn, wakeWhen, parkedAt) and workflow attributes. legacyState names a mapped old token. The queue is Eland's admission state, not a Nyala work queue.",
 			InputSchema: emptySchema(),
 		},
 		{
 			Name:        "enqueue_run",
-			Description: "Put one Hartebeest run directory in the pending-launch queue as queued, or as waiting-for-dependency when dependsOn is named. A duplicate active request returns the existing ticket.",
+			Description: "Put one Hartebeest run directory in the pending-launch queue as queued, or as waiting-for-dependency when dependsOn is named. A duplicate active request for the same issue returns the existing ticket; newAttempt supersedes it, and reopens an issue whose leaf records a terminal state.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -405,13 +413,15 @@ func mcpTools() []mcpTool {
 					"operation":         map[string]any{"type": "string", "description": "Optional idempotency suffix"},
 					"dependsOn":         map[string]any{"type": "string", "description": "Optional canonical issue, route, run or ticket:<n> this entry waits for; the entry is admitted as waiting-for-dependency"},
 					"wakeWhen":          map[string]any{"type": "string", "enum": []string{"completed", "abandoned"}, "description": "Terminal state the dependency must reach; defaults to completed"},
+					"newAttempt":        map[string]any{"type": "boolean", "description": "Explicitly start a new attempt for an issue that already has an active ticket or whose leaf records a terminal state; the previous active ticket is superseded"},
+					"reopen":            map[string]any{"type": "boolean", "description": "Explicitly re-open an issue whose leaf records a terminal state"},
 				},
 				"additionalProperties": false,
 			},
 		},
 		{
 			Name:        "enqueue_route",
-			Description: "Put one accepted route file in the pending-launch queue as queued, or as waiting-for-dependency when dependsOn is named. A duplicate active request returns the existing ticket.",
+			Description: "Put one accepted route file in the pending-launch queue as queued, or as waiting-for-dependency when dependsOn is named. A duplicate active request for the same issue returns the existing ticket; newAttempt supersedes it, and reopens an issue whose leaf records a terminal state.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -423,6 +433,8 @@ func mcpTools() []mcpTool {
 					"operation":         map[string]any{"type": "string", "description": "Optional idempotency suffix"},
 					"dependsOn":         map[string]any{"type": "string", "description": "Optional canonical issue, route, run or ticket:<n> this entry waits for; the entry is admitted as waiting-for-dependency"},
 					"wakeWhen":          map[string]any{"type": "string", "enum": []string{"completed", "abandoned"}, "description": "Terminal state the dependency must reach; defaults to completed"},
+					"newAttempt":        map[string]any{"type": "boolean", "description": "Explicitly start a new attempt for an issue that already has an active ticket or whose leaf records a terminal state; the previous active ticket is superseded"},
+					"reopen":            map[string]any{"type": "boolean", "description": "Explicitly re-open an issue whose leaf records a terminal state"},
 				},
 				"additionalProperties": false,
 			},

@@ -137,7 +137,7 @@ func renderState(state StateSnapshot) string {
 	}
 	fmt.Fprintf(&out, "\nHartebeest runs: %d\n%s\n", len(state.Hartebeest), renderHartebeest(state.Hartebeest))
 	if state.LaunchQueue != nil {
-		fmt.Fprintf(&out, "\nPending launches: %d\n%s\n", len(state.LaunchQueue.Entries), renderLaunchQueue(*state.LaunchQueue))
+		fmt.Fprintf(&out, "\nQueue tickets: %d\n%s\n", len(state.LaunchQueue.Entries), renderLaunchQueue(*state.LaunchQueue))
 		if state.LaunchQueue.LastError != "" {
 			fmt.Fprintf(&out, "queue error: %s\n", state.LaunchQueue.LastError)
 		}
@@ -217,7 +217,7 @@ func valueOr(value, fallback string) string {
 // the same rows; the text names why each entry is waiting.
 func renderLaunchQueue(status LaunchQueueStatus) string {
 	if len(status.Entries) == 0 {
-		return "No pending launches."
+		return "No queue tickets."
 	}
 	var out strings.Builder
 	for index, entry := range status.Entries {

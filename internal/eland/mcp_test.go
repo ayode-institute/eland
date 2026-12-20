@@ -511,8 +511,8 @@ func TestMCPLaunchQueueTools(t *testing.T) {
 	if err := json.Unmarshal(result.StructuredContent, &queueStatus); err != nil {
 		t.Fatal(err)
 	}
-	if len(queueStatus.Entries) != 0 {
-		t.Fatalf("cancelled queue = %+v", queueStatus)
+	if len(queueStatus.Entries) != 1 || queueStatus.Entries[0].State != LaunchAbandoned {
+		t.Fatalf("cancelled queue = %+v, want the settled ticket reported", queueStatus)
 	}
 }
 
