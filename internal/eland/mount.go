@@ -45,7 +45,16 @@ func EnsureRegistryMount(config RegistryConfig, logger *log.Logger) error {
 	if sassaby == "" {
 		sassaby = "sassaby"
 	}
+	socket := RegistryControlSocket(config)
+	if socket != "" {
+		if err := os.MkdirAll(filepath.Dir(socket), 0o700); err != nil {
+			return fmt.Errorf("%w: create control socket directory: %v", ErrRegistryConfig, err)
+		}
+	}
 	args := []string{"mount", dir, "--source", config.Mount.SourceDirectory}
+	if socket != "" {
+		args = append(args, "--control-socket", socket)
+	}
 	if config.Mount.MaxPadding > 0 {
 		args = append(args, "--max-padding", fmt.Sprint(config.Mount.MaxPadding))
 	}
@@ -70,6 +79,11 @@ func EnsureRegistryMount(config RegistryConfig, logger *log.Logger) error {
 	}
 	_ = logFile.Close()
 	logger.Printf("eland: started sassaby mount %s (pid %d, log %s)", dir, command.Process.Pid, logPath)
+	if socket == "" {
+		logger.Printf("eland: terminal queue transfers disabled: no Sassaby control socket configured")
+	} else {
+		logger.Printf("eland: Sassaby control socket %s", socket)
+	}
 	done := make(chan error, 1)
 	go func() { done <- command.Wait() }()
 	wait := time.Duration(config.Mount.WaitSeconds) * time.Second

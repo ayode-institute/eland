@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -220,6 +221,12 @@ type LaunchQueue struct {
 	// [_count] selector is then unavailable, so the collection is appended
 	// directly; a recovered queue must also work on a plain test directory.
 	plain bool
+	// transfer, when set, moves a terminal ticket's rows to the issue log and
+	// deletes them from the live Sassaby table. transferred records the tickets
+	// that succeeded, so a scheduler drain does not repeat a command.
+	transfer    func(LaunchEntry) error
+	transferred map[uint64]bool
+	transferMu  sync.Mutex
 }
 
 // OpenLaunchQueue reads and replays _index/@pendingLeases. A malformed row is
@@ -240,6 +247,7 @@ func OpenLaunchQueue(registryRoot, storageRoot string, now func() time.Time, log
 	queue := &LaunchQueue{
 		path: PendingLeasesPath(registryRoot), storageRoot: storageRoot,
 		now: now, logger: logger, nextTicket: 1, entries: map[uint64]LaunchEntry{},
+		transferred: map[uint64]bool{},
 	}
 	// A Sassaby mount provides the atomic [_count] append selector. A plain
 	// directory does not; it appends directly to the collection file, which keeps
@@ -295,6 +303,80 @@ func OpenLaunchQueue(registryRoot, storageRoot string, now func() time.Time, log
 
 // Path is the Sassaby collection this queue recovers from.
 func (q *LaunchQueue) Path() string { return q.path }
+
+// PendingLeasesReference is the collection path relative to the Sassaby root.
+const PendingLeasesReference = "_index/@pendingLeases"
+
+// SetTransfer enables terminal-ticket transfer through the Sassaby control
+// socket. An empty socket or storage root leaves the feature disabled; the
+// queue still appends and recovers, but terminal rows stay in the live table.
+func (q *LaunchQueue) SetTransfer(socket, binary string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	socket = strings.TrimSpace(socket)
+	binary = strings.TrimSpace(binary)
+	if socket == "" || q.storageRoot == "" {
+		q.transfer = nil
+		return
+	}
+	if binary == "" {
+		binary = "sassaby"
+	}
+	q.transfer = func(entry LaunchEntry) error {
+		project, number, ok := splitIssueRef(entry.Issue)
+		if !ok {
+			return fmt.Errorf("ticket %d has no addressable issue %q", entry.Ticket, entry.Issue)
+		}
+		logPath := filepath.Join(q.storageRoot, project, number, "logs", "leases.jsonl")
+		where := fmt.Sprintf(".ticket = %d", entry.Ticket)
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		command := exec.CommandContext(ctx, binary, "transfer",
+			"--socket", socket,
+			"--where", where,
+			"--to", logPath,
+			"--mkdir",
+			"--quiet",
+			PendingLeasesReference)
+		output, err := command.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("sassaby transfer ticket %d: %w: %s", entry.Ticket, err, strings.TrimSpace(string(output)))
+		}
+		return nil
+	}
+}
+
+// TransferTerminal moves every terminal ticket that has not yet been
+// transferred to its per-issue log and deletes its rows from the live table.
+// It is safe to call when transfers are disabled and safe to call repeatedly:
+// a ticket that succeeded is not repeated.
+func (q *LaunchQueue) TransferTerminal() {
+	q.transferMu.Lock()
+	defer q.transferMu.Unlock()
+	q.mu.Lock()
+	fn := q.transfer
+	if fn == nil {
+		q.mu.Unlock()
+		return
+	}
+	pending := make([]LaunchEntry, 0)
+	for _, entry := range q.entries {
+		if terminalLaunchState(entry.State) && !q.transferred[entry.Ticket] {
+			pending = append(pending, entry)
+		}
+	}
+	q.mu.Unlock()
+	sort.Slice(pending, func(left, right int) bool { return pending[left].Ticket < pending[right].Ticket })
+	for _, entry := range pending {
+		if err := fn(entry); err != nil {
+			q.logger.Printf("eland: terminal queue transfer: %v", err)
+			continue
+		}
+		q.mu.Lock()
+		q.transferred[entry.Ticket] = true
+		q.mu.Unlock()
+	}
+}
 
 // Enqueue stores one request idempotently. An active entry with the same key is
 // returned rather than given a second ticket.
@@ -1833,6 +1915,7 @@ func (s *LaunchScheduler) Run(ctx context.Context) {
 	if err := s.Reconcile(ctx); err != nil && ctx.Err() == nil {
 		s.logger.Printf("eland: launch queue: %v", err)
 	}
+	s.queue.TransferTerminal()
 	ticker := time.NewTicker(s.interval)
 	defer ticker.Stop()
 	for {
@@ -1843,6 +1926,7 @@ func (s *LaunchScheduler) Run(ctx context.Context) {
 			if err := s.Reconcile(ctx); err != nil && ctx.Err() == nil {
 				s.logger.Printf("eland: launch queue: %v", err)
 			}
+			s.queue.TransferTerminal()
 		}
 	}
 }

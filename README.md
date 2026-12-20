@@ -81,6 +81,25 @@ Sassaby** on startup: every change is appended to the collection
 and a restart replays the newest row per ticket. There is no local queue
 document, and this is not the Nyala work queue.
 
+The collection is a **live** admission table. When a ticket reaches
+`completed` or `abandoned`, Eland moves that ticket's full transition history to
+
+```text
+<storageRoot>/<project>/<issue>/logs/leases.jsonl
+```
+
+and deletes the ticket's rows from `@pendingLeases` through the Sassaby control
+socket. A failed ticket that has not been settled or superseded remains active
+and visible; it is not silently deleted. Transfers are retried until they
+succeed, and a restart recovers only the live rows (settled history is already
+in the issue log).
+
+The transfer needs the mount's control socket. When Eland starts the mount it
+passes `--control-socket`, defaulting to
+`<storageRoot>/.sassaby/control.sock`; an externally managed mount must set
+`mount.controlSocket` explicitly. Without a socket the queue still runs and
+terminal rows stay in the live table, with a logged warning.
+
 A ticket is durable:
 
 ```json
@@ -104,9 +123,10 @@ A ticket is durable:
 States are the canonical workflow set: `queued`, `active`,
 `waiting-for-lease`, `waiting-for-dependency`, `needs-human`, `failed`,
 `completed` and `abandoned`. `active` carries an internal `phase` of `starting`
-or `running`. `completed` and `abandoned` are terminal and remain in the
-collection for audit; `list_queue` reports every ticket, active first, so a
-settled row stays visible with its terminal state. Admission is issue-scoped:
+or `running`. `completed` and `abandoned` are terminal: the ticket is reported
+by the in-process queue for the current session, and its history is transferred
+to the issue log before removal. After a restart, the per-issue log is the
+audit record. Admission is issue-scoped:
 while one ticket for an issue is active, a request through another path returns
 that ticket rather than adding a second active one. An explicit `newAttempt` (or
 `reopen`) supersedes the active ticket in the same transition, appending the
@@ -437,7 +457,7 @@ Eland reads three files from the operator's config directory; every other input 
 |---|---|---|
 | `~/.config/eland/mcp.json` | Eland | the MCP server set: each entry carries `name`, `command[]`, and optional `dir`, `silo`, `partition`. `--mcp-servers` may name another path. |
 | `~/.config/eland/runtime.json` | Hartebeest, from the same operator directory | the local runtime policy: `tmpRoot` and ordered `childEnvironment` entries. Optional; absent means the built-in defaults. |
-| `~/.config/eland/registry.json` | Eland | the Sassaby registry: `registryDirectory`, and an optional `mount` block (`ensure`, `sassaby`, `sourceDirectory`, `maxPadding`, `maxBytes`, `waitSeconds`, `logPath`). With `ensure`, Eland starts the mount and waits for the kernel to report `fuse.sassaby`; without it, a non-mounted root is reported and Eland continues only when the operator manages the mount elsewhere. |
+| `~/.config/eland/registry.json` | Eland | the Sassaby registry: `registryDirectory`, and an optional `mount` block (`ensure`, `sassaby`, `sourceDirectory`, `controlSocket`, `maxPadding`, `maxBytes`, `waitSeconds`, `logPath`). With `ensure`, Eland starts the mount and waits for the kernel to report `fuse.sassaby`; without it, a non-mounted root is reported and Eland continues only when the operator manages the mount elsewhere. |
 
 `runtime.json` belongs to this host and is never committed to a repository:
 

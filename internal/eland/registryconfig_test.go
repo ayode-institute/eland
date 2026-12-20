@@ -120,3 +120,29 @@ func TestLoadRegistryConfigRefusesRelativeProject(t *testing.T) {
 		t.Fatal("a relative project root was accepted")
 	}
 }
+
+func TestRegistryControlSocket(t *testing.T) {
+	storage := t.TempDir()
+	want := filepath.Join(storage, ".sassaby", "control.sock")
+	if got := RegistryControlSocket(RegistryConfig{StorageRoot: storage, Mount: MountConfig{Ensure: true}}); got != want {
+		t.Fatalf("derived control socket = %q, want %q", got, want)
+	}
+	if got := RegistryControlSocket(RegistryConfig{StorageRoot: storage, Mount: MountConfig{ControlSocket: "/run/user/1000/sassaby.sock"}}); got != "/run/user/1000/sassaby.sock" {
+		t.Fatalf("explicit control socket = %q", got)
+	}
+	if got := RegistryControlSocket(RegistryConfig{StorageRoot: storage}); got != "" {
+		t.Fatalf("externally managed mount without controlSocket = %q, want disabled", got)
+	}
+}
+
+func TestLoadRegistryConfigRefusesControlSocketInsideRegistry(t *testing.T) {
+	registry := t.TempDir()
+	path := filepath.Join(t.TempDir(), "registry.json")
+	body := `{"version":1,"registryDirectory":"` + registry + `","mount":{"controlSocket":"` + filepath.Join(registry, "control.sock") + `"}}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadRegistryConfig(path); err == nil {
+		t.Fatal("a control socket inside the registry was accepted")
+	}
+}
