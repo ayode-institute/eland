@@ -167,6 +167,14 @@ func run() int {
 			log.Printf("eland: launch queue: %v", err)
 			return 2
 		}
+		socket := eland.RegistryControlSocket(registryConfig)
+		queue.SetTransfer(socket, registryConfig.Mount.Sassaby)
+		if socket == "" {
+			log.Printf("eland: terminal queue transfers disabled: no Sassaby control socket configured")
+		} else {
+			log.Printf("eland: terminal queue transfers via %s", socket)
+		}
+		queue.TransferTerminal()
 		scheduler, err = eland.NewLaunchScheduler(queue, leaseInspector, hartebeestController,
 			*launchInterval, *launchMaxAttempts, *launchRetryBackoff, *startGrace, time.Now, log.Default())
 		if err != nil {
@@ -184,6 +192,7 @@ func run() int {
 				log.Printf("eland: launch queue: %v", err)
 				return 1
 			}
+			queue.TransferTerminal()
 		}
 		return 0
 	}

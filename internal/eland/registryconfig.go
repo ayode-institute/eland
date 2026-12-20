@@ -54,10 +54,15 @@ type MountConfig struct {
 	Ensure          bool   `json:"ensure"`
 	Sassaby         string `json:"sassaby,omitempty"`
 	SourceDirectory string `json:"sourceDirectory,omitempty"`
-	MaxPadding      int64  `json:"maxPadding,omitempty"`
-	MaxBytes        int64  `json:"maxBytes,omitempty"`
-	WaitSeconds     int    `json:"waitSeconds,omitempty"`
-	LogPath         string `json:"logPath,omitempty"`
+	// ControlSocket is the Sassaby control socket the mount serves predicate
+	// select/delete/transfer on. When empty and Eland starts the mount, the
+	// path defaults under the storage root; an externally managed mount must
+	// set it explicitly to enable terminal-ticket transfers.
+	ControlSocket string `json:"controlSocket,omitempty"`
+	MaxPadding    int64  `json:"maxPadding,omitempty"`
+	MaxBytes      int64  `json:"maxBytes,omitempty"`
+	WaitSeconds   int    `json:"waitSeconds,omitempty"`
+	LogPath       string `json:"logPath,omitempty"`
 }
 
 // defaultRegistryConfigPath is the operator's Eland configuration directory,
@@ -132,6 +137,21 @@ func LoadRegistryConfig(path string) (RegistryConfig, error) {
 			return RegistryConfig{}, fmt.Errorf("%w: %s: mount.logPath must be an absolute path", ErrRegistryConfig, expanded)
 		}
 	}
+	if config.Mount.ControlSocket != "" {
+		config.Mount.ControlSocket, err = expandHome(config.Mount.ControlSocket)
+		if err != nil {
+			return RegistryConfig{}, err
+		}
+		config.Mount.ControlSocket = filepath.Clean(config.Mount.ControlSocket)
+		if !filepath.IsAbs(config.Mount.ControlSocket) {
+			return RegistryConfig{}, fmt.Errorf("%w: %s: mount.controlSocket must be an absolute path", ErrRegistryConfig, expanded)
+		}
+		for _, parent := range []string{config.RegistryDirectory, config.Mount.SourceDirectory} {
+			if parent != "" && withinPath(parent, config.Mount.ControlSocket) {
+				return RegistryConfig{}, fmt.Errorf("%w: %s: mount.controlSocket must be outside %s", ErrRegistryConfig, expanded, parent)
+			}
+		}
+	}
 	if config.Mount.Ensure && config.Mount.SourceDirectory == "" {
 		return RegistryConfig{}, fmt.Errorf("%w: %s: mount.ensure needs mount.sourceDirectory", ErrRegistryConfig, expanded)
 	}
@@ -175,6 +195,32 @@ func LoadRegistryConfig(path string) (RegistryConfig, error) {
 		return RegistryConfig{}, fmt.Errorf("%w: %s: queue.ensure needs projects", ErrRegistryConfig, expanded)
 	}
 	return config, nil
+}
+
+// RegistryControlSocket is the socket terminal transfers use. An explicit
+// mount.controlSocket wins; when Eland starts the mount and a storage root is
+// configured, the socket defaults under <storageRoot>/.sassaby. An externally
+// managed mount with no explicit path leaves the feature disabled rather than
+// guessing a socket the mount was not asked to serve.
+func RegistryControlSocket(config RegistryConfig) string {
+	if path := strings.TrimSpace(config.Mount.ControlSocket); path != "" {
+		return filepath.Clean(path)
+	}
+	if config.Mount.Ensure && strings.TrimSpace(config.StorageRoot) != "" {
+		return filepath.Join(config.StorageRoot, ".sassaby", "control.sock")
+	}
+	return ""
+}
+
+// withinPath reports whether child is parent or lies under it.
+func withinPath(parent, child string) bool {
+	parent = filepath.Clean(parent)
+	child = filepath.Clean(child)
+	if parent == child {
+		return true
+	}
+	relative, err := filepath.Rel(parent, child)
+	return err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
 }
 
 // expandHome resolves a leading ~ to the operator's home directory.
