@@ -8,6 +8,7 @@ package eland
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log"
 	"os"
@@ -218,5 +219,97 @@ func TestMonitorReassertsTheQueueWorkerOnEachScan(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("Run() did not return after cancellation")
+	}
+}
+
+func writeProjectBoard(t *testing.T, root string, enabled bool, kind string) {
+	t.Helper()
+	board := filepath.Join(root, ".agents", "board")
+	if err := os.MkdirAll(board, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	boardMap := map[string]any{"version": 1, "enabled": enabled}
+	raw, _ := json.Marshal(boardMap)
+	if err := os.WriteFile(filepath.Join(board, "transition-map.json"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	handlers := []map[string]any{{
+		"kind": kind, "program": ".agents/board/transition-adaptor.py",
+		"ttlSeconds": 120, "maxAttempts": 5,
+	}}
+	raw, _ = json.Marshal(handlers)
+	if err := os.WriteFile(filepath.Join(board, "transition-handlers.json"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(board, "transition-adaptor.py")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestComposeQueueHandlersMergesEnabledProjects(t *testing.T) {
+	root := t.TempDir()
+	base := filepath.Join(root, "base.json")
+	if err := os.WriteFile(base, []byte(`[{"kind":"board-transition-old","program":"/bin/true"}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	project := filepath.Join(root, "oribi")
+	writeProjectBoard(t, project, true, "board-transition-oribi")
+	config := RegistryConfig{
+		StorageRoot: filepath.Join(root, "state"),
+		Queue:       QueueConfig{Ensure: true, Handlers: base},
+		Projects:    []string{project},
+	}
+	composed, err := ComposeQueueHandlers(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(composed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var handlers []map[string]any
+	if err := json.Unmarshal(raw, &handlers); err != nil {
+		t.Fatal(err)
+	}
+	if len(handlers) != 2 {
+		t.Fatalf("handlers = %v, want base and project", handlers)
+	}
+	if handlers[1]["kind"] != "board-transition-oribi" {
+		t.Fatalf("project kind = %v", handlers[1]["kind"])
+	}
+	if program, _ := handlers[1]["program"].(string); !filepath.IsAbs(program) {
+		t.Fatalf("project program was not resolved: %v", program)
+	}
+}
+
+func TestComposeQueueHandlersSkipsDisabledProjects(t *testing.T) {
+	root := t.TempDir()
+	project := filepath.Join(root, "oribi")
+	writeProjectBoard(t, project, false, "board-transition-oribi")
+	_, err := ComposeQueueHandlers(RegistryConfig{
+		StorageRoot: filepath.Join(root, "state"),
+		Projects:    []string{project},
+	})
+	if err == nil {
+		t.Fatal("a configuration with no enabled project handler was accepted")
+	}
+}
+
+func TestComposeQueueHandlersRefusesDuplicateKind(t *testing.T) {
+	root := t.TempDir()
+	project := filepath.Join(root, "oribi")
+	writeProjectBoard(t, project, true, "board-transition-same")
+	base := filepath.Join(root, "base.json")
+	if err := os.WriteFile(base, []byte(`[{"kind":"board-transition-same","program":"/bin/true"}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := ComposeQueueHandlers(RegistryConfig{
+		StorageRoot: filepath.Join(root, "state"),
+		Queue:       QueueConfig{Handlers: base},
+		Projects:    []string{project},
+	})
+	if err == nil || !strings.Contains(err.Error(), "already declared") {
+		t.Fatalf("duplicate kind error = %v", err)
 	}
 }

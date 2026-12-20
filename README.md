@@ -113,6 +113,17 @@ that ticket rather than adding a second active one. An explicit `newAttempt` (or
 settlement row. An issue whose leaf records `completed` or `abandoned` is not
 launchable without that explicit re-open.
 
+### Per-project board handlers
+
+`projects` in the registry configuration lists checkout roots whose
+`.agents/board/` the host may run. When `queue.ensure` is true, Eland composes
+each root's enabled `transition-handlers.json` with the host's `queue.handlers`
+into `<storageRoot>/.build/queue-handlers.json` and starts Nyala with that one
+registry. A project whose `transition-map.json` sets `enabled: false` is skipped;
+duplicate kinds are refused; a relative handler `program` resolves against the
+project root. The project's `enqueue-transition.sh` is the per-route hook; the
+route's frozen announcement selects it.
+
 An entry admitted with `dependsOn` is `waiting-for-dependency` and is not
 started. It carries the dependency reference, the terminal state that wakes it
 (`wakeWhen`, normally `completed`) and `parkedAt`. The scheduler evaluates the

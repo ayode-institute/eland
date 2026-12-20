@@ -90,3 +90,33 @@ func TestEnsureRegistryMountAllowsAPlainDirectoryWhenNotEnsuring(t *testing.T) {
 		t.Fatalf("a plain directory was refused: %v", err)
 	}
 }
+
+func TestLoadRegistryConfigExpandsProjects(t *testing.T) {
+	root := t.TempDir()
+	project := filepath.Join(root, "oribi")
+	if err := os.MkdirAll(project, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "registry.json")
+	body := `{"version":1,"projects":["` + project + `"]}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	config, err := LoadRegistryConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(config.Projects) != 1 || config.Projects[0] != project {
+		t.Fatalf("projects = %v", config.Projects)
+	}
+}
+
+func TestLoadRegistryConfigRefusesRelativeProject(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "registry.json")
+	if err := os.WriteFile(path, []byte(`{"version":1,"projects":["oribi"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadRegistryConfig(path); err == nil {
+		t.Fatal("a relative project root was accepted")
+	}
+}

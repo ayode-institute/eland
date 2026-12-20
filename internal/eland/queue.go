@@ -7,6 +7,8 @@
 package eland
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -22,6 +24,131 @@ import (
 // launch path without inventing a FUSE filesystem. A queue store may sit in a
 // subdirectory of the mount.
 var queueMountCheck = SassabyMountFor
+
+// projectHandler is one handler declaration a project owns under
+// .agents/board/transition-handlers.json.
+type projectHandler struct {
+	Kind        string   `json:"kind"`
+	Program     string   `json:"program"`
+	TTLSeconds  int      `json:"ttlSeconds,omitempty"`
+	MaxAttempts int      `json:"maxAttempts,omitempty"`
+	Env         []string `json:"env,omitempty"`
+}
+
+// ComposeQueueHandlers merges the host's base handler file with the enabled
+// project-owned board handlers into one registry for Nyala. Nyala loads a
+// single JSON array, so this is the host-side composition step; a project file
+// never registers itself.
+func ComposeQueueHandlers(config RegistryConfig) (string, error) {
+	if len(config.Projects) == 0 {
+		return strings.TrimSpace(config.Queue.Handlers), nil
+	}
+	if strings.TrimSpace(config.StorageRoot) == "" {
+		return "", fmt.Errorf("%w: queue projects need storageRoot for the composed handlers file", ErrRegistryConfig)
+	}
+	handlers := make([]map[string]any, 0)
+	seen := map[string]bool{}
+	if base := strings.TrimSpace(config.Queue.Handlers); base != "" {
+		raw, err := os.ReadFile(base)
+		if err != nil {
+			return "", fmt.Errorf("%w: queue.handlers %s: %v", ErrRegistryConfig, base, err)
+		}
+		var declared []map[string]any
+		if err := json.Unmarshal(raw, &declared); err != nil {
+			return "", fmt.Errorf("%w: queue.handlers %s: %v", ErrRegistryConfig, base, err)
+		}
+		for _, handler := range declared {
+			kind, _ := handler["kind"].(string)
+			if strings.TrimSpace(kind) == "" {
+				return "", fmt.Errorf("%w: queue.handlers %s: every handler needs a kind", ErrRegistryConfig, base)
+			}
+			if seen[kind] {
+				return "", fmt.Errorf("%w: queue.handlers %s repeats kind %q", ErrRegistryConfig, base, kind)
+			}
+			seen[kind] = true
+			handlers = append(handlers, handler)
+		}
+	}
+	for _, root := range config.Projects {
+		mapPath := filepath.Join(root, ".agents", "board", "transition-map.json")
+		raw, err := os.ReadFile(mapPath)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return "", fmt.Errorf("%w: %s: %v", ErrRegistryConfig, mapPath, err)
+		}
+		var board struct {
+			Enabled bool `json:"enabled"`
+		}
+		if err := json.Unmarshal(raw, &board); err != nil {
+			return "", fmt.Errorf("%w: %s: %v", ErrRegistryConfig, mapPath, err)
+		}
+		if !board.Enabled {
+			continue
+		}
+		handlersPath := filepath.Join(root, ".agents", "board", "transition-handlers.json")
+		raw, err = os.ReadFile(handlersPath)
+		if err != nil {
+			return "", fmt.Errorf("%w: %s: %v", ErrRegistryConfig, handlersPath, err)
+		}
+		var declared []projectHandler
+		if err := json.Unmarshal(raw, &declared); err != nil {
+			return "", fmt.Errorf("%w: %s: %v", ErrRegistryConfig, handlersPath, err)
+		}
+		if len(declared) == 0 {
+			return "", fmt.Errorf("%w: %s: enabled board declares no handler", ErrRegistryConfig, handlersPath)
+		}
+		for _, handler := range declared {
+			if strings.TrimSpace(handler.Kind) == "" || strings.TrimSpace(handler.Program) == "" {
+				return "", fmt.Errorf("%w: %s: every handler needs kind and program", ErrRegistryConfig, handlersPath)
+			}
+			if seen[handler.Kind] {
+				return "", fmt.Errorf("%w: %s: kind %q is already declared", ErrRegistryConfig, handlersPath, handler.Kind)
+			}
+			program := handler.Program
+			if !filepath.IsAbs(program) {
+				program = filepath.Join(root, program)
+			}
+			info, err := os.Stat(program)
+			if err != nil || !info.Mode().IsRegular() {
+				return "", fmt.Errorf("%w: %s: handler %q program %s is not a regular file", ErrRegistryConfig, handlersPath, handler.Kind, handler.Program)
+			}
+			seen[handler.Kind] = true
+			entry := map[string]any{"kind": handler.Kind, "program": program}
+			if handler.TTLSeconds > 0 {
+				entry["ttlSeconds"] = handler.TTLSeconds
+			}
+			if handler.MaxAttempts > 0 {
+				entry["maxAttempts"] = handler.MaxAttempts
+			}
+			if len(handler.Env) > 0 {
+				entry["env"] = handler.Env
+			}
+			handlers = append(handlers, entry)
+		}
+	}
+	if len(handlers) == 0 {
+		return "", fmt.Errorf("%w: no enabled project declares a board handler", ErrRegistryConfig)
+	}
+	body, err := json.MarshalIndent(handlers, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Join(config.StorageRoot, ".build")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", fmt.Errorf("%w: %v", ErrRegistryConfig, err)
+	}
+	composed := filepath.Join(dir, "queue-handlers.json")
+	pending := composed + ".pending"
+	if err := os.WriteFile(pending, append(body, '\n'), 0o600); err != nil {
+		return "", fmt.Errorf("%w: %v", ErrRegistryConfig, err)
+	}
+	if err := os.Rename(pending, composed); err != nil {
+		return "", fmt.Errorf("%w: %v", ErrRegistryConfig, err)
+	}
+	return composed, nil
+}
 
 // EnsureQueueWorker proves a Nyala worker is draining the queue and, when the
 // configuration asks for it, starts one and waits for it to stay up.
@@ -49,17 +176,24 @@ func EnsureQueueWorker(config RegistryConfig, logger *log.Logger) error {
 		// turn a claim into an overwrite, so this is refused rather than degraded.
 		return fmt.Errorf("%w: queue.storeRoot %s is not on a Sassaby mount", ErrRegistryConfig, storeRoot)
 	}
-	handlers := strings.TrimSpace(queue.Handlers)
-	if handlers == "" {
-		return fmt.Errorf("%w: queue.ensure needs queue.handlers (the declared handlers a worker may run)", ErrRegistryConfig)
-	}
-	if _, err := os.Stat(handlers); err != nil {
-		return fmt.Errorf("%w: queue.handlers %s: %v", ErrRegistryConfig, handlers, err)
-	}
 	pidFile := queuePIDFile(config)
 	if pid, running := workerRunning(pidFile, storeRoot); running {
 		logger.Printf("eland: nyala worker already draining %s (pid %d)", storeRoot, pid)
 		return nil
+	}
+	handlers := strings.TrimSpace(queue.Handlers)
+	if len(config.Projects) > 0 {
+		composed, err := ComposeQueueHandlers(config)
+		if err != nil {
+			return err
+		}
+		handlers = composed
+	}
+	if handlers == "" {
+		return fmt.Errorf("%w: queue.ensure needs queue.handlers or projects (the declared handlers a worker may run)", ErrRegistryConfig)
+	}
+	if _, err := os.Stat(handlers); err != nil {
+		return fmt.Errorf("%w: queue.handlers %s: %v", ErrRegistryConfig, handlers, err)
 	}
 	binary := strings.TrimSpace(queue.Binary)
 	if binary == "" {

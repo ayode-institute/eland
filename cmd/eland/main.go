@@ -88,6 +88,9 @@ func run() int {
 	if registryConfig.RegistryDirectory == "" {
 		registryConfig.RegistryDirectory = *root
 	}
+	if registryConfig.StorageRoot == "" {
+		registryConfig.StorageRoot = *storageRoot
+	}
 	if err := eland.EnsureRegistryMount(registryConfig, log.Default()); err != nil {
 		log.Printf("eland: %v", err)
 		return 2

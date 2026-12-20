@@ -1,0 +1,55 @@
+<!--
+© 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+SPDX-License-Identifier: MIT
+
+Licensed under the MIT License. See LICENSE in the repository root.
+https://ayode.institute
+-->
+
+# This repository
+
+Eland supervises the Klipspringer instances that hold a Sassaby live claim. It
+watches their local state snapshots, wakes a live but stalled instance through
+`klipspringer steer`, and writes every action to the issue leaf as
+`@interventions`. It also owns one recoverable admission queue for route
+launches.
+
+Eland is deliberately small. It does not dispatch work, plan routes, assign
+agents or models, restart or kill processes, scan run directories, or own the
+Nyala deferred-delivery queue.
+
+## Layout
+
+| Path | What lives there |
+|---|---|
+| `cmd/eland` | the command surface and host startup |
+| `internal/eland` | the monitor, registry reader, launch queue, Hartebeest controller and MCP surface |
+| `internal/eland/queue.go` | the recoverable launch queue and its persisted rows |
+| `internal/eland/monitor.go` | liveness and supervision decisions |
+| `internal/eland/hartebeest.go` | Hartebeest run, resume, stop and adoption |
+| `bin/` | built binaries (ignored) |
+
+## Commands
+
+| Command | What it proves |
+|---|---|
+| `make check` | `gofmt`, `go vet ./...`, the test suite and the build |
+| `make test` | the test suite alone |
+| `make build` | the binary builds at `bin/eland` |
+| `make fmt` | the Go source is formatted |
+
+## Environment
+
+Go 1.27. Tests use no network, no paid inference and no credentials. A test that
+needs a registry or a mount constructs a temporary fixture.
+
+## Invariants
+
+- The registry is the only source of a live claim; Eland never guesses an
+  instance is alive from a process tree or a run-directory scan.
+- A decision names the row it came from; absence is reported, never read as a
+  zero.
+- Eland takes no action it did not record as an `@interventions` row.
+- Eland does not dispatch work, plan routes, assign agents or models, or own the
+  Nyala deferred-delivery queue.
+- A refusal is a first-class result: name the input that was refused.

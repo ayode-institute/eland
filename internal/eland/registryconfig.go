@@ -28,6 +28,10 @@ type RegistryConfig struct {
 	// StorageRoot is where host state that is not a document lives: the worker's
 	// pid file and log, which cannot sit inside the document store.
 	StorageRoot string `json:"storageRoot,omitempty"`
+	// Projects are checkout roots whose .agents/board/transition-handlers.json
+	// the queue worker may run. Empty keeps queue.handlers as the only registry.
+	// A project's board is composed only when its map sets enabled: true.
+	Projects []string `json:"projects,omitempty"`
 }
 
 // QueueConfig declares the Nyala worker Eland ensures. Ensure is opt-in, and it
@@ -150,8 +154,26 @@ func LoadRegistryConfig(path string) (RegistryConfig, error) {
 			return RegistryConfig{}, fmt.Errorf("%w: %s: %s must be an absolute path", ErrRegistryConfig, expanded, name)
 		}
 	}
-	if config.Queue.Ensure && strings.TrimSpace(config.Queue.Handlers) == "" {
-		return RegistryConfig{}, fmt.Errorf("%w: %s: queue.ensure needs queue.handlers", ErrRegistryConfig, expanded)
+	for i, project := range config.Projects {
+		trimmed := strings.TrimSpace(project)
+		if trimmed == "" {
+			return RegistryConfig{}, fmt.Errorf("%w: %s: projects[%d] is empty", ErrRegistryConfig, expanded, i)
+		}
+		resolved, err := expandHome(trimmed)
+		if err != nil {
+			return RegistryConfig{}, err
+		}
+		if !filepath.IsAbs(resolved) {
+			return RegistryConfig{}, fmt.Errorf("%w: %s: projects[%d] must be an absolute path", ErrRegistryConfig, expanded, i)
+		}
+		info, err := os.Stat(resolved)
+		if err != nil || !info.IsDir() {
+			return RegistryConfig{}, fmt.Errorf("%w: %s: projects[%d] %s is not a readable directory", ErrRegistryConfig, expanded, i, resolved)
+		}
+		config.Projects[i] = filepath.Clean(resolved)
+	}
+	if config.Queue.Ensure && strings.TrimSpace(config.Queue.Handlers) == "" && len(config.Projects) == 0 {
+		return RegistryConfig{}, fmt.Errorf("%w: %s: queue.ensure needs queue.handlers or projects", ErrRegistryConfig, expanded)
 	}
 	return config, nil
 }
