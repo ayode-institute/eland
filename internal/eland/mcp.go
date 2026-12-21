@@ -331,6 +331,33 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 			summary = "already queued; " + summary
 		}
 		return toolResult(summary, entry), nil
+	case "answer_queue_entry":
+		var arguments struct {
+			Ticket        uint64 `json:"ticket"`
+			Decision      string `json:"decision"`
+			Answer        string `json:"answer"`
+			Outcome       string `json:"outcome"`
+			AuthorizedBy  string `json:"authorized_by"`
+			Reason        string `json:"reason"`
+			DecidedAt     string `json:"decided_at"`
+			CorrelationID string `json:"correlation_id"`
+		}
+		if err := decodeStrict(call.Arguments, &arguments); err != nil {
+			return mcpToolResult{}, err
+		}
+		if server.launchQueue == nil {
+			return toolResultError("launch queue is disabled"), nil
+		}
+		entry, err := server.launchQueue.AnswerQueueEntry(arguments.Ticket, AnswerRequest{
+			Decision: arguments.Decision, Answer: arguments.Answer,
+			Outcome: arguments.Outcome, AuthorizedBy: arguments.AuthorizedBy,
+			Reason: arguments.Reason, DecidedAt: arguments.DecidedAt,
+			CorrelationID: arguments.CorrelationID,
+		})
+		if err != nil {
+			return toolResultError("answer failed: " + err.Error()), nil
+		}
+		return toolResult(renderLaunchEntry(entry), entry), nil
 	case "cancel_queue_entry":
 		var arguments struct {
 			Ticket uint64 `json:"ticket"`
@@ -570,6 +597,25 @@ func mcpTools() []mcpTool {
 			},
 		},
 		{
+			Name:        "answer_queue_entry",
+			Description: "Answer a suspended ticket from a human escalation. Only a suspended ticket with no live process can be answered. The tool reads the versioned escalation at suspension.decisionRef, takes the question and correlationId from it, writes the decision Hartebeest accepts, and requeues the ticket with that decision file. A correlationId that differs from the escalation is refused. Use answer for a question, revise for a revision, repair for a failure repair, and disposition for an authorized non-delivery outcome.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"ticket":         map[string]any{"type": "integer", "description": "Suspended queue ticket to answer"},
+					"decision":       map[string]any{"type": "string", "enum": []string{"answer", "revise", "repair", "disposition"}, "description": "What the human decided"},
+					"answer":         map[string]any{"type": "string", "description": "The answer for answer or revise"},
+					"outcome":        map[string]any{"type": "string", "enum": nonDeliveryOutcomes(), "description": "Non-delivery terminal outcome for disposition"},
+					"authorized_by":  map[string]any{"type": "string", "description": "Authorized actor for disposition: human:<identity> or policy:<name>"},
+					"reason":         map[string]any{"type": "string", "description": "Reason for repair or disposition"},
+					"decided_at":     map[string]any{"type": "string", "description": "RFC3339 decision instant; defaults to now"},
+					"correlation_id": map[string]any{"type": "string", "description": "Optional correlation confirmation; a value that differs from the escalation is refused"},
+				},
+				"required":             []string{"ticket", "decision"},
+				"additionalProperties": false,
+			},
+		},
+		{
 			Name:        "cancel_queue_entry",
 			Description: "Make one queue entry terminal with outcome=cancelled and an authorized decision. A running process must be stopped first; cancellation never kills Hartebeest. The terminal carries authorizedBy, reason and decidedAt; a ticket cancelled before a route exists records state=closed, stateKind=terminal.",
 			InputSchema: map[string]any{
@@ -623,6 +669,15 @@ func dependencyWakeValues() []string {
 	return []string{
 		WakeWhenTerminal, OutcomeDelivered, OutcomeSuperseded, OutcomeWithdrawn,
 		OutcomeDuplicate, OutcomeNotReproducible, OutcomeRejected, OutcomeCancelled,
+	}
+}
+
+// nonDeliveryOutcomes enumerates the terminal outcomes a disposition may
+// record. Delivered is not a disposition: it is the goal achieved.
+func nonDeliveryOutcomes() []string {
+	return []string{
+		OutcomeSuperseded, OutcomeWithdrawn, OutcomeDuplicate,
+		OutcomeNotReproducible, OutcomeRejected, OutcomeCancelled,
 	}
 }
 

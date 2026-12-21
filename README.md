@@ -337,6 +337,18 @@ suspended ticket in place, and the scheduler passes it to `hartebeest resume
 --decision-file`; a direct `start_instance` for a run passes it straight through.
 The queue row keeps the decision reference so a restart does not lose it.
 
+A question suspension is answered through `answer_queue_entry`, not by hand. The
+tool reads the versioned `escalation.json` at the suspension's `decisionRef`,
+takes the question and `correlationId` from that record, writes the decision
+Hartebeest accepts under the issue's `decisions/` directory, and requeues the
+ticket with that file. The record is written atomically and the ticket row keeps
+its path. A supplied correlation that differs from the escalation is refused, as
+is an answer to a lease, dependency, completion or failure suspension; only a
+human decision (`question`, or a `decision` that names an escalation) is
+answerable. `answer` and `revise` need the answer, `repair` needs a reason, and
+`disposition` needs a non-delivery outcome plus `authorized_by`, `reason` and
+`decided_at`.
+
 ```sh
 eland --launch-queue \
   --lease-store-root "$HOME/sassaby/registry/fleet" \
@@ -490,6 +502,7 @@ and storage root.
 | `enqueue_run` | `run`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation`, `dependsOn`, `wakeWhen`, `decision_file`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Enqueues a run resume, or resumes a suspended ticket in place with `decision_file`; a duplicate unfinished request for the issue returns the existing ticket, and an explicit new attempt supersedes it |
 | `enqueue_route` | `route`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation`, `dependsOn`, `wakeWhen`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Enqueues a new accepted route; a duplicate unfinished request for the issue returns the existing ticket, and an explicit new attempt supersedes it |
 | `enqueue_issue` | `issue`, `prompt_file`, `cwd`, `config`, `machine`, `state_root`; optional `context_file`, `surface_manifest`, `provider_id`, `report`, `max_duration`, `priority`, `log_path`, `operation`, `dependsOn`, `wakeWhen`, `newAttempt`, `reopen` | Admits one issue for route authoring; on an accepted route it creates the route ticket for the same issue, and on a refusal it suspends the authoring ticket with `reason: decision` |
+| `answer_queue_entry` | `ticket`, `decision` (`answer`, `revise`, `repair`, `disposition`); optional `answer`, `outcome`, `authorized_by`, `reason`, `decided_at`, `correlation_id` | Answers a suspended human escalation: reads `escalation.json` at `decisionRef`, binds the question and correlation, writes the decision Hartebeest accepts, and requeues the ticket with that decision file |
 | `cancel_queue_entry` | `ticket`, `actor`, `reason` | Makes one entry terminal with `outcome: cancelled` and an authorized decision; a live Hartebeest process must be stopped first |
 | `stop_instances` | `live_keys`, `instances`, or `all`; optional `force` | Asks Hartebeest to stop the step, then reports whether the route's lease was released |
 | `stop_runs` | `runs` or `all`; optional `force` | Stops Hartebeest runs by SIGINT, then reports whether the lease was released |
