@@ -45,7 +45,8 @@ action log:
                               ├── @session       identity, readyFile and optional storage refs
                               ├── @liveness      legacy liveness rows (old leaves only)
                               ├── @supervision   legacy process rows (old leaves only)
-                              └── @interventions Eland's action log
+                              ├── @interventions Eland's action log
+                              └── @attempts      Eland's current-attempt projection
 ```
 
 For each entry in `_live`, Eland:
@@ -172,6 +173,54 @@ that ticket rather than adding a second active one. An explicit `newAttempt` (or
 `reopen`) supersedes the active ticket in the same transition, appending the
 settlement row. An issue whose leaf records `completed` or `abandoned` is not
 launchable without that explicit re-open.
+
+### The current-attempt projection
+
+The admission log answers "what is the queue doing?" across every issue. A
+reader that holds one issue's leaf — Oribi, or `oribi show` — also needs to know
+which ticket is that issue's *current attempt*, and that is a different question
+from "what was the last step the issue completed". Eland publishes the answer as
+an append-only projection on the leaf:
+
+```text
+<sassaby-root>/<project>/<dd>/<dd>/<dd>/<dd>/<project>-<8 digits>/@attempts
+```
+
+Each row is a full snapshot of the issue's current attempt, and the newest row
+wins:
+
+```json
+{
+  "version": 1,
+  "issue": "ayode-institute/example-repository#42",
+  "ticket": 1843,
+  "kind": "author",
+  "state": "active",
+  "phase": "running",
+  "requestedAt": "2026-12-21T00:00:00Z",
+  "ts": "2026-12-21T00:02:31Z"
+}
+```
+
+Eland writes a row on enqueue and on every transition of the current ticket:
+claim, start, lease wait, dependency wait, needs-human, failure, completion,
+cancellation, and the acceptance that turns an authoring ticket into a route
+ticket. A transition that does not change the ticket, kind, state or phase
+writes nothing. When an explicit new attempt supersedes an old ticket, the new
+ticket is the projection from that moment; the superseded ticket's row remains as
+history. A covered issue writes the projection on its umbrella's leaf, because
+that is the leaf a reader follows `@pointer` to.
+
+The projection is deliberately separate from the leaf's `@state` history: a
+reader uses `@attempts` for the current attempt and `@state` for the last
+completed step, so a new ticket is never masked by the previous attempt's
+terminal record. It is a convenience for readers, not the durable queue:
+`_index/@pendingLeases` remains the recoverable admission log, a failed
+projection write is logged, and the next transition retries it. A restart
+re-projects every recovered ticket on its first pass. A registry that is not a
+Sassaby mount has no append selector, so the projection is disabled there rather
+than writing a literal `@attempts[_count]` file nothing would read; Eland says so
+in its log.
 
 ### Per-project board handlers
 
