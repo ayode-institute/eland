@@ -231,12 +231,13 @@ spans. `merge:development` is never reserved by admission. Kudu
 remains authoritative and the queue is advisory: a client outside Eland can take
 a resource after the check, and Hartebeest's lease-pending retry is the backstop.
 
-An explicit new attempt supersedes the issue's active tickets. A Hartebeest
-process that belonged to the superseded attempt shares the run directory but
-started before the new ticket was requested, so it cannot settle that ticket:
-the scheduler launches the new attempt rather than reading the prior exit as its
-result. A recovered ticket still settles against its own exit, which started
-after the ticket was requested.
+An explicit new attempt admitted under a new request key supersedes the issue's
+active tickets. A Hartebeest process that belonged to the superseded attempt
+shares the run directory but started before the new ticket was requested, so it
+is neither adopted as that ticket's run nor read as its result: the scheduler
+launches the new attempt. A recovered ticket still adopts or settles against its
+own run; an adopted run carries no start time, and a missing fact never excludes
+it.
 
 ```sh
 eland --launch-queue \

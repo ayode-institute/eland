@@ -306,6 +306,65 @@ func TestSchedulerDoesNotSettleANewAuthorAttemptAgainstAPriorExit(t *testing.T) 
 	}
 }
 
+func TestSchedulerDoesNotAdoptAPredecessorRunThatStartedBeforeTheTicket(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	cwd, prompt, config, machine, stateRoot := authorFixture(t)
+	entry := authorEntry(t, queue, cwd, prompt, config, machine, stateRoot, "owner/project#6")
+
+	// A predecessor is still live under the same run directory. It started
+	// before this ticket was requested, so it is not this ticket's run.
+	starter := &fakeLaunchStarter{
+		running: []HartebeestRun{{
+			Run: cwd, Mode: "plan", PID: 4242, Status: "running",
+			LogPath:   filepath.Join(cwd, ".eland-plan.log"),
+			StartedAt: now().Add(-time.Minute).UTC().Format(time.RFC3339Nano),
+		}},
+		result: HartebeestResult{Mode: "plan", Run: cwd, LogPath: entry.LogPath},
+	}
+	scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, starter, now, 3, time.Second, time.Second)
+	if err := scheduler.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	calls := starter.called()
+	if len(calls) != 1 || calls[0].Plan == nil {
+		t.Fatalf("starter calls = %+v, want the new attempt launched", calls)
+	}
+	started := queue.entries[entry.Ticket]
+	if started.State != LaunchActive || started.Phase != "running" || started.PID == 4242 {
+		t.Fatalf("authoring ticket after reconcile = %+v, want its own run", started)
+	}
+}
+
+func TestSchedulerAdoptsARecoveredRunWithNoStartTime(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	cwd, prompt, config, machine, stateRoot := authorFixture(t)
+	entry := authorEntry(t, queue, cwd, prompt, config, machine, stateRoot, "owner/project#7")
+
+	// An adopted run carries no start time. A missing fact never excludes it,
+	// so the recovery path still adopts the exact run the controller manages.
+	starter := &fakeLaunchStarter{
+		running: []HartebeestRun{{
+			Run: cwd, Mode: "plan", PID: 4242, Status: "running",
+			LogPath: entry.LogPath,
+		}},
+	}
+	scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, starter, now, 3, time.Second, time.Second)
+	if err := scheduler.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if calls := starter.called(); len(calls) != 0 {
+		t.Fatalf("starter calls = %+v, want the managed run adopted", calls)
+	}
+	adopted := queue.entries[entry.Ticket]
+	if adopted.PID != 4242 || adopted.State != LaunchActive || adopted.Phase != "running" {
+		t.Fatalf("authoring ticket after recovery = %+v", adopted)
+	}
+}
+
 func TestSchedulerSettlesARecoveredAuthorAttemptAgainstItsOwnExit(t *testing.T) {
 	storage := t.TempDir()
 	_, now := launchClock(t)

@@ -2148,7 +2148,7 @@ func (s *LaunchScheduler) Reconcile(ctx context.Context) error {
 			if runDir == "" {
 				runDir = launchRunDir(entry.Kind, entry.Path)
 			}
-			if run, ok := running[runDir]; ok {
+			if run, ok := running[runDir]; ok && settlesTicket(run, entry) {
 				s.queue.MarkStarted(entry.Ticket, HartebeestResult{
 					PID: run.PID, Run: run.Run, Route: run.Route,
 					LogPath: run.LogPath, StartedAt: run.StartedAt,
