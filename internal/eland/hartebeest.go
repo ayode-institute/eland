@@ -22,11 +22,16 @@ import (
 )
 
 // HartebeestStart selects a Hartebeest run to launch. Exactly one of Run
-// (resume an existing route) and Route (start a new run) is required.
+// (resume an existing route), Route (start a new run) and Plan (author a route
+// for an issue) is required.
 type HartebeestStart struct {
-	Run     string `json:"run,omitempty"`
-	Route   string `json:"route,omitempty"`
-	LogPath string `json:"log_path,omitempty"`
+	Run         string         `json:"run,omitempty"`
+	Route       string         `json:"route,omitempty"`
+	Plan        *AuthorRequest `json:"plan,omitempty"`
+	LogPath     string         `json:"log_path,omitempty"`
+	ProviderID  string         `json:"provider_id,omitempty"`
+	Report      string         `json:"report,omitempty"`
+	MaxDuration string         `json:"max_duration,omitempty"`
 }
 
 // HartebeestResult is the successful start response.
@@ -110,6 +115,7 @@ type HartebeestController struct {
 	stopTimeout  time.Duration
 	logger       *log.Logger
 	storageRoot  string
+	registryRoot string
 	leases       LeaseInspector
 	mu           sync.Mutex
 	runs         map[string]*managedHartebeest
@@ -135,18 +141,39 @@ func (c *HartebeestController) SetLeaseInspector(storageRoot string, inspector L
 	c.leases = inspector
 }
 
+// SetRegistryRoot names the Sassaby registry Eland derives issue leaves from
+// and passes to Hartebeest's route author.
+func (c *HartebeestController) SetRegistryRoot(root string) {
+	c.registryRoot = root
+}
+
 // Start launches one Hartebeest run and returns after the short startup grace.
 // The process is not tied to the MCP request and survives an Eland exit.
 func (c *HartebeestController) Start(ctx context.Context, request HartebeestStart) (HartebeestResult, error) {
 	hasRun := strings.TrimSpace(request.Run) != ""
 	hasRoute := strings.TrimSpace(request.Route) != ""
-	if hasRun == hasRoute {
-		return HartebeestResult{}, fmt.Errorf("start_instance takes exactly one of run or route")
+	hasPlan := request.Plan != nil
+	if hasRun && hasRoute || hasRun && hasPlan || hasRoute && hasPlan || !hasRun && !hasRoute && !hasPlan {
+		return HartebeestResult{}, fmt.Errorf("start_instance takes exactly one of run, route or plan")
 	}
 	mode := "run"
 	target := ""
 	runDir := ""
-	if hasRun {
+	issue, leaf := "", ""
+	var args []string
+	switch {
+	case hasPlan:
+		mode = "plan"
+		planArgs, err := c.planArgs(request.Plan)
+		if err != nil {
+			return HartebeestResult{}, err
+		}
+		target = request.Plan.Cwd
+		runDir = target
+		issue = request.Plan.Issue
+		leaf = derivedRegistryLeaf(c.registryRoot, issue)
+		args = planArgs
+	case hasRun:
 		mode = "resume"
 		cleanRun, err := cleanAbsolute(request.Run, "run")
 		if err != nil {
@@ -158,7 +185,7 @@ func (c *HartebeestController) Start(ctx context.Context, request HartebeestStar
 		}
 		runDir = cleanRun
 		target = cleanRun
-	} else {
+	case hasRoute:
 		route, err := cleanAbsolute(request.Route, "route")
 		if err != nil {
 			return HartebeestResult{}, err
@@ -170,11 +197,17 @@ func (c *HartebeestController) Start(ctx context.Context, request HartebeestStar
 		target = route
 		runDir = filepath.Dir(route)
 	}
+	if !hasPlan {
+		issue, leaf = readHartebeestLeaf(runDir)
+	}
 	logPath := request.LogPath
 	if logPath == "" {
-		if hasRun {
+		switch {
+		case hasPlan:
+			logPath = filepath.Join(runDir, ".eland-plan.log")
+		case hasRun:
 			logPath = filepath.Join(runDir, "eland-hartebeest.log")
-		} else {
+		default:
 			logPath = target + ".eland.log"
 		}
 	}
@@ -196,18 +229,31 @@ func (c *HartebeestController) Start(ctx context.Context, request HartebeestStar
 	if err != nil {
 		return HartebeestResult{}, fmt.Errorf("open log %q: %w", logPath, err)
 	}
-	args := []string{mode}
-	if hasRun {
-		args = append(args, "--run", runDir)
-	} else {
-		args = append(args, "--route", target)
+	if !hasPlan {
+		args = []string{mode}
+		if hasRun {
+			args = append(args, "--run", runDir)
+		} else {
+			args = append(args, "--route", target)
+		}
+		args = append(args, "--accept", "evidence")
+		if strings.TrimSpace(c.klipspringer) != "" {
+			args = append(args, "--klipspringer", c.klipspringer)
+		}
+		if strings.TrimSpace(request.ProviderID) != "" {
+			args = append(args, "--provider-id", request.ProviderID)
+		}
+		if strings.TrimSpace(request.Report) != "" {
+			args = append(args, "--report", request.Report)
+		}
+		if strings.TrimSpace(request.MaxDuration) != "" {
+			args = append(args, "--max-duration", request.MaxDuration)
+		}
 	}
-	args = append(args, "--accept", "evidence")
-	if strings.TrimSpace(c.klipspringer) != "" {
-		args = append(args, "--klipspringer", c.klipspringer)
-	}
-	issue, leaf := readHartebeestLeaf(runDir)
 	command := exec.Command(c.binary, args...)
+	if hasPlan {
+		command.Dir = request.Plan.Cwd
+	}
 	command.Stdout = logFile
 	command.Stderr = logFile
 	if err := command.Start(); err != nil {
@@ -218,7 +264,7 @@ func (c *HartebeestController) Start(ctx context.Context, request HartebeestStar
 
 	managed := &managedHartebeest{
 		key: target, mode: mode, run: runDir, route: func() string {
-			if hasRun {
+			if hasRun || hasPlan {
 				return ""
 			}
 			return target
@@ -233,6 +279,14 @@ func (c *HartebeestController) Start(ctx context.Context, request HartebeestStar
 
 	select {
 	case <-managed.done:
+		if mode == "plan" {
+			// A refusal or a usage exit is a plan result, not a failed launch:
+			// the scheduler reads the log and settles the ticket from it.
+			return HartebeestResult{
+				PID: managed.pid, Mode: mode, Run: target, LogPath: logPath,
+				StartedAt: formatInstant(managed.startedAt), Issue: issue, Leaf: leaf,
+			}, nil
+		}
 		reason := c.exitReason(managed, "Hartebeest exited during startup")
 		c.failed(managed, reason)
 		return HartebeestResult{}, fmt.Errorf("%s", reason)
@@ -260,22 +314,210 @@ func (c *HartebeestController) Start(ctx context.Context, request HartebeestStar
 		}
 	}
 	// Hartebeest starts a Klipspringer step; refresh the _live view shortly.
-	go func() {
-		timer := time.NewTimer(2 * time.Second)
-		defer timer.Stop()
-		select {
-		case <-timer.C:
-			if err := c.monitor.Scan(context.Background()); err != nil {
-				c.logger.Printf("eland: post-Hartebeest-start scan: %v", err)
+	if c.monitor != nil {
+		go func() {
+			timer := time.NewTimer(2 * time.Second)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+				if err := c.monitor.Scan(context.Background()); err != nil {
+					c.logger.Printf("eland: post-Hartebeest-start scan: %v", err)
+				}
+			case <-managed.done:
 			}
-		case <-managed.done:
-		}
-	}()
+		}()
+	}
 	return HartebeestResult{
 		PID: managed.pid, Mode: mode, Run: managed.run, Route: managed.route,
 		LogPath: managed.logPath, StartedAt: formatInstant(managed.startedAt),
 		Issue: managed.issue, Leaf: managed.leaf,
 	}, nil
+}
+
+// planArgs validates one authoring request and builds the Hartebeest plan
+// invocation. Relative config, machine and optional input paths resolve against
+// the authoring working directory; the recorded path is stored as given.
+func (c *HartebeestController) planArgs(plan *AuthorRequest) ([]string, error) {
+	if plan == nil {
+		return nil, fmt.Errorf("plan request is required")
+	}
+	if strings.TrimSpace(c.registryRoot) == "" {
+		return nil, fmt.Errorf("route authoring needs a Sassaby registry root")
+	}
+	if strings.TrimSpace(c.storageRoot) == "" {
+		return nil, fmt.Errorf("route authoring needs a storage root")
+	}
+	cwd, err := cleanAbsolute(plan.Cwd, "authoring working directory")
+	if err != nil {
+		return nil, err
+	}
+	if info, err := os.Stat(cwd); err != nil || !info.IsDir() {
+		return nil, fmt.Errorf("authoring working directory %q is not a directory", cwd)
+	}
+	issue := strings.TrimSpace(plan.Issue)
+	if issue == "" {
+		return nil, fmt.Errorf("route authoring needs an issue")
+	}
+	config, err := planInput(plan.Config, cwd, "config", true)
+	if err != nil {
+		return nil, err
+	}
+	machine, err := planInput(plan.Machine, cwd, "machine", true)
+	if err != nil {
+		return nil, err
+	}
+	promptPath, err := planInput(plan.PromptFile, cwd, "prompt file", true)
+	if err != nil {
+		return nil, err
+	}
+	prompt, err := os.ReadFile(promptPath)
+	if err != nil {
+		return nil, fmt.Errorf("read authoring prompt %q: %w", promptPath, err)
+	}
+	if len(prompt) > 2<<20 {
+		return nil, fmt.Errorf("authoring prompt exceeds 2 MiB")
+	}
+	stateRoot, err := cleanAbsolute(plan.StateRoot, "state root")
+	if err != nil {
+		return nil, err
+	}
+	args := []string{
+		"plan", "--config", config, "--machine", machine,
+		"--cwd", cwd, "--state-root", stateRoot,
+		"--sassaby-root", c.registryRoot, "--storage-root", c.storageRoot,
+		"--planning-issue", issue, "--prompt", string(prompt),
+	}
+	if strings.TrimSpace(c.registryRoot) != "" {
+		args = append(args, "--registry-root", c.registryRoot)
+	}
+	for _, optional := range []struct {
+		value string
+		flag  string
+	}{
+		{plan.ContextFile, "--context"},
+		{plan.SurfaceManifest, "--surface-manifest"},
+	} {
+		if strings.TrimSpace(optional.value) == "" {
+			continue
+		}
+		path, err := planInput(optional.value, cwd, optional.flag, false)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, optional.flag, path)
+	}
+	provider := strings.TrimSpace(plan.ProviderID)
+	if provider != "" && provider != "blesbok" && provider != "modelrouter" {
+		return nil, fmt.Errorf("provider %q must be blesbok or modelrouter", provider)
+	}
+	if provider != "" {
+		args = append(args, "--provider-id", provider)
+	}
+	if strings.TrimSpace(plan.Report) != "" {
+		report, err := planInput(plan.Report, cwd, "model-validation report", false)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, "--report", report)
+	}
+	if strings.TrimSpace(plan.MaxDuration) != "" {
+		if _, err := time.ParseDuration(plan.MaxDuration); err != nil {
+			return nil, fmt.Errorf("max duration %q: %w", plan.MaxDuration, err)
+		}
+		args = append(args, "--max-duration", plan.MaxDuration)
+	}
+	if strings.TrimSpace(c.klipspringer) != "" {
+		args = append(args, "--klipspringer", c.klipspringer)
+	}
+	return args, nil
+}
+
+func planInput(value, cwd, name string, required bool) (string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		if required {
+			return "", fmt.Errorf("route authoring needs a %s", name)
+		}
+		return "", nil
+	}
+	path := value
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(cwd, path)
+	}
+	path = filepath.Clean(path)
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%s %q is not a regular file", name, path)
+	}
+	return path, nil
+}
+
+// planOutcome is what Hartebeest's plan command recorded on its log.
+type planOutcome struct {
+	RunDir  string
+	Route   string
+	Refusal string
+	Reason  string
+}
+
+// readPlanOutcome reads the plan command's own log. The acceptance or refusal
+// line is the authority, not the process exit code: a refusal exits non-zero and
+// is still a first-class plan result.
+func readPlanOutcome(logPath string) (planOutcome, error) {
+	if strings.TrimSpace(logPath) == "" {
+		return planOutcome{}, fmt.Errorf("no plan log path")
+	}
+	body, err := os.ReadFile(logPath)
+	if err != nil {
+		return planOutcome{}, err
+	}
+	if len(body) > 1<<20 {
+		body = body[:1<<20]
+	}
+	var outcome planOutcome
+	for _, raw := range strings.Split(string(body), "\n") {
+		line := strings.TrimSpace(raw)
+		switch {
+		case strings.HasPrefix(line, "run "):
+			outcome.RunDir = strings.TrimSpace(strings.TrimPrefix(line, "run "))
+		case strings.HasPrefix(line, "route accepted "):
+			outcome.Route = strings.TrimSpace(strings.TrimPrefix(line, "route accepted "))
+		case strings.HasPrefix(line, "route refused "):
+			outcome.Refusal = strings.TrimSpace(strings.TrimPrefix(line, "route refused "))
+		case strings.HasPrefix(line, "reason "):
+			outcome.Reason = strings.TrimSpace(strings.TrimPrefix(line, "reason "))
+		}
+	}
+	return outcome, nil
+}
+
+func planLogTail(logPath string) string {
+	tail := strings.TrimSpace(readTail(logPath, logTailBytes))
+	if tail == "" {
+		return "no plan log output"
+	}
+	return tail
+}
+
+// derivedRegistryLeaf names the Sassaby leaf for an issue in the fleet layout:
+// the eight-digit issue number is split into four two-digit shards and the leaf
+// is <project>-<eight digits>.
+func derivedRegistryLeaf(registryRoot, issue string) string {
+	registryRoot = strings.TrimSpace(registryRoot)
+	if registryRoot == "" {
+		return ""
+	}
+	project, number, ok := splitIssueRef(issue)
+	if !ok {
+		return ""
+	}
+	value, err := strconv.Atoi(number)
+	if err != nil || value < 0 {
+		return ""
+	}
+	padded := fmt.Sprintf("%08d", value)
+	leaf := project + "-" + padded
+	return filepath.Join(registryRoot, project, padded[0:2], padded[2:4], padded[4:6], padded[6:8], leaf)
 }
 
 // State lists the managed Hartebeest runs and their latest journal position.
@@ -303,7 +545,10 @@ func (c *HartebeestController) summary(managed *managedHartebeest) HartebeestRun
 	if !managed.startedAt.IsZero() {
 		startedAt = formatInstant(managed.startedAt)
 	}
-	state, step, agent, outcome := latestHartebeestState(managed.run)
+	state, step, agent, outcome := "", "", "", ""
+	if managed.mode != "plan" {
+		state, step, agent, outcome = latestHartebeestState(managed.run)
+	}
 	return HartebeestRun{
 		Run: managed.run, Route: managed.route, Mode: managed.mode,
 		PID: managed.pid, LogPath: managed.logPath, StartedAt: startedAt,
@@ -340,8 +585,21 @@ func (c *HartebeestController) Adopt() ([]HartebeestRun, error) {
 		if err != nil || !info.IsDir() {
 			continue
 		}
-		issue, leaf := readHartebeestLeaf(runDir)
-		if leaf == "" || !pathUnder(c.monitor.cfg.Root, leaf) {
+		issue, leaf := "", ""
+		if mode == "plan" {
+			planRoot := flagValue(args, "--registry-root")
+			if planRoot == "" {
+				planRoot = flagValue(args, "--sassaby-root")
+			}
+			if planRoot == "" || !pathUnder(c.registryRoot, planRoot) {
+				continue
+			}
+			issue = flagValue(args, "--planning-issue")
+			leaf = derivedRegistryLeaf(planRoot, issue)
+		} else {
+			issue, leaf = readHartebeestLeaf(runDir)
+		}
+		if leaf == "" || c.monitor == nil || !pathUnder(c.monitor.cfg.Root, leaf) {
 			continue
 		}
 		managed := &managedHartebeest{
@@ -585,7 +843,7 @@ func hartebeestInvocation(args []string) (mode string, rest []string, ok bool) {
 		return "", nil, false
 	}
 	for index := binaryIndex + 1; index < len(args); index++ {
-		if args[index] == "run" || args[index] == "resume" {
+		if args[index] == "run" || args[index] == "resume" || args[index] == "plan" {
 			return args[index], args[index+1:], true
 		}
 	}
@@ -596,6 +854,10 @@ func hartebeestTarget(args []string, pid int) (mode, runDir, route string) {
 	mode, rest, ok := hartebeestInvocation(args)
 	if !ok {
 		return "", "", ""
+	}
+	if mode == "plan" {
+		runDir = flagValue(rest, "--cwd")
+		return mode, runDir, ""
 	}
 	runDir = flagValue(rest, "--run")
 	route = flagValue(rest, "--route")

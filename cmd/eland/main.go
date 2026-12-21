@@ -150,6 +150,7 @@ func run() int {
 	hartebeestController := eland.NewHartebeestController(monitor, eland.SassabyRegistry{},
 		*hartebeest, *klipspringer, host, cfg.Run, *startGrace, *stopTimeout, log.Default())
 	hartebeestController.SetLeaseInspector(*storageRoot, leaseInspector)
+	hartebeestController.SetRegistryRoot(*root)
 	if adopted, adoptErr := hartebeestController.Adopt(); adoptErr != nil {
 		log.Printf("eland: adopt Hartebeest runs: %v", adoptErr)
 	} else if len(adopted) > 0 {

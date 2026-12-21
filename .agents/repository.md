@@ -11,12 +11,13 @@ https://ayode.institute
 Eland supervises the Klipspringer instances that hold a Sassaby live claim. It
 watches their local state snapshots, wakes a live but stalled instance through
 `klipspringer steer`, and writes every action to the issue leaf as
-`@interventions`. It also owns one recoverable admission queue for route
-launches.
+`@interventions`. It also owns one recoverable admission queue for issue
+authoring and route launches.
 
-Eland is deliberately small. It does not dispatch work, plan routes, assign
-agents or models, restart or kill processes, scan run directories, or own the
-Nyala deferred-delivery queue.
+Eland is deliberately small. It does not author routes itself, dispatch work,
+assign agents or models, restart or kill processes, scan run directories, or own
+the Nyala deferred-delivery queue. An authoring ticket starts Hartebeest's route
+author; the accepted route continues as a run ticket under the same issue.
 
 ## Layout
 
@@ -26,7 +27,7 @@ Nyala deferred-delivery queue.
 | `internal/eland` | the monitor, registry reader, launch queue, Hartebeest controller and MCP surface |
 | `internal/eland/queue.go` | the recoverable launch queue and its persisted rows |
 | `internal/eland/monitor.go` | liveness and supervision decisions |
-| `internal/eland/hartebeest.go` | Hartebeest run, resume, stop and adoption |
+| `internal/eland/hartebeest.go` | Hartebeest plan, run, resume, stop and adoption |
 | `bin/` | built binaries (ignored) |
 
 ## Commands
@@ -50,6 +51,7 @@ needs a registry or a mount constructs a temporary fixture.
 - A decision names the row it came from; absence is reported, never read as a
   zero.
 - Eland takes no action it did not record as an `@interventions` row.
-- Eland does not dispatch work, plan routes, assign agents or models, or own the
-  Nyala deferred-delivery queue.
+- Eland does not author routes itself, dispatch work, assign agents or models,
+  or own the Nyala deferred-delivery queue. An authoring ticket starts Hartebeest's
+  route author; an accepted route continues as a run ticket under the same issue.
 - A refusal is a first-class result: name the input that was refused.

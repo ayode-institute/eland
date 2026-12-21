@@ -145,3 +145,48 @@ func TestReadHartebeestLeafFallsBackToPlanningReceipt(t *testing.T) {
 		t.Fatalf("issue=%q leaf=%q", issue, leaf)
 	}
 }
+
+func TestHartebeestAdoptRunningPlan(t *testing.T) {
+	root, _ := newRoot(t)
+	now := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
+	cwd := t.TempDir()
+	registry := &fakeRegistry{}
+	controller := testController(t, root, &now, &fakeSteer{}, registry, time.Second)
+	hb := NewHartebeestController(controller.monitor, registry, "/bin/true", "/bin/true",
+		"eland-host", "eland/run", time.Second, 3*time.Second, nil)
+	hb.SetRegistryRoot(root)
+
+	command := exec.Command(os.Args[0], "plan", "--cwd", cwd, "--registry-root", root, "--planning-issue", "owner/project#1")
+	command.Args[0] = "hartebeest"
+	command.Env = append(os.Environ(),
+		"ELAND_TEST_CHILD=hartebeest", "ELAND_TEST_RUN_DIR="+cwd)
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = command.Process.Kill()
+		_, _ = command.Process.Wait()
+	}()
+
+	var adopted []HartebeestRun
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var err error
+		adopted, err = hb.Adopt()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(adopted) == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("adopted %d plans, want 1", len(adopted))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	got := adopted[0]
+	if got.Mode != "plan" || got.Run != cwd || got.Issue != "owner/project#1" ||
+		got.Leaf != derivedRegistryLeaf(root, "owner/project#1") || got.Status != "running" {
+		t.Fatalf("adopted plan = %+v", got)
+	}
+}

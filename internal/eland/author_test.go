@@ -1,0 +1,324 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+package eland
+
+import (
+	"context"
+	"encoding/json"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func authorFixture(t *testing.T) (cwd, prompt, config, machine, stateRoot string) {
+	t.Helper()
+	base := t.TempDir()
+	cwd = filepath.Join(base, "checkout")
+	stateRoot = filepath.Join(base, "state-root")
+	for _, dir := range []string{cwd, stateRoot, filepath.Join(cwd, "agents")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prompt = filepath.Join(base, "prompt.md")
+	config = filepath.Join(cwd, "agents", "hartebeest.json")
+	machine = filepath.Join(cwd, "agents", "state-machine.json")
+	for path, body := range map[string]string{
+		prompt:  "Build one route for the issue.\n",
+		config:  "{}\n",
+		machine: "{}\n",
+	} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return cwd, prompt, config, machine, stateRoot
+}
+
+func authorEntry(t *testing.T, queue *LaunchQueue, cwd, prompt, config, machine, stateRoot, issue string) LaunchEntry {
+	t.Helper()
+	entry, created, err := queue.Enqueue(LaunchRequest{
+		Kind: LaunchKindAuthor, Path: cwd, Issue: issue,
+		Author: &AuthorRequest{
+			Issue: issue, PromptFile: prompt, Cwd: cwd, Config: config,
+			Machine: machine, StateRoot: stateRoot,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !created {
+		t.Fatal("authoring ticket was not created")
+	}
+	return entry
+}
+
+func TestAuthoringTicketIsCarriedAndRecovered(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	cwd, prompt, config, machine, stateRoot := authorFixture(t)
+	entry := authorEntry(t, queue, cwd, prompt, config, machine, stateRoot, "owner/project#1")
+
+	if entry.Kind != LaunchKindAuthor || entry.State != LaunchQueued || entry.Author == nil {
+		t.Fatalf("authoring ticket = %+v", entry)
+	}
+	if entry.Author.Issue != "owner/project#1" || entry.Author.Cwd != cwd {
+		t.Fatalf("author request = %+v", entry.Author)
+	}
+	if entry.LogPath == "" || !filepath.IsAbs(entry.LogPath) {
+		t.Fatalf("authoring log path = %q", entry.LogPath)
+	}
+	if len(entry.RequiredResources) != 0 {
+		t.Fatalf("authoring resources = %v, want none", entry.RequiredResources)
+	}
+
+	recovered, err := OpenLaunchQueue(storage, storage, now, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := recovered.Lookup("author:" + cwd)
+	if !ok || got.Ticket != entry.Ticket || got.Author == nil || got.Author.PromptFile != prompt {
+		t.Fatalf("recovered = %+v, ok=%v", got, ok)
+	}
+}
+
+func TestAuthoringTicketRunsPlanAndCreatesTheRunTicket(t *testing.T) {
+	storage := t.TempDir()
+	clock, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	cwd, prompt, config, machine, stateRoot := authorFixture(t)
+	entry := authorEntry(t, queue, cwd, prompt, config, machine, stateRoot, "owner/project#1")
+
+	claimed, ok, err := queue.ClaimNext(*clock, nil)
+	if err != nil || !ok || claimed.Ticket != entry.Ticket {
+		t.Fatalf("claim = %+v, ok=%v, err=%v", claimed, ok, err)
+	}
+	queue.MarkStarted(entry.Ticket, HartebeestResult{
+		PID: 4242, Mode: "plan", Run: cwd, LogPath: entry.LogPath,
+		Issue: entry.Issue, StartedAt: now().UTC().Format(time.RFC3339Nano),
+	}, *clock)
+	running := queue.entries[entry.Ticket]
+	if running.State != LaunchActive || running.Phase != "running" || running.RunDir != cwd {
+		t.Fatalf("started authoring ticket = %+v", running)
+	}
+
+	planDir := filepath.Join(cwd, "plans", "run-1")
+	if err := os.MkdirAll(planDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	routePath := writeLaunchRoute(t, filepath.Join(planDir, "route.accepted.json"), "planned", []string{"succeeded"}, []map[string]any{
+		{"atNode": "planned", "leases": []string{"build:global", "stack:development/example/blue"}},
+	})
+	if err := os.WriteFile(filepath.Join(planDir, "planning.json"),
+		[]byte(`{"issueRef":"owner/project#1"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(entry.LogPath,
+		[]byte("run "+planDir+"\nroute accepted "+routePath+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	starter := &fakeLaunchStarter{}
+	scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, starter, now, 3, time.Second, time.Second)
+	scheduler.settleAuthorExited(running, *clock)
+
+	author := queue.entries[entry.Ticket]
+	if author.State != LaunchCompleted || author.Action != "author-accepted" {
+		t.Fatalf("authoring ticket after acceptance = %+v", author)
+	}
+	var run *LaunchEntry
+	for _, candidate := range queue.Entries() {
+		if candidate.Kind == LaunchKindRoute && candidate.Path == routePath {
+			copy := candidate
+			run = &copy
+		}
+	}
+	if run == nil {
+		t.Fatal("no run ticket was created for the accepted route")
+	}
+	if run.Issue != "owner/project#1" || run.State != LaunchQueued {
+		t.Fatalf("run ticket = %+v", run)
+	}
+	if len(run.RequiredResources) != 2 {
+		t.Fatalf("run resources = %v, want build and stack", run.RequiredResources)
+	}
+	if err := scheduler.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	calls := starter.called()
+	if len(calls) != 1 || calls[0].Route != routePath {
+		t.Fatalf("starter calls = %+v, want the accepted route", calls)
+	}
+}
+
+func TestAuthoringRefusalNeedsHumanAndCreatesNoRun(t *testing.T) {
+	storage := t.TempDir()
+	clock, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	cwd, prompt, config, machine, stateRoot := authorFixture(t)
+	entry := authorEntry(t, queue, cwd, prompt, config, machine, stateRoot, "owner/project#2")
+
+	claimed, ok, err := queue.ClaimNext(*clock, nil)
+	if err != nil || !ok {
+		t.Fatalf("claim = %+v, ok=%v, err=%v", claimed, ok, err)
+	}
+	queue.MarkStarted(entry.Ticket, HartebeestResult{PID: 4243, Mode: "plan", Run: cwd, LogPath: entry.LogPath}, *clock)
+	refusalPath := filepath.Join(cwd, "plans", "run-2", "refusal.json")
+	if err := os.MkdirAll(filepath.Dir(refusalPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(entry.LogPath,
+		[]byte("run "+filepath.Dir(refusalPath)+"\nroute refused "+refusalPath+"\nreason conflicting lease scopes\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, &fakeLaunchStarter{}, now, 3, time.Second, time.Second)
+	scheduler.settleAuthorExited(queue.entries[entry.Ticket], *clock)
+
+	author := queue.entries[entry.Ticket]
+	if author.State != LaunchNeedsHuman || !strings.Contains(author.Finding, "conflicting lease scopes") {
+		t.Fatalf("authoring ticket after refusal = %+v", author)
+	}
+	for _, candidate := range queue.Entries() {
+		if candidate.Kind == LaunchKindRoute {
+			t.Fatalf("a refusal created a run ticket: %+v", candidate)
+		}
+	}
+}
+
+func TestPlanArgsCarryAuthoringInputsAndModelSelection(t *testing.T) {
+	cwd, prompt, config, machine, stateRoot := authorFixture(t)
+	report := filepath.Join(cwd, "report.json")
+	if err := os.WriteFile(report, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	controller := NewHartebeestController(nil, &fakeRegistry{}, "/bin/true", "/bin/true",
+		"host", "run", time.Second, time.Second, nil)
+	controller.SetLeaseInspector(filepath.Dir(stateRoot), nil)
+	controller.SetRegistryRoot(filepath.Dir(cwd))
+	args, err := controller.planArgs(&AuthorRequest{
+		Issue: "owner/project#1", PromptFile: prompt, Cwd: cwd,
+		Config: config, Machine: machine, StateRoot: stateRoot,
+		ProviderID: "modelrouter", Report: report, MaxDuration: "2h",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(args, " ")
+	for _, want := range []string{
+		"plan --config", "--machine", "--cwd " + cwd, "--state-root " + stateRoot,
+		"--planning-issue owner/project#1", "--provider-id modelrouter",
+		"--report " + report, "--max-duration 2h", "--sassaby-root",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("plan args %q do not contain %q", joined, want)
+		}
+	}
+}
+
+func TestReadPlanOutcomeReadsAnAcceptedAndARefusedLog(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "plan.log")
+	if err := os.WriteFile(logPath,
+		[]byte("run /tmp/plan-1\nroute accepted /tmp/plan-1/route.accepted.json\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outcome, err := readPlanOutcome(logPath)
+	if err != nil || outcome.RunDir != "/tmp/plan-1" || outcome.Route != "/tmp/plan-1/route.accepted.json" {
+		t.Fatalf("accepted outcome = %+v, err=%v", outcome, err)
+	}
+	if err := os.WriteFile(logPath,
+		[]byte("run /tmp/plan-2\nroute refused /tmp/plan-2/refusal.json\nreason lease conflict\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outcome, err = readPlanOutcome(logPath)
+	if err != nil || outcome.Refusal != "/tmp/plan-2/refusal.json" || outcome.Reason != "lease conflict" {
+		t.Fatalf("refused outcome = %+v, err=%v", outcome, err)
+	}
+}
+
+func TestStartPlanReturnsAResultWhenPlanExitsDuringStartup(t *testing.T) {
+	cwd, prompt, config, machine, stateRoot := authorFixture(t)
+	script := filepath.Join(t.TempDir(), "hartebeest")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf 'run /tmp/plan-1\\n'\nprintf 'route accepted /tmp/plan-1/route.accepted.json\\n'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(t.TempDir(), "plan.log")
+	controller := NewHartebeestController(nil, &fakeRegistry{}, script, "/bin/true",
+		"host", "run", 200*time.Millisecond, time.Second, nil)
+	controller.SetLeaseInspector(filepath.Dir(stateRoot), nil)
+	controller.SetRegistryRoot(filepath.Dir(cwd))
+	result, err := controller.Start(context.Background(), HartebeestStart{
+		Plan: &AuthorRequest{
+			Issue: "owner/project#1", PromptFile: prompt, Cwd: cwd,
+			Config: config, Machine: machine, StateRoot: stateRoot,
+		},
+		LogPath: logPath,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Mode != "plan" || result.Run != cwd || result.LogPath != logPath {
+		t.Fatalf("plan start result = %+v", result)
+	}
+	outcome, err := readPlanOutcome(logPath)
+	if err != nil || outcome.Route == "" {
+		t.Fatalf("plan outcome = %+v, err=%v", outcome, err)
+	}
+}
+
+func TestMCPEnqueueIssueCreatesAnAuthoringTicket(t *testing.T) {
+	root, _ := newRoot(t)
+	clock, now := launchClock(t)
+	controller := testController(t, root, clock, &fakeSteer{}, &fakeRegistry{}, time.Second)
+	storage := t.TempDir()
+	queue := openTestQueue(t, storage, now)
+	server := httptest.NewServer(testHandlerWithQueue(t, controller, nil, queue))
+	defer server.Close()
+
+	cwd, prompt, config, machine, stateRoot := authorFixture(t)
+	result := toolCall(t, server.URL, "enqueue_issue", map[string]any{
+		"issue": "owner/project#1", "prompt_file": prompt, "cwd": cwd,
+		"config": config, "machine": machine, "state_root": stateRoot,
+	})
+	if result.IsError {
+		t.Fatalf("enqueue_issue failed: %s", string(result.Content[0].Text))
+	}
+	var entry LaunchEntry
+	if err := json.Unmarshal(result.StructuredContent, &entry); err != nil {
+		t.Fatal(err)
+	}
+	if entry.Kind != LaunchKindAuthor || entry.Author == nil || entry.Author.PromptFile != prompt {
+		t.Fatalf("enqueue_issue entry = %+v", entry)
+	}
+}
+
+func TestSchedulerStartsAnAuthoringTicketWithThePlanRequest(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	cwd, prompt, config, machine, stateRoot := authorFixture(t)
+	entry := authorEntry(t, queue, cwd, prompt, config, machine, stateRoot, "owner/project#3")
+	starter := &fakeLaunchStarter{result: HartebeestResult{Mode: "plan", Run: cwd, LogPath: entry.LogPath}}
+	scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, starter, now, 3, time.Second, time.Second)
+
+	if err := scheduler.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	calls := starter.called()
+	if len(calls) != 1 || calls[0].Plan == nil || calls[0].Plan.PromptFile != prompt || calls[0].Run != "" || calls[0].Route != "" {
+		t.Fatalf("authoring starter calls = %+v", calls)
+	}
+	started := queue.entries[entry.Ticket]
+	if started.State != LaunchActive || started.Phase != "running" || started.LogPath != entry.LogPath {
+		t.Fatalf("authoring ticket after start = %+v", started)
+	}
+}
