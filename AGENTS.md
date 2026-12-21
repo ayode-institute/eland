@@ -51,7 +51,7 @@ sets `enabled: true`.
 - A review verdict is `approve`, `request_changes` or `blocked`, bound to a
   commit. A green check proves no behaviour.
 - Only a reviewed, approved commit is merged to `main`. Never force-push `main`.
-- The only terminal states are `succeeded` and `needs-human`. `merged` is a
+- The only terminal state is `closed`; `disposition` is the holding state. `merged` is a
   step, never a terminal. The `route-planner` role is repository-owned and never
   acts in a step.
 

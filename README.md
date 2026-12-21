@@ -85,18 +85,18 @@ Sassaby** on startup: every change is appended to the collection
 and a restart replays the newest row per ticket. There is no local queue
 document, and this is not the Nyala work queue.
 
-The collection is a **live** admission table. When a ticket reaches
-`completed` or `abandoned`, Eland moves that ticket's full transition history to
+The collection is a **live** admission table. When a ticket becomes
+`status: terminal`, Eland moves that ticket's full transition history to
 
 ```text
 <storageRoot>/<project>/<issue>/logs/leases.jsonl
 ```
 
 and deletes the ticket's rows from `@pendingLeases` through the Sassaby control
-socket. A failed ticket that has not been settled or superseded remains active
-and visible; it is not silently deleted. Transfers are retried until they
-succeed, and a restart recovers only the live rows (settled history is already
-in the issue log).
+socket. An unfinished ticket (`queued`, `running` or `suspended`) that has not
+been settled or superseded remains active and visible; it is not silently
+deleted. Transfers are retried until they succeed, and a restart recovers only
+the live rows (settled history is already in the issue log).
 
 The transfer needs the mount's control socket. When Eland starts the mount it
 passes `--control-socket`, defaulting to
@@ -108,7 +108,7 @@ A ticket is durable:
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "ticket": 1842,
   "idempotencyKey": "run:/home/.../logs/20261218T044304Z-184db1b7c2b27d55:resume:4",
   "kind": "run",
@@ -116,7 +116,7 @@ A ticket is durable:
   "issue": "ayode-institute/codermerlin.academy-backend#8591",
   "priority": 0,
   "requiredResources": ["build:global"],
-  "state": "queued",
+  "status": "queued",
   "action": "enqueue",
   "requestedAt": "2026-12-18T18:00:00Z",
   "attempts": 0,
@@ -129,7 +129,7 @@ An **authoring ticket** uses the same envelope with `"kind": "author"` and an
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "ticket": 1843,
   "idempotencyKey": "author:/home/.../checkout:prompt:...",
   "kind": "author",
@@ -146,7 +146,7 @@ An **authoring ticket** uses the same envelope with `"kind": "author"` and an
     "report": "/home/.../model-validation.json",
     "maxDuration": "2h"
   },
-  "state": "queued",
+  "status": "queued",
   "action": "enqueue",
   "requestedAt": "2026-12-21T00:00:00Z",
   "attempts": 0,
@@ -154,25 +154,78 @@ An **authoring ticket** uses the same envelope with `"kind": "author"` and an
 }
 ```
 
-The scheduler launches `hartebeest plan` for this ticket and marks it `active`
-(phase `starting`, then `running`). An accepted route completes the authoring
-ticket and creates a `route` ticket for the same route in one transition, so the
-ordinary route path continues without a second admission request. A refused route
-moves the ticket to `needs-human` with the refusal reason and creates no route
-ticket.
+The scheduler launches `hartebeest plan` for this ticket and marks it
+`status: running`. An accepted route closes the authoring ticket with
+`outcome: delivered` and creates a `route` ticket for the same route in one
+transition, so the ordinary route path continues without a second admission
+request. A refused route suspends the ticket with `reason: decision` and creates
+no route ticket.
 
-States are the canonical workflow set: `queued`, `active`,
-`waiting-for-lease`, `waiting-for-dependency`, `needs-human`, `failed`,
-`completed` and `abandoned`. `active` carries an internal `phase` of `starting`
-or `running`. `completed` and `abandoned` are terminal: the ticket is reported
-by the in-process queue for the current session, and its history is transferred
-to the issue log before removal. After a restart, the per-issue log is the
-audit record. Admission is issue-scoped:
-while one ticket for an issue is active, a request through another path returns
-that ticket rather than adding a second active one. An explicit `newAttempt` (or
-`reopen`) supersedes the active ticket in the same transition, appending the
-settlement row. An issue whose leaf records `completed` or `abandoned` is not
-launchable without that explicit re-open.
+### Status, state and terminality
+
+A ticket has one `status`: `queued`, `running`, `suspended` or `terminal`.
+`queued`, `running` and `suspended` are unfinished; only `terminal` ends a
+ticket. `state` names the machine state the ticket is in, and `stateKind` is the
+machine's declared kind of that state: `work`, `holding` or `terminal`. The two
+are independent of `status`: a question refusal can leave a ticket suspended at
+a state whose `stateKind` is `terminal`, and it is still suspended and
+resumable. Eland classifies by `status`; it never infers terminality from a
+state name or a state kind.
+
+A suspension is a nested object, never a state:
+
+```json
+{
+  "status": "suspended",
+  "state": "closed",
+  "stateKind": "terminal",
+  "suspension": {
+    "reason": "question",
+    "since": "2026-12-18T18:00:00Z",
+    "question": "Deliver with the failing check?",
+    "finding": "the acceptance check failed",
+    "decisionRef": "/home/.../state/question.json"
+  }
+}
+```
+
+The reasons are `question`, `decision`, `failure`, `lease`, `dependency` and
+`completion`. A lease suspension carries `lease.pending`, `lease.heldBy`,
+`lease.expiresAt` and `lease.retryCount`; a dependency suspension carries
+`dependency.dependsOn` and `dependency.wakeWhen`. A `question`, `decision`,
+`failure` or `completion` suspension waits for an authorised decision; a `lease`
+or `dependency` suspension is resumed by the queue when the condition clears.
+
+A terminal is a nested object too:
+
+```json
+{
+  "status": "terminal",
+  "state": "closed",
+  "stateKind": "terminal",
+  "terminal": {
+    "outcome": "cancelled",
+    "delivered": false,
+    "authorizedBy": "human:operator",
+    "reason": "the scope was withdrawn",
+    "decidedAt": "2026-12-18T20:00:00Z"
+  }
+}
+```
+
+The outcomes are `delivered`, `superseded`, `withdrawn`, `duplicate`,
+`not-reproducible`, `rejected` and `cancelled`. Only `delivered` means the goal
+was achieved; every other outcome requires an authorised `human:` or `policy:`
+decision. A ticket cancelled before it ever entered a route records
+`state: closed`, `stateKind: terminal` and `outcome: cancelled`. There is no
+`completed` or `abandoned` ticket state.
+
+Admission is issue-scoped: while one ticket for an issue is unfinished, a
+request through another path returns that ticket rather than adding a second
+one. An explicit `newAttempt` (or `reopen`) supersedes the unfinished ticket in
+the same transition, appending a terminal row with `outcome: superseded`. An
+issue whose leaf records a terminal status is not launchable without that
+explicit re-open.
 
 ### The current-attempt projection
 
@@ -191,25 +244,28 @@ wins:
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "issue": "ayode-institute/example-repository#42",
   "ticket": 1843,
-  "kind": "author",
-  "state": "active",
-  "phase": "running",
+  "kind": "run",
+  "status": "running",
+  "state": "implemented",
+  "stateKind": "work",
   "requestedAt": "2026-12-21T00:00:00Z",
   "ts": "2026-12-21T00:02:31Z"
 }
 ```
 
 Eland writes a row on enqueue and on every transition of the current ticket:
-claim, start, lease wait, dependency wait, needs-human, failure, completion,
-cancellation, and the acceptance that turns an authoring ticket into a route
-ticket. A transition that does not change the ticket, kind, state or phase
-writes nothing. When an explicit new attempt supersedes an old ticket, the new
-ticket is the projection from that moment; the superseded ticket's row remains as
-history. A covered issue writes the projection on its umbrella's leaf, because
-that is the leaf a reader follows `@pointer` to.
+claim, start, state change, suspension, terminal, cancellation, and the
+acceptance that turns an authoring ticket into a route ticket. A suspension row
+carries the same nested `suspension`, and a terminal row the same nested
+`terminal`, so a reader can display why the attempt stopped without reading the
+full queue row. A transition that does not change the ticket, kind, status,
+state or nested record writes nothing. When an explicit new attempt supersedes
+an old ticket, the new ticket is the projection from that moment; the superseded
+ticket's row remains as history. A covered issue writes the projection on its
+umbrella's leaf, because that is the leaf a reader follows `@pointer` to.
 
 The projection is deliberately separate from the leaf's `@state` history: a
 reader uses `@attempts` for the current attempt and `@state` for the last
@@ -233,42 +289,29 @@ duplicate kinds are refused; a relative handler `program` resolves against the
 project root. The project's `enqueue-transition.sh` is the per-route hook; the
 route's frozen announcement selects it.
 
-An entry admitted with `dependsOn` is `waiting-for-dependency` and is not
-started. It carries the dependency reference, the terminal state that wakes it
-(`wakeWhen`, normally `completed`) and `parkedAt`. The scheduler evaluates the
-dependency on each scan and on terminal transitions, never continuously: a
-completed dependency requeues the entry, an abandoned one moves it to
-`needs-human` with the dependency reason, and a failed one moves it to `failed`.
-A dependency with no recorded workflow state stays parked; Eland never infers a
-state it did not read.
+An entry admitted with `dependsOn` is suspended with `reason: dependency` and is
+not started. It carries the dependency reference and the terminal condition that
+wakes it (`wakeWhen`, default `terminal`, or one terminal outcome). The scheduler
+evaluates the dependency on each scan and on terminal transitions, never
+continuously: a dependency that reaches a terminal the wait accepts requeues the
+entry; one that closes with a different outcome suspends the entry with
+`reason: decision` and names both outcomes. A dependency with no recorded
+workflow record stays parked; Eland never infers a status it did not read.
 
-Readers accept the old tokens for one release and expose the mapped token as
-`legacyState`; writers emit only the canonical values:
-
-| Legacy | Canonical |
-|---|---|
-| `pending` | `queued` |
-| `starting` | `active` (`phase=starting`) |
-| `running` | `active` (`phase=running`) |
-| `lease-pending` | `waiting-for-lease` |
-| `lease pending` | `waiting-for-lease` |
-| `done` | `completed` |
-| `cancelled` | `abandoned` (flagged if no authorized actor) |
-
-`waiting-for-lease` carries `pendingLease`, `heldBy`, `expiresAt` and
-`retryCount`; `waiting-for-dependency` carries `dependsOn`, `wakeWhen` and
-`parkedAt`; `needs-human` carries `question` and `finding`. These are attributes,
-never states. A gate failure is `gateResult=failed` on `active` or `needs-human`,
-never `gate-failed`.
+A lease suspension is resumed by the queue once its pending keys are free, as
+long as no live Hartebeest process owns the ticket. A question, decision,
+failure or completion suspension waits for an authorised decision and is never
+claimed, never auto-closed.
 
 `cancel_queue_entry` requires `actor` (`human:<identity>` or `policy:<name>`)
-and `reason`; without them the cancel is refused. An agent proposal to abandon
-writes `needs-human`; it cannot write `abandoned`. Eland also reads the writer's
-`state/workflow.json` when a run exits and settles the queue entry from that
-record before falling back to the lease snapshot. A terminal route settles the
-issue's other active tickets in the same transition: `completed` when the route
-completed, `abandoned` with the decision's actor and reason otherwise. Settlement
-appends new rows; it never rewrites the log.
+and `reason`; without them the cancel is refused. Cancellation writes
+`status: terminal` with `outcome: cancelled` and the authorised decision; an
+agent proposes a cancellation through a `decision` suspension instead. Eland
+reads the writer's version-2 `state/workflow.json` when a run exits and records
+the queue entry from that record. A missing or unreadable record suspends the
+ticket with `reason: failure`; it never marks it done. A terminal route settles
+the issue's other unfinished tickets in the same transition with
+`outcome: superseded`. Settlement appends new rows; it never rewrites the log.
 
 The scheduler starts the **highest-priority eligible** entry, oldest first among
 equal priorities, not simply the head: an entry waiting on `build:global` does
@@ -281,12 +324,18 @@ remains authoritative and the queue is advisory: a client outside Eland can take
 a resource after the check, and Hartebeest's lease-pending retry is the backstop.
 
 An explicit new attempt admitted under a new request key supersedes the issue's
-active tickets. A Hartebeest process that belonged to the superseded attempt
+unfinished tickets. A Hartebeest process that belonged to the superseded attempt
 shares the run directory but started before the new ticket was requested, so it
 is neither adopted as that ticket's run nor read as its result: the scheduler
 launches the new attempt. A recovered ticket still adopts or settles against its
 own run; an adopted run carries no start time, and a missing fact never excludes
 it.
+
+An authorised decision is carried by `decision_file` (absolute) on a resume. An
+`enqueue_run` request naming it (or a queued `start_instance`) resumes the
+suspended ticket in place, and the scheduler passes it to `hartebeest resume
+--decision-file`; a direct `start_instance` for a run passes it straight through.
+The queue row keeps the decision reference so a restart does not lose it.
 
 ```sh
 eland --launch-queue \
@@ -296,10 +345,10 @@ eland --launch-queue \
 
 `--launch-interval` (default 10s) controls the Kudu/queue pass.
 `--launch-max-attempts` (default 5) and `--launch-retry-backoff` (default 30s)
-bound start retries. A denied launch is retried; an entry that stopped on a
-lease denial is re-queued as `waiting-for-lease`, not failed. A live Hartebeest
-process is never started twice: on restart the recorded pid is checked and a
-live process is adopted rather than relaunched.
+bound start retries. A denied launch is retried; a start that spends its attempt
+budget is suspended with `reason: failure`. A live Hartebeest process is never
+started twice: on restart the recorded pid is checked and a live process is
+adopted rather than relaunched.
 
 ## Local state and fallback
 
@@ -436,18 +485,18 @@ and storage root.
 |---|---|---|
 | `list_state` | none | Full monitor state: daemon configuration including storage root, last scan, every Klipspringer `_live` instance with its state dir/source, and every Hartebeest run Eland started or adopted (`adopted: true`); includes the launch-queue status when `--launch-queue` is enabled |
 | `list_instances` | none | Lightweight running Klipspringer list: `liveKey`, issue, step, instance, agent, `targetPid`/`supervisorPid`, verdict, leaf, `readyFile`, `stateDir`/`stateSource` |
-| `start_instance` | `run` or `route`; optional `log_path`, `queue`, `issue`, `priority`, `requiredResources`, `operation`, `dependsOn`, `wakeWhen`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Starts one **Hartebeest** run, or enqueues it when `queue` is true |
-| `list_queue` | none | Every ticket with canonical workflow state, phase, issue, required resources, blockers, position, attempts and workflow attributes; active entries come first and settled rows stay visible; `legacyState` names a mapped old token |
-| `enqueue_run` | `run`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation`, `dependsOn`, `wakeWhen`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Enqueues a run resume; a duplicate active request for the issue returns the existing ticket, and an explicit new attempt supersedes it |
-| `enqueue_route` | `route`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation`, `dependsOn`, `wakeWhen`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Enqueues a new accepted route; a duplicate active request for the issue returns the existing ticket, and an explicit new attempt supersedes it |
-| `enqueue_issue` | `issue`, `prompt_file`, `cwd`, `config`, `machine`, `state_root`; optional `context_file`, `surface_manifest`, `provider_id`, `report`, `max_duration`, `priority`, `log_path`, `operation`, `dependsOn`, `wakeWhen`, `newAttempt`, `reopen` | Admits one issue for route authoring; on an accepted route it creates the route ticket for the same issue, and on a refusal it moves the authoring ticket to `needs-human` |
-| `cancel_queue_entry` | `ticket`, `actor`, `reason` | Abandons one entry with an authorized decision; a live Hartebeest process must be stopped first |
+| `start_instance` | `run` or `route`; optional `log_path`, `queue`, `issue`, `priority`, `requiredResources`, `operation`, `dependsOn`, `wakeWhen`, `decision_file`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Starts one **Hartebeest** run (or resumes it with `decision_file`), or enqueues it when `queue` is true |
+| `list_queue` | none | Every ticket with `status` (`queued`, `running`, `suspended`, `terminal`), machine `state` and `stateKind`, nested `suspension` or `terminal`, issue, required resources, blockers, position and attempts; unfinished entries come first and terminal rows stay visible |
+| `enqueue_run` | `run`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation`, `dependsOn`, `wakeWhen`, `decision_file`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Enqueues a run resume, or resumes a suspended ticket in place with `decision_file`; a duplicate unfinished request for the issue returns the existing ticket, and an explicit new attempt supersedes it |
+| `enqueue_route` | `route`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation`, `dependsOn`, `wakeWhen`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Enqueues a new accepted route; a duplicate unfinished request for the issue returns the existing ticket, and an explicit new attempt supersedes it |
+| `enqueue_issue` | `issue`, `prompt_file`, `cwd`, `config`, `machine`, `state_root`; optional `context_file`, `surface_manifest`, `provider_id`, `report`, `max_duration`, `priority`, `log_path`, `operation`, `dependsOn`, `wakeWhen`, `newAttempt`, `reopen` | Admits one issue for route authoring; on an accepted route it creates the route ticket for the same issue, and on a refusal it suspends the authoring ticket with `reason: decision` |
+| `cancel_queue_entry` | `ticket`, `actor`, `reason` | Makes one entry terminal with `outcome: cancelled` and an authorized decision; a live Hartebeest process must be stopped first |
 | `stop_instances` | `live_keys`, `instances`, or `all`; optional `force` | Asks Hartebeest to stop the step, then reports whether the route's lease was released |
 | `stop_runs` | `runs` or `all`; optional `force` | Stops Hartebeest runs by SIGINT, then reports whether the lease was released |
 
 `start_instance` takes exactly one of:
 
-- `run`: an absolute Hartebeest run directory, launched as `hartebeest resume --run ... --accept evidence`;
+- `run`: an absolute Hartebeest run directory, launched as `hartebeest resume --run ... --accept evidence`, with `--decision-file` when the request carries an authorised decision;
 - `route`: an absolute accepted route file, launched as `hartebeest run --route ... --accept evidence`.
 
 Route authoring is admitted through `enqueue_issue`; `start_instance` does not
@@ -513,8 +562,8 @@ without starting a duplicate writer. `list_state` marks an adopted run with
 | `--stop-timeout` | `30s` | how long a stop waits after SIGINT |
 | `--launch-queue` | `false` | enable the recoverable pending-launch queue |
 | `--launch-interval` | `10s` | how often the queue checks Kudu and starts an eligible entry |
-| `--launch-max-attempts` | `5` | attempts before a queued launch is marked failed |
-| `--launch-retry-backoff` | `30s` | base backoff after a failed queued launch |
+| `--launch-max-attempts` | `5` | attempts before a queued launch is suspended with `reason: failure` |
+| `--launch-retry-backoff` | `30s` | base backoff after a refused queued launch |
 | `--lease-store-root` | `<sassaby-root>/fleet` | mounted Kudu lease store used by admission and stop verification |
 | `--once` | `false` | scan once and exit; does not serve MCP |
 

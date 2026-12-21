@@ -53,176 +53,316 @@ func writeRawQueue(t *testing.T, storage string, rows ...map[string]any) {
 	}
 }
 
-func TestLaunchQueueLegacyRecoveryMapsCanonicalStates(t *testing.T) {
+func writeDecisionFile(t *testing.T, dir, body string) string {
+	t.Helper()
+	path := filepath.Join(dir, "decision.json")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// One terminal concept: status=terminal and its nested terminal are the only
+// completion record. A state name that looks final is never read as one.
+func TestWorkflowTerminalMarksTheTicketTerminal(t *testing.T) {
 	storage := t.TempDir()
 	_, now := launchClock(t)
-	writeRawQueue(t, storage,
-		map[string]any{"version": 1, "ticket": 1, "idempotencyKey": "run:/a", "kind": "run", "path": "/a", "state": "pending", "requestedAt": "2026-12-18T18:00:00Z", "blockers": []string{}},
-		map[string]any{"version": 1, "ticket": 2, "idempotencyKey": "run:/b", "kind": "run", "path": "/b", "state": "running", "requestedAt": "2026-12-18T18:00:00Z", "blockers": []string{}},
-		map[string]any{"version": 1, "ticket": 3, "idempotencyKey": "run:/c", "kind": "run", "path": "/c", "state": "lease-pending", "requestedAt": "2026-12-18T18:00:00Z", "blockers": []string{}},
-		map[string]any{"version": 1, "ticket": 4, "idempotencyKey": "run:/d", "kind": "run", "path": "/d", "state": "done", "requestedAt": "2026-12-18T18:00:00Z", "blockers": []string{}},
-		map[string]any{"version": 1, "ticket": 5, "idempotencyKey": "run:/e", "kind": "run", "path": "/e", "state": "cancelled", "requestedAt": "2026-12-18T18:00:00Z", "blockers": []string{}},
-	)
-	queue, err := OpenLaunchQueue(storage, storage, now, nil)
+	runDir := writeLaunchRun(t, filepath.Join(t.TempDir(), "run"), "planned", []string{"delivered"}, nil)
+	queue := openTestQueue(t, storage, now)
+	entry, _, err := queue.Enqueue(LaunchRequest{Kind: LaunchKindRun, Path: runDir, Issue: "owner/project#1"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	entries := queue.Status().Entries
-	if len(entries) != 5 {
-		t.Fatalf("entries = %+v, want every ticket including the settled rows", entries)
+	writeWorkflowFile(t, runDir, map[string]any{
+		"v": 2, "run": filepath.Base(runDir), "state": "closed", "stateKind": "terminal",
+		"status": "terminal",
+		"terminal": map[string]any{
+			"outcome": OutcomeDelivered, "delivered": true,
+			"decidedAt": "2026-12-18T18:00:00Z",
+		},
+	})
+	scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, &fakeLaunchStarter{}, now, 3, time.Second, time.Second)
+	scheduler.settleExited(entry, now())
+	got := queue.entries[entry.Ticket]
+	if got.Status != LaunchStatusTerminal || got.Terminal == nil {
+		t.Fatalf("entry = %+v, want one terminal", got)
 	}
-	byTicket := map[uint64]LaunchEntry{}
-	for _, entry := range entries {
-		byTicket[entry.Ticket] = entry
+	if got.Terminal.Outcome != OutcomeDelivered || !got.Terminal.Delivered {
+		t.Fatalf("terminal = %+v", got.Terminal)
 	}
-	if e := byTicket[1]; e.State != LaunchQueued || e.LegacyState != "pending" {
-		t.Fatalf("ticket 1 = %+v", e)
+	if got.State != "closed" || got.StateKind != StateKindTerminal {
+		t.Fatalf("state = %q/%q, want closed/terminal", got.State, got.StateKind)
 	}
-	if e := byTicket[2]; e.State != LaunchActive || e.Phase != "running" || e.LegacyState != "running" {
-		t.Fatalf("ticket 2 = %+v", e)
-	}
-	if e := byTicket[3]; e.State != LaunchWaitingForLease || e.LegacyState != "lease-pending" {
-		t.Fatalf("ticket 3 = %+v", e)
-	}
-	all := queue.entries
-	if all[4].State != LaunchCompleted || all[4].LegacyState != "done" {
-		t.Fatalf("ticket 4 = %+v", all[4])
-	}
-	if all[5].State != LaunchAbandoned || all[5].AuthorityError == "" {
-		t.Fatalf("ticket 5 = %+v, want abandoned with an authority error", all[5])
+	if got.Suspension != nil {
+		t.Fatalf("terminal entry kept a suspension: %+v", got.Suspension)
 	}
 }
 
-func TestCancelRequiresAnAuthorizedActor(t *testing.T) {
+// A question refusal at a terminal state is status=suspended with a terminal
+// state name. The queue must classify by status: the ticket is suspended and
+// resumable, never terminal.
+func TestSuspendedTerminalStateIsResumableNotTerminal(t *testing.T) {
 	storage := t.TempDir()
 	_, now := launchClock(t)
+	runDir := writeLaunchRun(t, filepath.Join(t.TempDir(), "run"), "planned", []string{"delivered"}, nil)
 	queue := openTestQueue(t, storage, now)
-	entry := enqueueRoute(t, queue, writeLaunchRoute(t, filepath.Join(t.TempDir(), "cancel.json"), "planned", []string{"delivered"}, nil), nil)
-	for _, tc := range []struct{ actor, reason string }{
-		{"", ""}, {"agent:me", "done"}, {"human:operator", ""},
-	} {
-		if _, err := queue.Cancel(entry.Ticket, tc.actor, tc.reason); err == nil {
-			t.Fatalf("cancel %+v was accepted", tc)
-		}
-	}
-	cancelled, err := queue.Cancel(entry.Ticket, "human:operator", "scope withdrawn")
+	entry, _, err := queue.Enqueue(LaunchRequest{Kind: LaunchKindRun, Path: runDir, Issue: "owner/project#1"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cancelled.State != LaunchAbandoned || cancelled.AbandonedBy != "human:operator" ||
-		cancelled.AbandonReason != "scope withdrawn" || cancelled.DecidedAt == "" {
-		t.Fatalf("cancelled = %+v", cancelled)
+	writeWorkflowFile(t, runDir, map[string]any{
+		"v": 2, "run": filepath.Base(runDir), "state": "closed", "stateKind": "terminal",
+		"status": "suspended",
+		"suspension": map[string]any{
+			"reason": SuspensionQuestion, "since": "2026-12-18T18:00:00Z",
+			"question": "Deliver with the failing check?", "finding": "check failed",
+			"decisionRef": "/run/state/question.json",
+		},
+	})
+	scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, &fakeLaunchStarter{}, now, 3, time.Second, time.Second)
+	scheduler.settleExited(entry, now())
+	got := queue.entries[entry.Ticket]
+	if got.Status != LaunchStatusSuspended {
+		t.Fatalf("entry status = %q, want suspended even though stateKind is terminal", got.Status)
+	}
+	if got.Terminal != nil {
+		t.Fatalf("a suspended ticket carries a terminal: %+v", got.Terminal)
+	}
+	if got.Suspension == nil || got.Suspension.Reason != SuspensionQuestion || got.Suspension.Question == "" {
+		t.Fatalf("suspension = %+v", got.Suspension)
+	}
+	if got.State != "closed" || got.StateKind != StateKindTerminal {
+		t.Fatalf("state = %q/%q, want closed/terminal", got.State, got.StateKind)
+	}
+	// A suspended ticket is not claimed while it waits for the decision.
+	if claimed, ok, err := queue.ClaimNext(now(), map[string]bool{}); err != nil || ok {
+		t.Fatalf("suspended ticket was claimed: %+v ok=%t err=%v", claimed, ok, err)
+	}
+
+	decision := writeDecisionFile(t, t.TempDir(), `{"v":1,"decision":"answer","question":"Deliver?","answer":"yes"}`+"\n")
+	resumed, created, err := queue.Enqueue(LaunchRequest{
+		Kind: LaunchKindRun, Path: runDir, Issue: "owner/project#1", DecisionFile: decision,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created || resumed.Ticket != entry.Ticket {
+		t.Fatalf("resume = %+v created=%t, want the existing ticket %d", resumed, created, entry.Ticket)
+	}
+	if resumed.Status != LaunchStatusQueued || resumed.Suspension != nil || resumed.DecisionFile != decision {
+		t.Fatalf("resumed entry = %+v", resumed)
+	}
+	starter := &fakeLaunchStarter{}
+	scheduler = testScheduler(t, queue, &fakeLaunchLeases{}, starter, now, 3, time.Second, time.Second)
+	if err := scheduler.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	calls := starter.called()
+	if len(calls) != 1 || calls[0].DecisionFile != decision || calls[0].Run != runDir {
+		t.Fatalf("starter calls = %+v, want the decision file passed to the resume", calls)
 	}
 }
 
-func TestNeedsHumanIsNotClaimed(t *testing.T) {
+// A running workflow record whose state kind is terminal is running, not
+// terminal: only status decides.
+func TestRunningTerminalStateStaysRunning(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	runDir := writeLaunchRun(t, filepath.Join(t.TempDir(), "run"), "planned", []string{"delivered"}, nil)
+	queue := openTestQueue(t, storage, now)
+	entry, _, err := queue.Enqueue(LaunchRequest{Kind: LaunchKindRun, Path: runDir, Issue: "owner/project#1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeWorkflowFile(t, runDir, map[string]any{
+		"v": 2, "run": filepath.Base(runDir), "state": "closed", "stateKind": "terminal",
+		"status": "running",
+	})
+	scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, &fakeLaunchStarter{}, now, 3, time.Second, time.Second)
+	scheduler.applyWorkflowSnapshot(entry, mustWorkflowSnapshot(t, runDir), 4242, now())
+	got := queue.entries[entry.Ticket]
+	if got.Status != LaunchStatusRunning || got.Terminal != nil {
+		t.Fatalf("entry = %+v, want running", got)
+	}
+	if got.State != "closed" || got.StateKind != StateKindTerminal {
+		t.Fatalf("state = %q/%q", got.State, got.StateKind)
+	}
+}
+
+func mustWorkflowSnapshot(t *testing.T, runDir string) workflowSnapshot {
+	t.Helper()
+	snapshot, ok := readWorkflowSnapshot(runDir, "", "")
+	if !ok {
+		t.Fatalf("no workflow snapshot under %s", runDir)
+	}
+	return snapshot
+}
+
+// A lease suspension is a suspension with its attributes, and it is never
+// claimed while it waits.
+func TestLeaseSuspensionIsActiveAndNeverClaimed(t *testing.T) {
 	storage := t.TempDir()
 	_, now := launchClock(t)
 	queue := openTestQueue(t, storage, now)
-	entry := enqueueRoute(t, queue, writeLaunchRoute(t, filepath.Join(t.TempDir(), "nh.json"), "planned", []string{"delivered"}, nil), nil)
-	queue.MarkNeedsHuman(entry.Ticket, "Which option?", "finding-1", "decision required")
-	claimed, ok, err := queue.ClaimNext(now(), map[string]bool{})
-	if err != nil || ok {
-		t.Fatalf("needs-human was claimed: %+v ok=%t err=%v", claimed, ok, err)
+	entry := enqueueRoute(t, queue, writeLaunchRoute(t, filepath.Join(t.TempDir(), "route.json"), "planned", []string{"delivered"}, nil), nil)
+	queue.MarkLeasePending(entry.Ticket, 4242, "planned", StateKindWork,
+		[]string{"build:global"}, "hartebeest:#9", "2026-12-18T20:00:00Z", 2, "lease pending")
+	got := queue.entries[entry.Ticket]
+	if got.Status != LaunchStatusSuspended || got.Suspension == nil || got.Suspension.Reason != SuspensionLease {
+		t.Fatalf("entry = %+v, want a lease suspension", got)
 	}
-	status := queue.Status().Entries
-	if len(status) != 1 || status[0].State != LaunchNeedsHuman || status[0].Question != "Which option?" {
-		t.Fatalf("queue = %+v", status)
+	lease := got.Suspension.Lease
+	if lease == nil || len(lease.Pending) != 1 || lease.HeldBy != "hartebeest:#9" ||
+		lease.ExpiresAt != "2026-12-18T20:00:00Z" || lease.RetryCount != 2 {
+		t.Fatalf("lease = %+v", lease)
+	}
+	if got.State != "planned" || got.StateKind != StateKindWork {
+		t.Fatalf("state = %q/%q", got.State, got.StateKind)
+	}
+	if claimed, ok, err := queue.ClaimNext(now(), map[string]bool{}); err != nil || ok {
+		t.Fatalf("lease-suspended ticket was claimed: %+v ok=%t err=%v", claimed, ok, err)
 	}
 }
 
-func TestWorkflowSnapshotOverridesQueueState(t *testing.T) {
+// A dependency wait is a dependency suspension; the wake condition is terminal
+// or one terminal outcome, and a mismatch asks for a decision.
+func TestDependencySuspensionAndWakeConditions(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	first := writeLaunchRoute(t, filepath.Join(t.TempDir(), "first.json"), "planned", []string{"delivered"}, nil)
+	second := writeLaunchRoute(t, filepath.Join(t.TempDir(), "second.json"), "planned", []string{"delivered"}, nil)
+	dependency := enqueueRoute(t, queue, first, nil)
+	parked, _, err := queue.Enqueue(LaunchRequest{
+		Kind: LaunchKindRoute, Path: second, Issue: "owner/project#2", RequiredResources: []string{},
+		DependsOn: "ticket:1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parked.Status != LaunchStatusSuspended || parked.Suspension == nil ||
+		parked.Suspension.Reason != SuspensionDependency || parked.Suspension.Dependency == nil ||
+		parked.Suspension.Dependency.DependsOn != "ticket:1" || parked.Suspension.Dependency.WakeWhen != WakeWhenTerminal {
+		t.Fatalf("parked = %+v", parked)
+	}
+	if claimed, ok, _ := queue.ClaimNext(now(), map[string]bool{}); ok && claimed.Ticket == parked.Ticket {
+		t.Fatalf("dependency-suspended ticket was claimed: %+v", claimed)
+	}
+	queue.MarkTerminal(dependency.Ticket, "closed", StateKindTerminal,
+		LaunchTerminal{Outcome: OutcomeDelivered, Delivered: true, DecidedAt: "2026-12-18T18:00:00Z"}, now())
+	moved := queue.EvaluateDependencies(func(string) (string, string, bool, error) {
+		return LaunchStatusTerminal, OutcomeDelivered, true, nil
+	})
+	if len(moved) != 1 || moved[0] != parked.Ticket {
+		t.Fatalf("moved = %v, want ticket %d", moved, parked.Ticket)
+	}
+	if got := queue.entries[parked.Ticket]; got.Status != LaunchStatusQueued || got.Suspension != nil {
+		t.Fatalf("requeued entry = %+v", got)
+	}
+}
+
+func TestDependencyOutcomeMismatchAsksForADecision(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	first := writeLaunchRoute(t, filepath.Join(t.TempDir(), "first.json"), "planned", []string{"delivered"}, nil)
+	second := writeLaunchRoute(t, filepath.Join(t.TempDir(), "second.json"), "planned", []string{"delivered"}, nil)
+	dependency := enqueueRoute(t, queue, first, nil)
+	parked, _, err := queue.Enqueue(LaunchRequest{
+		Kind: LaunchKindRoute, Path: second, Issue: "owner/project#2", RequiredResources: []string{},
+		DependsOn: "ticket:1", WakeWhen: OutcomeDelivered,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	queue.MarkTerminal(dependency.Ticket, "closed", StateKindTerminal,
+		LaunchTerminal{Outcome: OutcomeCancelled, AuthorizedBy: "human:operator", Reason: "withdrawn", DecidedAt: "2026-12-18T18:00:00Z"}, now())
+	queue.EvaluateDependencies(func(string) (string, string, bool, error) {
+		return LaunchStatusTerminal, OutcomeCancelled, true, nil
+	})
+	got := queue.entries[parked.Ticket]
+	if got.Status != LaunchStatusSuspended || got.Suspension == nil || got.Suspension.Reason != SuspensionDecision {
+		t.Fatalf("entry = %+v, want a decision suspension", got)
+	}
+	if !strings.Contains(got.Suspension.Finding, OutcomeCancelled) {
+		t.Fatalf("finding = %q", got.Suspension.Finding)
+	}
+}
+
+// A missing workflow record is not a completion: the ticket suspends with
+// reason=failure and is never marked done.
+func TestMissingWorkflowSuspendsTheTicket(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	runDir := writeLaunchRun(t, filepath.Join(t.TempDir(), "run"), "planned", []string{"delivered"}, nil)
+	queue := openTestQueue(t, storage, now)
+	entry, _, err := queue.Enqueue(LaunchRequest{Kind: LaunchKindRun, Path: runDir, Issue: "owner/project#1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, &fakeLaunchStarter{}, now, 3, time.Second, time.Second)
+	scheduler.settleExited(entry, now())
+	got := queue.entries[entry.Ticket]
+	if got.Status != LaunchStatusSuspended || got.Suspension == nil || got.Suspension.Reason != SuspensionFailure {
+		t.Fatalf("entry = %+v, want a failure suspension", got)
+	}
+	if got.Terminal != nil {
+		t.Fatalf("a missing workflow record marked the ticket terminal: %+v", got.Terminal)
+	}
+}
+
+func TestUnreadableWorkflowSuspendsTheTicket(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		document  map[string]any
-		wantState string
-		wantError string
+		name string
+		body string
 	}{
-		{"completed", map[string]any{"v": 1, "state": "completed"}, LaunchCompleted, ""},
-		{"failed", map[string]any{"v": 1, "state": "failed", "lastError": "launch refused"}, LaunchFailed, "launch refused"},
-		{"needs-human", map[string]any{"v": 1, "state": "needs-human", "question": "Continue?", "finding": "F1"}, LaunchNeedsHuman, ""},
-		{"waiting", map[string]any{"v": 1, "state": "waiting-for-lease", "pendingLease": []string{"build:global"}, "heldBy": "hartebeest:#9", "expiresAt": "2026-12-18T20:00:00Z", "retryCount": 2}, LaunchWaitingForLease, ""},
-		{"abandoned", map[string]any{"v": 1, "state": "abandoned", "abandonedBy": "human:operator", "abandonReason": "scope", "decidedAt": "2026-12-18T20:00:00Z"}, LaunchAbandoned, ""},
-		{"unauthorized abandoned", map[string]any{"v": 1, "state": "abandoned", "abandonReason": "scope", "decidedAt": "2026-12-18T20:00:00Z"}, LaunchNeedsHuman, "abandonedBy"},
+		{"invalid json", "{"},
+		{"version one", `{"v":1,"run":"run-1","state":"completed","status":"completed"}`},
+		{"unknown status", `{"v":2,"run":"run-1","state":"planned","stateKind":"work","status":"done"}`},
+		{"unknown field", `{"v":2,"run":"run-1","state":"planned","stateKind":"work","status":"running","phase":"running"}`},
+		{"unauthorised non-delivery", `{"v":2,"run":"run-1","state":"closed","stateKind":"terminal","status":"terminal","terminal":{"outcome":"rejected","delivered":false}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			storage := t.TempDir()
-			clock, now := launchClock(t)
+			_, now := launchClock(t)
 			runDir := writeLaunchRun(t, filepath.Join(t.TempDir(), "run"), "planned", []string{"delivered"}, nil)
+			if err := os.WriteFile(filepath.Join(runDir, "state", "workflow.json"), []byte(tc.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
 			queue := openTestQueue(t, storage, now)
-			entry, _, err := queue.Enqueue(LaunchRequest{Kind: LaunchKindRun, Path: runDir, Issue: "owner/project#1", RequiredResources: []string{"build:global"}})
+			entry, _, err := queue.Enqueue(LaunchRequest{Kind: LaunchKindRun, Path: runDir, Issue: "owner/project#1"})
 			if err != nil {
 				t.Fatal(err)
 			}
-			// The writer publishes its terminal record when the run exits, after
-			// admission; enqueueing a pre-finished leaf is refused separately.
-			writeWorkflowFile(t, runDir, tc.document)
 			scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, &fakeLaunchStarter{}, now, 3, time.Second, time.Second)
 			scheduler.settleExited(entry, now())
 			got := queue.entries[entry.Ticket]
-			if got.State != tc.wantState {
-				t.Fatalf("state = %q, want %q (%+v)", got.State, tc.wantState, got)
+			if got.Status != LaunchStatusSuspended || got.Suspension == nil || got.Suspension.Reason != SuspensionFailure {
+				t.Fatalf("entry = %+v, want a failure suspension", got)
 			}
-			if tc.wantError != "" && !strings.Contains(got.LastError+got.AuthorityError, tc.wantError) {
-				t.Fatalf("error = %q/%q, want %q", got.LastError, got.AuthorityError, tc.wantError)
-			}
-			if tc.name == "waiting" {
-				if len(got.PendingLease) != 1 || got.HeldBy != "hartebeest:#9" || got.RetryCount != 2 {
-					t.Fatalf("waiting attributes = %+v", got)
-				}
-			}
-			_ = clock
 		})
 	}
 }
 
-func TestLaunchQueueRecoversCanonicalStatesWithoutDuplicatingALiveRun(t *testing.T) {
+// A terminal workflow whose run is still recorded as running at exit is a
+// failure suspension, never a completion.
+func TestRunningWorkflowAtExitSuspendsTheTicket(t *testing.T) {
 	storage := t.TempDir()
 	_, now := launchClock(t)
-	writeRawQueue(t, storage,
-		map[string]any{"version": 1, "ticket": 1, "idempotencyKey": "run:/a", "kind": "run", "path": "/a", "state": "queued", "requestedAt": "2026-12-18T18:00:00Z", "blockers": []string{}},
-		map[string]any{"version": 1, "ticket": 2, "idempotencyKey": "run:/b", "kind": "run", "path": "/b", "state": "active", "phase": "running", "pid": 4242, "requestedAt": "2026-12-18T18:00:00Z", "blockers": []string{}},
-		map[string]any{"version": 1, "ticket": 3, "idempotencyKey": "run:/c", "kind": "run", "path": "/c", "state": "waiting-for-lease", "requestedAt": "2026-12-18T18:00:00Z", "blockers": []string{"build:global"}},
-		map[string]any{"version": 1, "ticket": 4, "idempotencyKey": "run:/d", "kind": "run", "path": "/d", "state": "needs-human", "question": "Continue?", "requestedAt": "2026-12-18T18:00:00Z", "blockers": []string{}},
-		map[string]any{"version": 1, "ticket": 5, "idempotencyKey": "run:/e", "kind": "run", "path": "/e", "state": "failed", "lastError": "refused", "requestedAt": "2026-12-18T18:00:00Z", "blockers": []string{}},
-	)
-	queue, err := OpenLaunchQueue(storage, storage, now, nil)
+	runDir := writeLaunchRun(t, filepath.Join(t.TempDir(), "run"), "planned", []string{"delivered"}, nil)
+	queue := openTestQueue(t, storage, now)
+	entry, _, err := queue.Enqueue(LaunchRequest{Kind: LaunchKindRun, Path: runDir, Issue: "owner/project#1"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	entries := queue.Status().Entries
-	if len(entries) != 5 {
-		t.Fatalf("entries = %+v, want five active canonical states", entries)
-	}
-	seen := map[string]bool{}
-	for _, entry := range entries {
-		seen[entry.State] = true
-	}
-	for _, want := range []string{LaunchQueued, LaunchActive, LaunchWaitingForLease, LaunchNeedsHuman, LaunchFailed} {
-		if !seen[want] {
-			t.Fatalf("missing %s in %+v", want, entries)
-		}
-	}
-}
-
-func TestWaitingForDependencyIsAdmittedAndNotClaimed(t *testing.T) {
-	storage := t.TempDir()
-	_, now := launchClock(t)
-	queue := openTestQueue(t, storage, now)
-	route := writeLaunchRoute(t, filepath.Join(t.TempDir(), "parked.json"), "planned", []string{"delivered"}, nil)
-	entry, created, err := queue.Enqueue(LaunchRequest{
-		Kind: LaunchKindRoute, Path: route, Issue: "owner/project#2",
-		DependsOn: "owner/project#1", WakeWhen: "completed",
+	writeWorkflowFile(t, runDir, map[string]any{
+		"v": 2, "run": filepath.Base(runDir), "state": "implemented", "stateKind": "work", "status": "running",
 	})
-	if err != nil || !created {
-		t.Fatalf("enqueue = %+v created=%t err=%v", entry, created, err)
-	}
-	if entry.State != LaunchWaitingForDependency || entry.DependsOn != "owner/project#1" ||
-		entry.WakeWhen != LaunchCompleted || entry.ParkedAt != now().UTC().Format(time.RFC3339Nano) {
-		t.Fatalf("entry = %+v", entry)
-	}
-	if claimed, ok, err := queue.ClaimNext(now(), map[string]bool{}); err != nil || ok {
-		t.Fatalf("dependency entry was claimed: %+v ok=%t err=%v", claimed, ok, err)
+	scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, &fakeLaunchStarter{}, now, 3, time.Second, time.Second)
+	scheduler.settleExited(entry, now())
+	got := queue.entries[entry.Ticket]
+	if got.Status != LaunchStatusSuspended || got.Suspension == nil || got.Suspension.Reason != SuspensionFailure {
+		t.Fatalf("entry = %+v, want a failure suspension", got)
 	}
 }
 
@@ -234,9 +374,10 @@ func TestValidateDependency(t *testing.T) {
 		wantErr             bool
 	}{
 		{"", "", "", "", false},
-		{"owner/project#1", "", "owner/project#1", LaunchCompleted, false},
-		{"ticket:4", "abandoned", "ticket:4", LaunchAbandoned, false},
-		{"", "completed", "", "", true},
+		{"owner/project#1", "", "owner/project#1", WakeWhenTerminal, false},
+		{"ticket:4", OutcomeCancelled, "ticket:4", OutcomeCancelled, false},
+		{"ticket:4", WakeWhenTerminal, "ticket:4", WakeWhenTerminal, false},
+		{"", "terminal", "", "", true},
 		{"owner/project#1", "active", "", "", true},
 	} {
 		dependsOn, wakeWhen, err := ValidateDependency(tc.dependsOn, tc.wakeWhen)
@@ -253,207 +394,320 @@ func TestValidateDependency(t *testing.T) {
 	}
 }
 
-func TestDependencyCompletionRequeuesAndStartsTheEntry(t *testing.T) {
+func TestCancelWritesOneTerminal(t *testing.T) {
 	storage := t.TempDir()
 	_, now := launchClock(t)
 	queue := openTestQueue(t, storage, now)
-	first := writeLaunchRoute(t, filepath.Join(t.TempDir(), "first.json"), "planned", []string{"delivered"}, nil)
-	second := writeLaunchRoute(t, filepath.Join(t.TempDir(), "second.json"), "planned", []string{"delivered"}, nil)
-	dependency := enqueueRoute(t, queue, first, nil)
-	parked, _, err := queue.Enqueue(LaunchRequest{
-		Kind: LaunchKindRoute, Path: second, Issue: "owner/project#2", RequiredResources: []string{},
-		DependsOn: "ticket:1",
-	})
+	entry := enqueueRoute(t, queue, writeLaunchRoute(t, filepath.Join(t.TempDir(), "cancel.json"), "planned", []string{"delivered"}, nil), nil)
+	for _, tc := range []struct{ actor, reason string }{
+		{"", ""}, {"agent:me", "done"}, {"human:operator", ""},
+	} {
+		if _, err := queue.Cancel(entry.Ticket, tc.actor, tc.reason); err == nil {
+			t.Fatalf("cancel %+v was accepted", tc)
+		}
+	}
+	cancelled, err := queue.Cancel(entry.Ticket, "human:operator", "scope withdrawn")
 	if err != nil {
 		t.Fatal(err)
 	}
-	starter := &fakeLaunchStarter{}
-	scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, starter, now, 3, time.Second, time.Second)
-	queue.MarkDone(dependency.Ticket, "route reached terminal state delivered", now())
-	if err := scheduler.Reconcile(context.Background()); err != nil {
-		t.Fatal(err)
+	if cancelled.Status != LaunchStatusTerminal || cancelled.Terminal == nil {
+		t.Fatalf("cancelled = %+v, want one terminal", cancelled)
 	}
-	if got := queue.entries[parked.Ticket]; got.State != LaunchActive {
-		t.Fatalf("parked entry = %+v, want active after the dependency completed", got)
+	terminal := cancelled.Terminal
+	if terminal.Outcome != OutcomeCancelled || terminal.Delivered ||
+		terminal.AuthorizedBy != "human:operator" || terminal.Reason != "scope withdrawn" || terminal.DecidedAt == "" {
+		t.Fatalf("terminal = %+v", terminal)
 	}
-	calls := starter.called()
-	if len(calls) != 1 || calls[0].Route != second {
-		t.Fatalf("starter calls = %+v, want the parked route restarted", calls)
+	if cancelled.State != closedState || cancelled.StateKind != StateKindTerminal {
+		t.Fatalf("state = %q/%q, want closed/terminal", cancelled.State, cancelled.StateKind)
+	}
+	if cancelled.Suspension != nil {
+		t.Fatalf("cancelled ticket kept a suspension: %+v", cancelled.Suspension)
+	}
+	if _, err := queue.Cancel(entry.Ticket, "human:test", "test"); err == nil {
+		t.Fatal("a terminal ticket was cancelled twice")
+	}
+	history, err := os.ReadFile(PendingLeasesPath(storage))
+	if err != nil || !strings.Contains(string(history), `"action":"cancel"`) ||
+		!strings.Contains(string(history), `"outcome":"cancelled"`) {
+		t.Fatalf("history = %q err=%v", history, err)
 	}
 }
 
-func TestAbandonedDependencyAsksForADecision(t *testing.T) {
-	storage := t.TempDir()
-	_, now := launchClock(t)
-	queue := openTestQueue(t, storage, now)
-	first := writeLaunchRoute(t, filepath.Join(t.TempDir(), "first.json"), "planned", []string{"delivered"}, nil)
-	second := writeLaunchRoute(t, filepath.Join(t.TempDir(), "second.json"), "planned", []string{"delivered"}, nil)
-	dependency := enqueueRoute(t, queue, first, nil)
-	parked, _, err := queue.Enqueue(LaunchRequest{
-		Kind: LaunchKindRoute, Path: second, Issue: "owner/project#2", RequiredResources: []string{},
-		DependsOn: "ticket:1",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, &fakeLaunchStarter{}, now, 3, time.Second, time.Second)
-	if err := queue.MarkAbandoned(dependency.Ticket, "human:operator", "scope withdrawn", now().UTC().Format(time.RFC3339Nano)); err != nil {
-		t.Fatal(err)
-	}
-	if err := scheduler.Reconcile(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	got := queue.entries[parked.Ticket]
-	if got.State != LaunchNeedsHuman || !strings.Contains(got.Finding, "abandoned") {
-		t.Fatalf("parked entry = %+v, want needs-human with the dependency reason", got)
-	}
-}
-
-func TestFailedDependencyFailsTheEntry(t *testing.T) {
-	storage := t.TempDir()
-	_, now := launchClock(t)
-	queue := openTestQueue(t, storage, now)
-	first := writeLaunchRoute(t, filepath.Join(t.TempDir(), "first.json"), "planned", []string{"delivered"}, nil)
-	second := writeLaunchRoute(t, filepath.Join(t.TempDir(), "second.json"), "planned", []string{"delivered"}, nil)
-	dependency := enqueueRoute(t, queue, first, nil)
-	parked, _, err := queue.Enqueue(LaunchRequest{
-		Kind: LaunchKindRoute, Path: second, Issue: "owner/project#2", RequiredResources: []string{},
-		DependsOn: "ticket:1",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, &fakeLaunchStarter{}, now, 3, time.Second, time.Second)
-	queue.MarkFailed(dependency.Ticket, "launch refused", now())
-	if err := scheduler.Reconcile(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	got := queue.entries[parked.Ticket]
-	if got.State != LaunchFailed || !strings.Contains(got.LastError, "failed") {
-		t.Fatalf("parked entry = %+v, want failed with the dependency reason", got)
-	}
-}
-
-func TestUnrecordedDependencyStaysParked(t *testing.T) {
-	storage := t.TempDir()
-	_, now := launchClock(t)
-	queue := openTestQueue(t, storage, now)
-	route := writeLaunchRoute(t, filepath.Join(t.TempDir(), "parked.json"), "planned", []string{"delivered"}, nil)
-	parked, _, err := queue.Enqueue(LaunchRequest{
-		Kind: LaunchKindRoute, Path: route, Issue: "owner/project#2", RequiredResources: []string{},
-		DependsOn: "owner/project#99",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, &fakeLaunchStarter{}, now, 3, time.Second, time.Second)
-	if err := scheduler.Reconcile(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if got := queue.entries[parked.Ticket]; got.State != LaunchWaitingForDependency {
-		t.Fatalf("parked entry = %+v, want waiting-for-dependency while the dependency is unrecorded", got)
-	}
-}
-
-func TestDependencyWorkflowRecordResolvesByIssue(t *testing.T) {
-	storage := t.TempDir()
-	_, now := launchClock(t)
-	queue := openTestQueue(t, storage, now)
-	route := writeLaunchRoute(t, filepath.Join(t.TempDir(), "parked.json"), "planned", []string{"delivered"}, nil)
-	parked, _, err := queue.Enqueue(LaunchRequest{
-		Kind: LaunchKindRoute, Path: route, Issue: "owner/project#2", RequiredResources: []string{},
-		DependsOn: "owner/dependency#7",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	stateDir := filepath.Join(storage, "dependency", "7", "state")
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	body, err := json.Marshal(map[string]any{"v": 1, "state": "completed"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(stateDir, "workflow.json"), append(body, '\n'), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, &fakeLaunchStarter{}, now, 3, time.Second, time.Second)
-	if err := scheduler.Reconcile(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if got := queue.entries[parked.Ticket]; got.State != LaunchActive {
-		t.Fatalf("parked entry = %+v, want active after the dependency's workflow record completed", got)
-	}
-}
-
-func TestWaitingForDependencyRecoveryPreservesItsAttributes(t *testing.T) {
+// A version-1 row is refused: this reader has no legacy mapping.
+func TestQueueRefusesLegacyRows(t *testing.T) {
 	storage := t.TempDir()
 	_, now := launchClock(t)
 	writeRawQueue(t, storage,
-		map[string]any{"version": 1, "ticket": 1, "idempotencyKey": "run:/a", "kind": "run", "path": "/a",
-			"state": "waiting-for-dependency", "dependsOn": "owner/project#9", "wakeWhen": "completed",
-			"parkedAt": "2026-12-18T17:00:00Z", "requestedAt": "2026-12-18T18:00:00Z", "blockers": []string{}},
-		map[string]any{"version": 1, "ticket": 2, "idempotencyKey": "run:/b", "kind": "run", "path": "/b",
-			"state": "lease pending", "requestedAt": "2026-12-18T18:00:00Z", "blockers": []string{}},
+		map[string]any{"version": 1, "ticket": 1, "idempotencyKey": "run:/a", "kind": "run",
+			"path": "/a", "state": "completed", "requestedAt": "2026-12-18T18:00:00Z", "blockers": []string{}},
+	)
+	if _, err := OpenLaunchQueue(storage, storage, now, nil); err == nil {
+		t.Fatal("a version-1 queue row was accepted")
+	}
+}
+
+// A suspended row recovered from the log keeps its suspension and is not
+// claimed; a terminal row keeps its terminal.
+func TestQueueRecoversVersionTwoSuspensionAndTerminal(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	writeRawQueue(t, storage,
+		map[string]any{"version": 2, "ticket": 1, "idempotencyKey": "run:/a", "kind": "run",
+			"path": "/a", "issue": "owner/project#1", "status": "suspended",
+			"state": "closed", "stateKind": "terminal",
+			"suspension": map[string]any{"reason": "question", "since": "2026-12-18T17:00:00Z",
+				"question": "Continue?", "finding": "F1", "decisionRef": "/state/question.json"},
+			"requestedAt": "2026-12-18T18:00:00Z", "blockers": []string{}},
+		map[string]any{"version": 2, "ticket": 2, "idempotencyKey": "run:/b", "kind": "run",
+			"path": "/b", "issue": "owner/project#2", "status": "terminal",
+			"state": "closed", "stateKind": "terminal",
+			"terminal": map[string]any{"outcome": "delivered", "delivered": true,
+				"decidedAt": "2026-12-18T18:00:00Z"},
+			"requestedAt": "2026-12-18T18:00:00Z", "blockers": []string{}},
 	)
 	queue, err := OpenLaunchQueue(storage, storage, now, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	entry := queue.entries[1]
-	if entry.State != LaunchWaitingForDependency || entry.DependsOn != "owner/project#9" ||
-		entry.WakeWhen != LaunchCompleted || entry.ParkedAt != "2026-12-18T17:00:00Z" {
-		t.Fatalf("dependency row = %+v", entry)
+	if entry.Status != LaunchStatusSuspended || entry.Suspension == nil ||
+		entry.Suspension.Reason != SuspensionQuestion || entry.Suspension.Question != "Continue?" ||
+		entry.State != "closed" || entry.StateKind != StateKindTerminal {
+		t.Fatalf("suspended row = %+v", entry)
 	}
-	legacy := queue.entries[2]
-	if legacy.State != LaunchWaitingForLease || legacy.LegacyState != "lease pending" {
-		t.Fatalf("legacy lease row = %+v", legacy)
+	terminal := queue.entries[2]
+	if terminal.Status != LaunchStatusTerminal || terminal.Terminal == nil || terminal.Terminal.Outcome != OutcomeDelivered {
+		t.Fatalf("terminal row = %+v", terminal)
 	}
-}
-
-func TestDependencyCannotNameTheEntryItself(t *testing.T) {
-	storage := t.TempDir()
-	_, now := launchClock(t)
-	queue := openTestQueue(t, storage, now)
-	route := writeLaunchRoute(t, filepath.Join(t.TempDir(), "parked.json"), "planned", []string{"delivered"}, nil)
-	if _, _, err := queue.Enqueue(LaunchRequest{
-		Kind: LaunchKindRoute, Path: route, Issue: "owner/project#2",
-		DependsOn: "owner/project#2",
-	}); err == nil || !strings.Contains(err.Error(), "itself") {
-		t.Fatalf("a self-dependency was accepted: %v", err)
+	if claimed, ok, _ := queue.ClaimNext(now(), map[string]bool{}); ok {
+		t.Fatalf("a suspended or terminal ticket was claimed: %+v", claimed)
 	}
 }
 
-func TestDependencyWaitWithoutADependencyAsksForADecision(t *testing.T) {
-	storage := t.TempDir()
-	_, now := launchClock(t)
-	queue := openTestQueue(t, storage, now)
-	entry := enqueueRoute(t, queue, writeLaunchRoute(t, filepath.Join(t.TempDir(), "parked.json"), "planned", []string{"delivered"}, nil), nil)
-	queue.MarkWaitingForDependency(entry.Ticket, 0, "", "", "", "writer recorded a dependency wait")
-	got := queue.entries[entry.Ticket]
-	if got.State != LaunchNeedsHuman || got.Question == "" || got.Finding == "" {
-		t.Fatalf("entry = %+v, want needs-human with the missing dependency named", got)
+// Hartebeest's resume invocation receives the queue's decision reference.
+func TestDecisionFileIsPassedToHartebeestResume(t *testing.T) {
+	runDir := writeLaunchRun(t, t.TempDir(), "planned", []string{"delivered"}, nil)
+	decision := writeDecisionFile(t, t.TempDir(), `{"v":1,"decision":"answer","question":"Q","answer":"A"}`+"\n")
+	argsFile := filepath.Join(t.TempDir(), "args")
+	script := filepath.Join(t.TempDir(), "hartebeest")
+	body := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + argsFile + "\n"
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	controller := NewHartebeestController(nil, &fakeRegistry{}, script,
+		"host", "run", 50*time.Millisecond, time.Second, nil)
+	controller.SetLeaseInspector(filepath.Dir(runDir), nil)
+	_, _ = controller.Start(context.Background(), HartebeestStart{Run: runDir, DecisionFile: decision})
+	raw, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("the fake hartebeest never ran: %v", err)
+	}
+	arguments := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	found := false
+	for index := 0; index+1 < len(arguments); index++ {
+		if arguments[index] == "--decision-file" && arguments[index+1] == decision {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("resume args = %q, want --decision-file %s", arguments, decision)
+	}
+	if arguments[0] != "resume" {
+		t.Fatalf("mode = %q, want resume", arguments[0])
 	}
 }
 
-func TestCancelAbandonsAParkedDependency(t *testing.T) {
-	storage := t.TempDir()
-	_, now := launchClock(t)
-	queue := openTestQueue(t, storage, now)
-	route := writeLaunchRoute(t, filepath.Join(t.TempDir(), "parked.json"), "planned", []string{"delivered"}, nil)
-	entry, _, err := queue.Enqueue(LaunchRequest{
-		Kind: LaunchKindRoute, Path: route, Issue: "owner/project#2",
-		DependsOn: "owner/project#1",
+// A decision file is only meaningful for a resume.
+func TestDecisionFileIsRefusedForANewRun(t *testing.T) {
+	runDir := writeLaunchRun(t, t.TempDir(), "planned", []string{"delivered"}, nil)
+	decision := writeDecisionFile(t, t.TempDir(), `{}`+"\n")
+	queue := openTestQueue(t, t.TempDir(), func() time.Time { return time.Now() })
+	if _, _, err := queue.Enqueue(LaunchRequest{Kind: LaunchKindRun, Path: runDir, DecisionFile: decision}); err != nil {
+		t.Fatal(err)
+	}
+	route := writeLaunchRoute(t, filepath.Join(t.TempDir(), "route.json"), "planned", []string{"delivered"}, nil)
+	if _, _, err := queue.Enqueue(LaunchRequest{Kind: LaunchKindRoute, Path: route, DecisionFile: decision}); err == nil {
+		t.Fatal("a decision file was accepted for a new route")
+	}
+}
+
+// The human-readable render exposes the new fields rather than a bare state.
+func TestRenderLaunchEntryExposesTheModel(t *testing.T) {
+	suspended := renderLaunchEntry(LaunchEntry{
+		Ticket: 9, Kind: LaunchKindRun, Path: "/run", Status: LaunchStatusSuspended,
+		State: "disposition", StateKind: StateKindHolding,
+		Suspension: &LaunchSuspension{
+			Reason: SuspensionDecision, Since: "2026-12-18T18:00:00Z",
+			Question: "Continue?", Finding: "blocking finding", DecisionRef: "/state/decision.json",
+		},
 	})
+	for _, want := range []string{
+		"ticket 9: suspended", "state: disposition (holding)", "suspended: decision",
+		"question: Continue?", "finding: blocking finding", "decision: /state/decision.json",
+	} {
+		if !strings.Contains(suspended, want) {
+			t.Fatalf("suspended render %q does not contain %q", suspended, want)
+		}
+	}
+	terminal := renderLaunchEntry(LaunchEntry{
+		Ticket: 10, Kind: LaunchKindRoute, Path: "/route.json", Status: LaunchStatusTerminal,
+		State: "closed", StateKind: StateKindTerminal,
+		Terminal: &LaunchTerminal{
+			Outcome: OutcomeCancelled, Delivered: false, AuthorizedBy: "human:operator",
+			Reason: "scope withdrawn", DecidedAt: "2026-12-18T20:00:00Z",
+		},
+	})
+	for _, want := range []string{
+		"ticket 10: terminal", "state: closed (terminal)", "outcome: cancelled",
+		"delivered: false", "authorized by: human:operator", "terminal reason: scope withdrawn",
+		"decided at: 2026-12-18T20:00:00Z",
+	} {
+		if !strings.Contains(terminal, want) {
+			t.Fatalf("terminal render %q does not contain %q", terminal, want)
+		}
+	}
+}
+
+func TestValidateTerminalCompletionContract(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		terminal LaunchTerminal
+		wantErr  bool
+	}{
+		{"delivered", LaunchTerminal{Outcome: OutcomeDelivered, Delivered: true}, false},
+		{"delivered without delivered flag", LaunchTerminal{Outcome: OutcomeDelivered}, true},
+		{"non-delivery authorised", LaunchTerminal{
+			Outcome: OutcomeCancelled, AuthorizedBy: "human:operator",
+			Reason: "scope withdrawn", DecidedAt: "2026-12-18T20:00:00Z",
+		}, false},
+		{"non-delivery unauthorised", LaunchTerminal{Outcome: OutcomeCancelled}, true},
+		{"agent is not an authority", LaunchTerminal{
+			Outcome: OutcomeRejected, AuthorizedBy: "agent:me",
+			Reason: "no", DecidedAt: "2026-12-18T20:00:00Z",
+		}, true},
+		{"delivered with non-delivery outcome", LaunchTerminal{Outcome: OutcomeRejected, Delivered: true}, true},
+		{"unknown outcome", LaunchTerminal{Outcome: "done", Delivered: true}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateTerminal(tc.terminal)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ValidateTerminal(%+v) error = %v, want error %t", tc.terminal, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// A lease-suspended ticket whose Hartebeest process is still alive is not
+// requeued beside it: that process retries the lease itself.
+func TestResumeLeaseWaitsLeavesALiveProcessAlone(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	entry := enqueueRoute(t, queue, writeLaunchRoute(t, filepath.Join(t.TempDir(), "route.json"), "planned", []string{"delivered"}, nil), nil)
+	queue.MarkLeasePending(entry.Ticket, 4242, "planned", StateKindWork,
+		[]string{"build:global"}, "", "", 0, "lease pending")
+	if moved := queue.ResumeLeaseWaits(map[string]bool{}); len(moved) != 0 {
+		t.Fatalf("a live lease wait was requeued: %v", moved)
+	}
+	got := queue.entries[entry.Ticket]
+	if got.Status != LaunchStatusSuspended || got.Suspension == nil || got.Suspension.Reason != SuspensionLease {
+		t.Fatalf("entry = %+v, want the lease suspension intact", got)
+	}
+}
+
+// A suspended route resumes with the authorised decision, not as a new route.
+func TestDecisionFileResumesASuspendedRoute(t *testing.T) {
+	queue := openTestQueue(t, t.TempDir(), func() time.Time { return time.Now() })
+	route := writeLaunchRoute(t, filepath.Join(t.TempDir(), "route.json"), "planned", []string{"closed"}, nil)
+	entry, _, err := queue.Enqueue(LaunchRequest{Kind: LaunchKindRoute, Path: route})
 	if err != nil {
 		t.Fatal(err)
 	}
-	cancelled, err := queue.Cancel(entry.Ticket, "human:operator", "scope withdrawn")
+	queue.MarkSuspended(entry.Ticket, 0, "planned", StateKindWork, LaunchSuspension{
+		Reason: SuspensionQuestion, Question: "Which option?", Finding: "needs a decision",
+	})
+	decision := writeDecisionFile(t, t.TempDir(), `{"v":1,"decision":"answer","question":"Which option?","answer":"A"}`+"\n")
+	resumed, _, err := queue.Enqueue(LaunchRequest{Kind: LaunchKindRoute, Path: route, DecisionFile: decision})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cancelled.State != LaunchAbandoned || cancelled.AbandonedBy != "human:operator" {
-		t.Fatalf("cancelled = %+v", cancelled)
+	if resumed.Status != LaunchStatusQueued || resumed.Suspension != nil || resumed.DecisionFile != decision {
+		t.Fatalf("resumed = %+v, want a queued route carrying the decision file", resumed)
+	}
+}
+
+// A route resume passes the decision file to `hartebeest run --route`.
+func TestDecisionFileIsPassedToHartebeestRouteRun(t *testing.T) {
+	route := writeLaunchRoute(t, filepath.Join(t.TempDir(), "route.json"), "planned", []string{"closed"}, nil)
+	decision := writeDecisionFile(t, t.TempDir(), `{"v":1,"decision":"answer","question":"Q","answer":"A"}`+"\n")
+	argsFile := filepath.Join(t.TempDir(), "args")
+	script := filepath.Join(t.TempDir(), "hartebeest")
+	body := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + argsFile + "\n"
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	controller := NewHartebeestController(nil, &fakeRegistry{}, script,
+		"host", "run", 50*time.Millisecond, time.Second, nil)
+	controller.SetLeaseInspector(filepath.Dir(route), nil)
+	_, _ = controller.Start(context.Background(), HartebeestStart{Route: route, DecisionFile: decision})
+	raw, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("the fake hartebeest never ran: %v", err)
+	}
+	arguments := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	found := false
+	for index := 0; index+1 < len(arguments); index++ {
+		if arguments[index] == "--decision-file" && arguments[index+1] == decision {
+			found = true
+		}
+	}
+	if !found || arguments[0] != "run" {
+		t.Fatalf("route args = %q, want run --decision-file %s", arguments, decision)
+	}
+}
+
+// A non-delivery terminal with no decidedAt is completed with the queue clock's
+// instant; validation must run after that fill, not before it.
+func TestMarkTerminalFillsTheDecisionInstant(t *testing.T) {
+	queue := openTestQueue(t, t.TempDir(), func() time.Time { return time.Now() })
+	runDir := writeLaunchRun(t, t.TempDir(), "planned", []string{"closed"}, nil)
+	entry, _, err := queue.Enqueue(LaunchRequest{Kind: LaunchKindRun, Path: runDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	queue.MarkTerminal(entry.Ticket, "closed", StateKindTerminal, LaunchTerminal{
+		Outcome: OutcomeWithdrawn, Delivered: false,
+		AuthorizedBy: "human:operator", Reason: "scope withdrawn",
+	}, queue.now())
+	got := queue.entries[entry.Ticket]
+	if got.Status != LaunchStatusTerminal || got.Terminal == nil || got.Terminal.DecidedAt == "" {
+		t.Fatalf("terminal = %+v, want a completed terminal with decidedAt", got.Terminal)
+	}
+}
+
+// A suspension recorded before any machine state (authoring refusal or a
+// missing workflow) must survive queue recovery unchanged; Oribi must accept
+// the same shape.
+func TestSuspendedTicketWithNoStateSurvivesRecovery(t *testing.T) {
+	storage := t.TempDir()
+	writeRawQueue(t, storage, map[string]any{
+		"version": 2, "ticket": 1, "idempotencyKey": "author:/checkout:prompt",
+		"kind": LaunchKindAuthor, "path": "/checkout", "issue": "owner/project#1",
+		"status": LaunchStatusSuspended,
+		"suspension": map[string]any{
+			"reason": SuspensionDecision, "since": "2026-12-21T10:00:00Z",
+			"question": "The route planner refused the request; inspect the refusal.",
+			"finding":  "scope not executable",
+		},
+		"requestedAt": "2026-12-21T09:00:00Z", "blockers": []string{},
+	})
+	queue, err := OpenLaunchQueue(storage, "", time.Now, nil)
+	if err != nil {
+		t.Fatalf("recovery refused a suspended ticket with no state: %v", err)
+	}
+	entry := queue.entries[1]
+	if entry.Status != LaunchStatusSuspended || entry.State != "" || entry.Suspension == nil {
+		t.Fatalf("recovered = %+v, want the same state-less suspension", entry)
 	}
 }

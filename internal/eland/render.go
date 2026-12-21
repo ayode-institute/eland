@@ -231,13 +231,7 @@ func renderLaunchQueue(status LaunchQueueStatus) string {
 
 func renderLaunchEntry(entry LaunchEntry) string {
 	var out strings.Builder
-	fmt.Fprintf(&out, "ticket %d: %s", entry.Ticket, valueOr(entry.State, "unknown"))
-	if entry.Phase != "" {
-		fmt.Fprintf(&out, " (phase %s)", entry.Phase)
-	}
-	if entry.LegacyState != "" {
-		fmt.Fprintf(&out, " (legacy %s)", entry.LegacyState)
-	}
+	fmt.Fprintf(&out, "ticket %d: %s", entry.Ticket, valueOr(entry.Status, "unknown"))
 	if entry.Position > 0 {
 		fmt.Fprintf(&out, " (position %d)", entry.Position)
 	}
@@ -245,6 +239,57 @@ func renderLaunchEntry(entry LaunchEntry) string {
 		fmt.Fprintf(&out, " — %s", entry.Issue)
 	}
 	fmt.Fprintf(&out, "\n%s %s", entry.Kind, entry.Path)
+	if entry.State != "" {
+		fmt.Fprintf(&out, "\nstate: %s (%s)", entry.State, valueOr(entry.StateKind, "unknown"))
+	}
+	if entry.Status == LaunchStatusSuspended && entry.Suspension != nil {
+		suspension := entry.Suspension
+		fmt.Fprintf(&out, "\nsuspended: %s", suspension.Reason)
+		if suspension.Since != "" {
+			fmt.Fprintf(&out, " since %s", suspension.Since)
+		}
+		if suspension.Question != "" {
+			fmt.Fprintf(&out, "\nquestion: %s", suspension.Question)
+		}
+		if suspension.Finding != "" {
+			fmt.Fprintf(&out, "\nfinding: %s", suspension.Finding)
+		}
+		if suspension.DecisionRef != "" {
+			fmt.Fprintf(&out, "\ndecision: %s", suspension.DecisionRef)
+		}
+		if suspension.Lease != nil {
+			if len(suspension.Lease.Pending) > 0 {
+				fmt.Fprintf(&out, "\npending lease: %s", strings.Join(suspension.Lease.Pending, ", "))
+			}
+			if suspension.Lease.HeldBy != "" {
+				fmt.Fprintf(&out, "\nheld by: %s", suspension.Lease.HeldBy)
+			}
+			if suspension.Lease.ExpiresAt != "" {
+				fmt.Fprintf(&out, "\nexpires: %s", suspension.Lease.ExpiresAt)
+			}
+			if suspension.Lease.RetryCount > 0 {
+				fmt.Fprintf(&out, "\nretry count: %d", suspension.Lease.RetryCount)
+			}
+		}
+		if suspension.Dependency != nil {
+			fmt.Fprintf(&out, "\nparked on: %s", suspension.Dependency.DependsOn)
+			fmt.Fprintf(&out, "\nwake when: %s", suspension.Dependency.WakeWhen)
+		}
+	}
+	if entry.Status == LaunchStatusTerminal && entry.Terminal != nil {
+		terminal := entry.Terminal
+		fmt.Fprintf(&out, "\noutcome: %s", terminal.Outcome)
+		fmt.Fprintf(&out, "\ndelivered: %t", terminal.Delivered)
+		if terminal.AuthorizedBy != "" {
+			fmt.Fprintf(&out, "\nauthorized by: %s", terminal.AuthorizedBy)
+		}
+		if terminal.Reason != "" {
+			fmt.Fprintf(&out, "\nterminal reason: %s", terminal.Reason)
+		}
+		if terminal.DecidedAt != "" {
+			fmt.Fprintf(&out, "\ndecided at: %s", terminal.DecidedAt)
+		}
+	}
 	if entry.PID > 0 {
 		fmt.Fprintf(&out, "\npid: %d", entry.PID)
 	}
@@ -268,53 +313,14 @@ func renderLaunchEntry(entry LaunchEntry) string {
 	if entry.MaxDuration != "" {
 		fmt.Fprintf(&out, "\nmax duration: %s", entry.MaxDuration)
 	}
-	if len(entry.PendingLease) > 0 {
-		fmt.Fprintf(&out, "\npending lease: %s", strings.Join(entry.PendingLease, ", "))
-	}
-	if entry.HeldBy != "" {
-		fmt.Fprintf(&out, "\nheld by: %s", entry.HeldBy)
-	}
-	if entry.ExpiresAt != "" {
-		fmt.Fprintf(&out, "\nexpires: %s", entry.ExpiresAt)
-	}
-	if entry.DependsOn != "" {
-		fmt.Fprintf(&out, "\nparked on: %s", entry.DependsOn)
-	}
-	if entry.WakeWhen != "" {
-		fmt.Fprintf(&out, "\nwake when: %s", entry.WakeWhen)
-	}
-	if entry.ParkedAt != "" {
-		fmt.Fprintf(&out, "\nparked at: %s", entry.ParkedAt)
+	if entry.DecisionFile != "" {
+		fmt.Fprintf(&out, "\ndecision file: %s", entry.DecisionFile)
 	}
 	if len(entry.Blockers) > 0 {
 		fmt.Fprintf(&out, "\nblocked by: %s", strings.Join(entry.Blockers, ", "))
 	}
 	if entry.Attempts > 0 {
 		fmt.Fprintf(&out, "\nattempts: %d", entry.Attempts)
-	}
-	if entry.RetryCount > 0 {
-		fmt.Fprintf(&out, "\nretry count: %d", entry.RetryCount)
-	}
-	if entry.Gate != "" {
-		fmt.Fprintf(&out, "\ngate: %s (%s)", entry.Gate, valueOr(entry.GateResult, "unknown"))
-	}
-	if entry.Question != "" {
-		fmt.Fprintf(&out, "\nquestion: %s", entry.Question)
-	}
-	if entry.Finding != "" {
-		fmt.Fprintf(&out, "\nfinding: %s", entry.Finding)
-	}
-	if entry.AbandonedBy != "" {
-		fmt.Fprintf(&out, "\nabandoned by: %s", entry.AbandonedBy)
-	}
-	if entry.AbandonReason != "" {
-		fmt.Fprintf(&out, "\nabandon reason: %s", entry.AbandonReason)
-	}
-	if entry.DecidedAt != "" {
-		fmt.Fprintf(&out, "\ndecided at: %s", entry.DecidedAt)
-	}
-	if entry.AuthorityError != "" {
-		fmt.Fprintf(&out, "\nauthority error: %s", entry.AuthorityError)
 	}
 	if entry.LastError != "" {
 		fmt.Fprintf(&out, "\nlast error: %s", entry.LastError)

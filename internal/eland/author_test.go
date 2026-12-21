@@ -67,7 +67,7 @@ func TestAuthoringTicketIsCarriedAndRecovered(t *testing.T) {
 	cwd, prompt, config, machine, stateRoot := authorFixture(t)
 	entry := authorEntry(t, queue, cwd, prompt, config, machine, stateRoot, "owner/project#1")
 
-	if entry.Kind != LaunchKindAuthor || entry.State != LaunchQueued || entry.Author == nil {
+	if entry.Kind != LaunchKindAuthor || entry.Status != LaunchStatusQueued || entry.Author == nil {
 		t.Fatalf("authoring ticket = %+v", entry)
 	}
 	if entry.Author.Issue != "owner/project#1" || entry.Author.Cwd != cwd {
@@ -106,7 +106,7 @@ func TestAuthoringTicketRunsPlanAndCreatesTheRunTicket(t *testing.T) {
 		Issue: entry.Issue, StartedAt: now().UTC().Format(time.RFC3339Nano),
 	}, *clock)
 	running := queue.entries[entry.Ticket]
-	if running.State != LaunchActive || running.Phase != "running" || running.RunDir != cwd {
+	if running.Status != LaunchStatusRunning || running.RunDir != cwd {
 		t.Fatalf("started authoring ticket = %+v", running)
 	}
 
@@ -131,7 +131,8 @@ func TestAuthoringTicketRunsPlanAndCreatesTheRunTicket(t *testing.T) {
 	scheduler.settleAuthorExited(running, *clock)
 
 	author := queue.entries[entry.Ticket]
-	if author.State != LaunchCompleted || author.Action != "author-accepted" {
+	if author.Status != LaunchStatusTerminal || author.Terminal == nil ||
+		author.Terminal.Outcome != OutcomeDelivered || author.Action != "author-accepted" {
 		t.Fatalf("authoring ticket after acceptance = %+v", author)
 	}
 	var run *LaunchEntry
@@ -144,7 +145,7 @@ func TestAuthoringTicketRunsPlanAndCreatesTheRunTicket(t *testing.T) {
 	if run == nil {
 		t.Fatal("no run ticket was created for the accepted route")
 	}
-	if run.Issue != "owner/project#1" || run.State != LaunchQueued {
+	if run.Issue != "owner/project#1" || run.Status != LaunchStatusQueued {
 		t.Fatalf("run ticket = %+v", run)
 	}
 	if len(run.RequiredResources) != 2 {
@@ -184,7 +185,9 @@ func TestAuthoringRefusalNeedsHumanAndCreatesNoRun(t *testing.T) {
 	scheduler.settleAuthorExited(queue.entries[entry.Ticket], *clock)
 
 	author := queue.entries[entry.Ticket]
-	if author.State != LaunchNeedsHuman || !strings.Contains(author.Finding, "conflicting lease scopes") {
+	if author.Status != LaunchStatusSuspended || author.Suspension == nil ||
+		author.Suspension.Reason != SuspensionDecision ||
+		!strings.Contains(author.Suspension.Finding, "conflicting lease scopes") {
 		t.Fatalf("authoring ticket after refusal = %+v", author)
 	}
 	for _, candidate := range queue.Entries() {
@@ -301,7 +304,7 @@ func TestSchedulerDoesNotSettleANewAuthorAttemptAgainstAPriorExit(t *testing.T) 
 		t.Fatalf("starter calls = %+v, want the new attempt launched", calls)
 	}
 	started := queue.entries[entry.Ticket]
-	if started.State != LaunchActive || started.Phase != "running" || started.LogPath != entry.LogPath {
+	if started.Status != LaunchStatusRunning || started.LogPath != entry.LogPath {
 		t.Fatalf("authoring ticket after reconcile = %+v", started)
 	}
 }
@@ -332,7 +335,7 @@ func TestSchedulerDoesNotAdoptAPredecessorRunThatStartedBeforeTheTicket(t *testi
 		t.Fatalf("starter calls = %+v, want the new attempt launched", calls)
 	}
 	started := queue.entries[entry.Ticket]
-	if started.State != LaunchActive || started.Phase != "running" || started.PID == 4242 {
+	if started.Status != LaunchStatusRunning || started.PID == 4242 {
 		t.Fatalf("authoring ticket after reconcile = %+v, want its own run", started)
 	}
 }
@@ -360,7 +363,7 @@ func TestSchedulerAdoptsARecoveredRunWithNoStartTime(t *testing.T) {
 		t.Fatalf("starter calls = %+v, want the managed run adopted", calls)
 	}
 	adopted := queue.entries[entry.Ticket]
-	if adopted.PID != 4242 || adopted.State != LaunchActive || adopted.Phase != "running" {
+	if adopted.PID != 4242 || adopted.Status != LaunchStatusRunning {
 		t.Fatalf("authoring ticket after recovery = %+v", adopted)
 	}
 }
@@ -398,7 +401,8 @@ func TestSchedulerSettlesARecoveredAuthorAttemptAgainstItsOwnExit(t *testing.T) 
 		}
 	}
 	author := queue.entries[entry.Ticket]
-	if author.State != LaunchCompleted || author.Action != "author-accepted" {
+	if author.Status != LaunchStatusTerminal || author.Terminal == nil ||
+		author.Terminal.Outcome != OutcomeDelivered || author.Action != "author-accepted" {
 		t.Fatalf("authoring ticket after recovery = %+v", author)
 	}
 }
@@ -446,7 +450,7 @@ func TestSchedulerStartsAnAuthoringTicketWithThePlanRequest(t *testing.T) {
 		t.Fatalf("authoring starter calls = %+v", calls)
 	}
 	started := queue.entries[entry.Ticket]
-	if started.State != LaunchActive || started.Phase != "running" || started.LogPath != entry.LogPath {
+	if started.Status != LaunchStatusRunning || started.LogPath != entry.LogPath {
 		t.Fatalf("authoring ticket after start = %+v", started)
 	}
 }

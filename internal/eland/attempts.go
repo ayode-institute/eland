@@ -24,20 +24,23 @@ import (
 // waiting or running now.
 const AttemptsReference = "@attempts"
 
-const attemptRecordVersion = 1
+const attemptRecordVersion = 2
 
-// AttemptRecord is one row of the current-attempt projection. It is deliberately
-// small: a reader needs the ticket identity and its canonical workflow state,
-// not a copy of the admission row.
+// AttemptRecord is one row of the current-attempt projection. It carries the
+// admission status, the machine state and kind, and the nested suspension or
+// terminal a reader needs to display the attempt without the full queue row.
 type AttemptRecord struct {
-	Version     int    `json:"version"`
-	Issue       string `json:"issue"`
-	Ticket      uint64 `json:"ticket"`
-	Kind        string `json:"kind"`
-	State       string `json:"state"`
-	Phase       string `json:"phase,omitempty"`
-	RequestedAt string `json:"requestedAt"`
-	TS          string `json:"ts"`
+	Version     int               `json:"version"`
+	Issue       string            `json:"issue"`
+	Ticket      uint64            `json:"ticket"`
+	Kind        string            `json:"kind"`
+	Status      string            `json:"status"`
+	State       string            `json:"state,omitempty"`
+	StateKind   string            `json:"stateKind,omitempty"`
+	Suspension  *LaunchSuspension `json:"suspension,omitempty"`
+	Terminal    *LaunchTerminal   `json:"terminal,omitempty"`
+	RequestedAt string            `json:"requestedAt"`
+	TS          string            `json:"ts"`
 }
 
 // AttemptWriter appends one projection row to an issue leaf. The production
@@ -71,15 +74,26 @@ func (SassabyAttempts) AppendAttempt(leaf string, row AttemptRecord) error {
 // state is not a new attempt, so it appends no row.
 func sameAttemptProjection(left, right AttemptRecord) bool {
 	return left.Issue == right.Issue && left.Ticket == right.Ticket &&
-		left.Kind == right.Kind && left.State == right.State && left.Phase == right.Phase
+		left.Kind == right.Kind && left.Status == right.Status &&
+		left.State == right.State && left.StateKind == right.StateKind &&
+		sameSuspension(left.Suspension, right.Suspension) &&
+		sameTerminal(left.Terminal, right.Terminal)
+}
+
+func sameTerminal(left, right *LaunchTerminal) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	return *left == *right
 }
 
 // attemptSupersedes reports which of two tickets is the issue's current attempt.
-// An active ticket always outranks a settled one; among active tickets the oldest
-// is the admitted attempt, and among settled tickets the newest is the last one.
+// An unfinished ticket always outranks a terminal one; among unfinished tickets
+// the oldest is the admitted attempt, and among terminal tickets the newest is
+// the last one.
 func attemptSupersedes(candidate, existing LaunchEntry) bool {
-	candidateActive := activeLaunchState(candidate.State)
-	existingActive := activeLaunchState(existing.State)
+	candidateActive := !terminalLaunchStatus(candidate.Status)
+	existingActive := !terminalLaunchStatus(existing.Status)
 	if candidateActive != existingActive {
 		return candidateActive
 	}

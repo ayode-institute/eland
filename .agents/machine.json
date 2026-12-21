@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "id": "repository-change",
   "start": "planned",
   "states": {
@@ -17,7 +17,7 @@
           ]
         },
         {
-          "to": "needs-human",
+          "to": "disposition",
           "when": [
             {
               "evidence": "plan.accepted",
@@ -59,7 +59,7 @@
           ]
         },
         {
-          "to": "needs-human",
+          "to": "disposition",
           "when": [
             {
               "evidence": "plan-review.verdict",
@@ -101,7 +101,7 @@
           ]
         },
         {
-          "to": "needs-human",
+          "to": "disposition",
           "when": [
             {
               "evidence": "change.checkpointed",
@@ -144,7 +144,7 @@
           ]
         },
         {
-          "to": "needs-human",
+          "to": "disposition",
           "when": [
             {
               "evidence": "change-review.verdict",
@@ -166,7 +166,7 @@
       "agents": ["merger"],
       "next": [
         {
-          "to": "succeeded",
+          "to": "closed",
           "when": [
             {
               "evidence": "change.merged",
@@ -176,7 +176,7 @@
           ]
         },
         {
-          "to": "needs-human",
+          "to": "disposition",
           "when": [
             {
               "evidence": "change.merged",
@@ -194,28 +194,61 @@
         }
       }
     },
-    "succeeded": {
-      "agents": ["merger"],
-      "next": [],
-      "exit": ["route.succeeded"],
+    "disposition": {
+      "agents": ["planner"],
+      "next": [
+        {
+          "to": "planned",
+          "when": [
+            {
+              "evidence": "work.disposition",
+              "field": "outcome",
+              "equals": "revise"
+            }
+          ]
+        },
+        {
+          "to": "implemented",
+          "when": [
+            {
+              "evidence": "work.disposition",
+              "field": "outcome",
+              "equals": "resume"
+            }
+          ]
+        },
+        {
+          "to": "closed",
+          "when": [
+            {
+              "evidence": "work.disposition",
+              "field": "outcome",
+              "equals": "close"
+            }
+          ]
+        }
+      ],
+      "exit": ["work.disposition"],
       "evidence": {
-        "route.succeeded": {
-          "status": "string"
+        "work.disposition": {
+          "outcome": "string"
         }
       }
     },
-    "needs-human": {
-      "agents": ["planner"],
+    "closed": {
+      "agents": ["merger"],
       "next": [],
-      "exit": ["work.needs-human"],
+      "exit": ["route.closed"],
       "evidence": {
-        "work.needs-human": {
-          "reason": "string"
+        "route.closed": {
+          "outcome": "string",
+          "delivered": "boolean"
         }
       }
     }
   },
-  "terminal": ["succeeded", "needs-human"],
+  "terminalStates": ["closed"],
+  "holdingStates": ["disposition"],
   "maxVisits": 4,
-  "onExhausted": "needs-human"
+  "onExhausted": "disposition"
 }

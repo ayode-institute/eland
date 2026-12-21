@@ -25,8 +25,9 @@ func terminalQueue(t *testing.T) (*LaunchQueue, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	q.entries[7] = LaunchEntry{Ticket: 7, Issue: "owner/project#7", State: LaunchCompleted}
-	q.entries[8] = LaunchEntry{Ticket: 8, Issue: "owner/project#8", State: LaunchActive}
+	q.entries[7] = LaunchEntry{Ticket: 7, Issue: "owner/project#7", Status: LaunchStatusTerminal,
+		Terminal: &LaunchTerminal{Outcome: OutcomeDelivered, Delivered: true, DecidedAt: "2026-12-20T21:00:00Z"}}
+	q.entries[8] = LaunchEntry{Ticket: 8, Issue: "owner/project#8", Status: LaunchStatusRunning}
 	return q, storage
 }
 

@@ -490,7 +490,7 @@ func TestMCPLaunchQueueTools(t *testing.T) {
 	if err := json.Unmarshal(result.StructuredContent, &entry); err != nil {
 		t.Fatal(err)
 	}
-	if entry.Ticket == 0 || entry.State != LaunchQueued || entry.RequiredResources[0] != "build:global" {
+	if entry.Ticket == 0 || entry.Status != LaunchStatusQueued || entry.RequiredResources[0] != "build:global" {
 		t.Fatalf("entry = %+v", entry)
 	}
 
@@ -513,7 +513,8 @@ func TestMCPLaunchQueueTools(t *testing.T) {
 	if err := json.Unmarshal(result.StructuredContent, &queueStatus); err != nil {
 		t.Fatal(err)
 	}
-	if len(queueStatus.Entries) != 1 || queueStatus.Entries[0].State != LaunchAbandoned {
+	if len(queueStatus.Entries) != 1 || queueStatus.Entries[0].Status != LaunchStatusTerminal ||
+		queueStatus.Entries[0].Terminal == nil || queueStatus.Entries[0].Terminal.Outcome != OutcomeCancelled {
 		t.Fatalf("cancelled queue = %+v, want the settled ticket reported", queueStatus)
 	}
 }

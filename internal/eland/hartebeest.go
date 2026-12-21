@@ -25,13 +25,14 @@ import (
 // (resume an existing route), Route (start a new run) and Plan (author a route
 // for an issue) is required.
 type HartebeestStart struct {
-	Run         string         `json:"run,omitempty"`
-	Route       string         `json:"route,omitempty"`
-	Plan        *AuthorRequest `json:"plan,omitempty"`
-	LogPath     string         `json:"log_path,omitempty"`
-	ProviderID  string         `json:"provider_id,omitempty"`
-	Report      string         `json:"report,omitempty"`
-	MaxDuration string         `json:"max_duration,omitempty"`
+	Run          string         `json:"run,omitempty"`
+	Route        string         `json:"route,omitempty"`
+	Plan         *AuthorRequest `json:"plan,omitempty"`
+	LogPath      string         `json:"log_path,omitempty"`
+	ProviderID   string         `json:"provider_id,omitempty"`
+	Report       string         `json:"report,omitempty"`
+	MaxDuration  string         `json:"max_duration,omitempty"`
+	DecisionFile string         `json:"decision_file,omitempty"`
 }
 
 // HartebeestResult is the successful start response.
@@ -155,6 +156,21 @@ func (c *HartebeestController) Start(ctx context.Context, request HartebeestStar
 	if hasRun && hasRoute || hasRun && hasPlan || hasRoute && hasPlan || !hasRun && !hasRoute && !hasPlan {
 		return HartebeestResult{}, fmt.Errorf("start_instance takes exactly one of run, route or plan")
 	}
+	decisionFile := ""
+	if strings.TrimSpace(request.DecisionFile) != "" {
+		if !hasRun && !hasRoute {
+			return HartebeestResult{}, fmt.Errorf("a decision file applies to a run or route resume")
+		}
+		clean, err := cleanAbsolute(strings.TrimSpace(request.DecisionFile), "decision file")
+		if err != nil {
+			return HartebeestResult{}, err
+		}
+		info, err := os.Stat(clean)
+		if err != nil || !info.Mode().IsRegular() {
+			return HartebeestResult{}, fmt.Errorf("decision file %q is not a regular file", clean)
+		}
+		decisionFile = clean
+	}
 	mode := "run"
 	target := ""
 	runDir := ""
@@ -244,6 +260,9 @@ func (c *HartebeestController) Start(ctx context.Context, request HartebeestStar
 		}
 		if strings.TrimSpace(request.MaxDuration) != "" {
 			args = append(args, "--max-duration", request.MaxDuration)
+		}
+		if decisionFile != "" {
+			args = append(args, "--decision-file", decisionFile)
 		}
 	}
 	command := exec.Command(c.binary, args...)
