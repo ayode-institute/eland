@@ -13,7 +13,7 @@ live claim. It is deliberately small: it does not author routes itself, dispatch
 work, assign agents or models, restart or kill processes, scan run directories,
 or own the Nyala deferred-delivery queue. It owns only the monitor and one
 recoverable admission queue for issue authoring and route launches. An authoring
-ticket starts Hartebeest's route author; the accepted route continues as a run
+ticket starts Hartebeest's route author; the accepted route continues as a route
 ticket under the same issue.
 
 ## Evidence and refusal

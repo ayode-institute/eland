@@ -17,7 +17,7 @@ authoring and route launches.
 Eland is deliberately small. It does not author routes itself, dispatch work,
 assign agents or models, restart or kill processes, scan run directories, or own
 the Nyala deferred-delivery queue. An authoring ticket starts Hartebeest's route
-author; the accepted route continues as a run ticket under the same issue.
+author; the accepted route continues as a route ticket under the same issue.
 
 ## Layout
 
@@ -53,5 +53,5 @@ needs a registry or a mount constructs a temporary fixture.
 - Eland takes no action it did not record as an `@interventions` row.
 - Eland does not author routes itself, dispatch work, assign agents or models,
   or own the Nyala deferred-delivery queue. An authoring ticket starts Hartebeest's
-  route author; an accepted route continues as a run ticket under the same issue.
+  route author; an accepted route continues as a route ticket under the same issue.
 - A refusal is a first-class result: name the input that was refused.
