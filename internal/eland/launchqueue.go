@@ -24,72 +24,107 @@ import (
 	"github.com/ayode-institute/kudu"
 )
 
-// Launch queue states. The queue is Eland's own in-memory admission state; every
+// Launch queue ticket kinds. The queue is Eland's own admission state; every
 // change is appended to the Sassaby collection _index/@pendingLeases, and a
 // restart replays the newest row per ticket. It is not a Nyala work queue.
 const (
 	LaunchKindRun    = "run"
 	LaunchKindRoute  = "route"
 	LaunchKindAuthor = "author"
-
-	LaunchQueued               = "queued"
-	LaunchActive               = "active"
-	LaunchWaitingForLease      = "waiting-for-lease"
-	LaunchWaitingForDependency = "waiting-for-dependency"
-	LaunchNeedsHuman           = "needs-human"
-	LaunchFailed               = "failed"
-	LaunchCompleted            = "completed"
-	LaunchAbandoned            = "abandoned"
 )
 
-// launchLegacyStates maps old persisted tokens to the canonical state and the
-// internal phase a reader must expose. Writers never emit the old tokens.
-var launchLegacyStates = map[string]struct {
-	state string
-	phase string
-}{
-	"pending":       {state: LaunchQueued},
-	"starting":      {state: LaunchActive, phase: "starting"},
-	"running":       {state: LaunchActive, phase: "running"},
-	"lease-pending": {state: LaunchWaitingForLease},
-	"lease pending": {state: LaunchWaitingForLease},
-	"done":          {state: LaunchCompleted},
-	"cancelled":     {state: LaunchAbandoned},
+// Ticket statuses. Status is the ticket's admission status: it is admitted,
+// running, suspended in its current machine state, or terminal. It is not a
+// machine state and terminality is never inferred from a state name.
+const (
+	LaunchStatusQueued    = "queued"
+	LaunchStatusRunning   = "running"
+	LaunchStatusSuspended = "suspended"
+	LaunchStatusTerminal  = "terminal"
+)
+
+// State kinds are declared by membership in the machine's terminalStates and
+// holdingStates lists. A work state is every other declared state.
+const (
+	StateKindWork     = "work"
+	StateKindHolding  = "holding"
+	StateKindTerminal = "terminal"
+)
+
+// Suspension reasons describe why execution is halted in the current state.
+// They are never machine states.
+const (
+	SuspensionQuestion   = "question"
+	SuspensionDecision   = "decision"
+	SuspensionFailure    = "failure"
+	SuspensionLease      = "lease"
+	SuspensionDependency = "dependency"
+	SuspensionCompletion = "completion"
+)
+
+// Terminal outcomes. Only delivered means the goal was achieved; every other
+// outcome requires an authorised decision.
+const (
+	OutcomeDelivered       = "delivered"
+	OutcomeSuperseded      = "superseded"
+	OutcomeWithdrawn       = "withdrawn"
+	OutcomeDuplicate       = "duplicate"
+	OutcomeNotReproducible = "not-reproducible"
+	OutcomeRejected        = "rejected"
+	OutcomeCancelled       = "cancelled"
+)
+
+// WakeWhenTerminal is the default dependency wake condition: any terminal
+// ticket, whatever its outcome.
+const WakeWhenTerminal = "terminal"
+
+// closedState is the machine state a ticket records when it becomes terminal
+// before it ever entered a route.
+const closedState = "closed"
+
+// launchRecordVersion is the only queue row version this reader accepts. There
+// is no version-1 compatibility path.
+const launchRecordVersion = 2
+
+// LeaseSuspension carries the attributes of a lease wait.
+type LeaseSuspension struct {
+	Pending    []string `json:"pending,omitempty"`
+	HeldBy     string   `json:"heldBy,omitempty"`
+	ExpiresAt  string   `json:"expiresAt,omitempty"`
+	RetryCount int      `json:"retryCount,omitempty"`
 }
 
-// CanonicalLaunchState maps one persisted queue token to the canonical state.
-// A legacy token is returned with its phase so the reader can expose it without
-// rewriting the row.
-func CanonicalLaunchState(raw string) (state, phase string, legacy bool, err error) {
-	switch raw {
-	case LaunchQueued, LaunchActive, LaunchWaitingForLease, LaunchWaitingForDependency,
-		LaunchNeedsHuman, LaunchFailed, LaunchCompleted, LaunchAbandoned:
-		return raw, "", false, nil
-	}
-	if mapped, ok := launchLegacyStates[raw]; ok {
-		return mapped.state, mapped.phase, true, nil
-	}
-	return "", "", false, fmt.Errorf("launch queue state %q is not recognized", raw)
+// DependencySuspension carries the attributes of a dependency wait.
+type DependencySuspension struct {
+	DependsOn string `json:"dependsOn"`
+	WakeWhen  string `json:"wakeWhen"`
 }
 
-// ValidateAbandonedEntry is the write-time authority guard for the queue.
-func ValidateAbandonedEntry(actor, reason, decidedAt string) error {
-	actor = strings.TrimSpace(actor)
-	if !strings.HasPrefix(actor, "human:") && !strings.HasPrefix(actor, "policy:") {
-		return fmt.Errorf("abandonedBy %q must be human:<identity> or policy:<name>", actor)
-	}
-	if strings.TrimSpace(reason) == "" {
-		return fmt.Errorf("abandonReason is required for abandoned")
-	}
-	if _, err := time.Parse(time.RFC3339, strings.TrimSpace(decidedAt)); err != nil {
-		return fmt.Errorf("decidedAt %q is not RFC3339: %v", decidedAt, err)
-	}
-	return nil
+// LaunchSuspension is why execution is halted in the current state. It is never
+// a state and never a terminal.
+type LaunchSuspension struct {
+	Reason      string                `json:"reason"`
+	Since       string                `json:"since,omitempty"`
+	Question    string                `json:"question,omitempty"`
+	Finding     string                `json:"finding,omitempty"`
+	DecisionRef string                `json:"decisionRef,omitempty"`
+	Lease       *LeaseSuspension      `json:"lease,omitempty"`
+	Dependency  *DependencySuspension `json:"dependency,omitempty"`
+}
+
+// LaunchTerminal is the completion a ticket records when it ends. A
+// non-delivery outcome carries the authorised decision that accepted it.
+type LaunchTerminal struct {
+	Outcome      string `json:"outcome"`
+	Delivered    bool   `json:"delivered"`
+	AuthorizedBy string `json:"authorizedBy,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+	DecidedAt    string `json:"decidedAt,omitempty"`
 }
 
 // ValidateDependency is the write-time shape of a dependency wait. The
-// dependency is a canonical issue or route reference; wakeWhen is the terminal
-// state it must reach, normally completed.
+// dependency is a canonical issue or route reference, or a ticket:<n>
+// reference; wakeWhen is `terminal` or one terminal outcome.
 func ValidateDependency(dependsOn, wakeWhen string) (string, string, error) {
 	dependsOn = strings.TrimSpace(dependsOn)
 	wakeWhen = strings.TrimSpace(wakeWhen)
@@ -100,15 +135,100 @@ func ValidateDependency(dependsOn, wakeWhen string) (string, string, error) {
 		return "", "", nil
 	}
 	if wakeWhen == "" {
-		wakeWhen = LaunchCompleted
+		wakeWhen = WakeWhenTerminal
 	}
-	if wakeWhen != LaunchCompleted && wakeWhen != LaunchAbandoned {
-		return "", "", fmt.Errorf("wakeWhen %q is not a terminal state (completed or abandoned)", wakeWhen)
+	if wakeWhen != WakeWhenTerminal && !validOutcome(wakeWhen) {
+		return "", "", fmt.Errorf("wakeWhen %q must be terminal or a terminal outcome", wakeWhen)
 	}
 	return dependsOn, wakeWhen, nil
 }
 
-const launchRecordVersion = 1
+// ValidateSuspension is the write-time shape of a suspension.
+func ValidateSuspension(suspension LaunchSuspension) error {
+	if !validSuspensionReason(suspension.Reason) {
+		return fmt.Errorf("suspension reason %q is not recognized", suspension.Reason)
+	}
+	if strings.TrimSpace(suspension.Since) != "" {
+		if _, err := time.Parse(time.RFC3339, strings.TrimSpace(suspension.Since)); err != nil {
+			return fmt.Errorf("suspension since %q is not RFC3339: %v", suspension.Since, err)
+		}
+	}
+	if suspension.Lease != nil {
+		if strings.TrimSpace(suspension.Lease.ExpiresAt) != "" {
+			if _, err := time.Parse(time.RFC3339, strings.TrimSpace(suspension.Lease.ExpiresAt)); err != nil {
+				return fmt.Errorf("lease expiresAt %q is not RFC3339: %v", suspension.Lease.ExpiresAt, err)
+			}
+		}
+		if suspension.Lease.RetryCount < 0 {
+			return fmt.Errorf("lease retryCount must not be negative")
+		}
+	}
+	if suspension.Dependency != nil {
+		dependsOn, _, err := ValidateDependency(suspension.Dependency.DependsOn, suspension.Dependency.WakeWhen)
+		if err != nil {
+			return err
+		}
+		if dependsOn == "" {
+			return fmt.Errorf("a dependency suspension needs dependsOn")
+		}
+	}
+	return nil
+}
+
+// ValidateTerminal is the completion contract: delivered, or a non-delivery
+// outcome backed by an authorised decision.
+func ValidateTerminal(terminal LaunchTerminal) error {
+	if !validOutcome(terminal.Outcome) {
+		return fmt.Errorf("terminal outcome %q is not recognized", terminal.Outcome)
+	}
+	if terminal.Delivered != (terminal.Outcome == OutcomeDelivered) {
+		return fmt.Errorf("terminal outcome %q and delivered=%t disagree", terminal.Outcome, terminal.Delivered)
+	}
+	if terminal.Delivered {
+		return nil
+	}
+	return validateTerminalAuthority(terminal.AuthorizedBy, terminal.Reason, terminal.DecidedAt)
+}
+
+func validOutcome(outcome string) bool {
+	switch outcome {
+	case OutcomeDelivered, OutcomeSuperseded, OutcomeWithdrawn, OutcomeDuplicate,
+		OutcomeNotReproducible, OutcomeRejected, OutcomeCancelled:
+		return true
+	}
+	return false
+}
+
+func validSuspensionReason(reason string) bool {
+	switch reason {
+	case SuspensionQuestion, SuspensionDecision, SuspensionFailure,
+		SuspensionLease, SuspensionDependency, SuspensionCompletion:
+		return true
+	}
+	return false
+}
+
+func validStateKind(kind string) bool {
+	switch kind {
+	case StateKindWork, StateKindHolding, StateKindTerminal:
+		return true
+	}
+	return false
+}
+
+func validateTerminalAuthority(actor, reason, decidedAt string) error {
+	actor = strings.TrimSpace(actor)
+	if !strings.HasPrefix(actor, "human:") && !strings.HasPrefix(actor, "policy:") {
+		return fmt.Errorf("authorizedBy %q must be human:<identity> or policy:<name>", actor)
+	}
+	if strings.TrimSpace(reason) == "" {
+		return fmt.Errorf("reason is required for a non-delivery completion")
+	}
+	if _, err := time.Parse(time.RFC3339, strings.TrimSpace(decidedAt)); err != nil {
+		return fmt.Errorf("decidedAt %q is not RFC3339: %v", decidedAt, err)
+	}
+	return nil
+}
 
 // PendingLeasesPath is the recoverable launch-queue record inside a Sassaby
 // root, beside _index/@agents and _index/@runs.
@@ -150,48 +270,30 @@ type LaunchEntry struct {
 	MaxDuration       string         `json:"maxDuration,omitempty"`
 	Priority          int            `json:"priority,omitempty"`
 	RequiredResources []string       `json:"requiredResources"`
-	State             string         `json:"state"`
-	// Phase is Eland's internal detail (starting/running); the persisted
-	// workflow state is active.
-	Phase         string   `json:"phase,omitempty"`
-	Action        string   `json:"action,omitempty"`
-	RequestedAt   string   `json:"requestedAt"`
-	UpdatedAt     string   `json:"updatedAt,omitempty"`
-	StartedAt     string   `json:"startedAt,omitempty"`
-	Attempts      int      `json:"attempts"`
-	LastAttemptAt string   `json:"lastAttemptAt,omitempty"`
-	NextAttemptAt string   `json:"nextAttemptAt,omitempty"`
-	LastError     string   `json:"lastError,omitempty"`
-	Blockers      []string `json:"blockers"`
-	Position      int      `json:"position,omitempty"`
-	PID           int      `json:"pid,omitempty"`
-	LogPath       string   `json:"logPath,omitempty"`
-	// Workflow attributes. They are not states.
-	Gate         string   `json:"gate,omitempty"`
-	GateResult   string   `json:"gateResult,omitempty"`
-	Question     string   `json:"question,omitempty"`
-	Finding      string   `json:"finding,omitempty"`
-	PendingLease []string `json:"pendingLease,omitempty"`
-	HeldBy       string   `json:"heldBy,omitempty"`
-	ExpiresAt    string   `json:"expiresAt,omitempty"`
-	RetryCount   int      `json:"retryCount,omitempty"`
-	// Dependency attributes. A waiting-for-dependency entry names the issue or
-	// route it is parked on, the terminal state that wakes it, and when it was
-	// parked. They are attributes, never states.
-	DependsOn     string `json:"dependsOn,omitempty"`
-	WakeWhen      string `json:"wakeWhen,omitempty"`
-	ParkedAt      string `json:"parkedAt,omitempty"`
-	AbandonedBy   string `json:"abandonedBy,omitempty"`
-	AbandonReason string `json:"abandonReason,omitempty"`
-	DecidedAt     string `json:"decidedAt,omitempty"`
+	// Status is the ticket's admission status. State and StateKind name the
+	// machine state and its declared kind; they never imply terminality.
+	Status        string            `json:"status"`
+	State         string            `json:"state,omitempty"`
+	StateKind     string            `json:"stateKind,omitempty"`
+	Suspension    *LaunchSuspension `json:"suspension,omitempty"`
+	Terminal      *LaunchTerminal   `json:"terminal,omitempty"`
+	DecisionFile  string            `json:"decisionFile,omitempty"`
+	Action        string            `json:"action,omitempty"`
+	RequestedAt   string            `json:"requestedAt"`
+	UpdatedAt     string            `json:"updatedAt,omitempty"`
+	StartedAt     string            `json:"startedAt,omitempty"`
+	Attempts      int               `json:"attempts"`
+	LastAttemptAt string            `json:"lastAttemptAt,omitempty"`
+	NextAttemptAt string            `json:"nextAttemptAt,omitempty"`
+	LastError     string            `json:"lastError,omitempty"`
+	Blockers      []string          `json:"blockers"`
+	Position      int               `json:"position,omitempty"`
+	PID           int               `json:"pid,omitempty"`
+	LogPath       string            `json:"logPath,omitempty"`
 	// Reopened records that admission was an explicit new attempt or re-open.
 	// Such a ticket may start even while the issue leaf still records a
-	// terminal state.
+	// terminal status.
 	Reopened bool `json:"reopened,omitempty"`
-	// LegacyState and AuthorityError are reader annotations. appendLocked clears
-	// them before persisting, so they never rewrite historical rows.
-	LegacyState    string `json:"legacyState,omitempty"`
-	AuthorityError string `json:"authorityError,omitempty"`
 }
 
 // LaunchRequest asks to put one run or route in the queue.
@@ -209,16 +311,20 @@ type LaunchRequest struct {
 	RequiredResources []string       `json:"requiredResources,omitempty"`
 	LogPath           string         `json:"logPath,omitempty"`
 	Operation         string         `json:"operation,omitempty"`
-	// DependsOn and WakeWhen admit the entry into waiting-for-dependency instead
-	// of queued. WakeWhen defaults to completed.
+	// DependsOn and WakeWhen admit the entry as a dependency suspension instead
+	// of queued. WakeWhen defaults to terminal.
 	DependsOn string `json:"dependsOn,omitempty"`
 	WakeWhen  string `json:"wakeWhen,omitempty"`
+	// DecisionFile is the authorised decision record that resumes a suspended
+	// run. It is passed to `hartebeest resume --decision-file`.
+	DecisionFile string `json:"decisionFile,omitempty"`
 	// NewAttempt is the caller's explicit decision to start a new attempt for an
-	// issue that already has an active ticket, or whose leaf records a terminal
-	// state. The existing active ticket is superseded in the same transition.
+	// issue that already has an unfinished ticket, or whose leaf records a
+	// terminal status. The existing unfinished ticket is superseded in the same
+	// transition.
 	NewAttempt bool `json:"newAttempt,omitempty"`
 	// Reopen is the explicit re-open that admits an issue whose leaf records a
-	// terminal state. It is synonymous with NewAttempt.
+	// terminal status. It is synonymous with NewAttempt.
 	Reopen bool `json:"reopen,omitempty"`
 }
 
@@ -263,8 +369,8 @@ type LaunchQueue struct {
 	projected map[string]AttemptRecord
 }
 
-// OpenLaunchQueue reads and replays _index/@pendingLeases. A malformed row is
-// refused: a partial queue is worse than a refused enqueue.
+// OpenLaunchQueue reads and replays _index/@pendingLeases. A malformed or
+// version-1 row is refused: a partial queue is worse than a refused enqueue.
 func OpenLaunchQueue(registryRoot, storageRoot string, now func() time.Time, logger *log.Logger) (*LaunchQueue, error) {
 	if registryRoot == "" || !filepath.IsAbs(registryRoot) || filepath.Clean(registryRoot) != registryRoot {
 		return nil, fmt.Errorf("launch queue needs a clean absolute Sassaby root")
@@ -306,27 +412,16 @@ func OpenLaunchQueue(registryRoot, storageRoot string, now func() time.Time, log
 			continue
 		}
 		var entry LaunchEntry
-		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+		decoder := json.NewDecoder(strings.NewReader(line))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&entry); err != nil {
 			return nil, fmt.Errorf("launch queue %s line %d: %w", queue.path, index+1, err)
 		}
 		if entry.Version != launchRecordVersion || entry.Ticket == 0 {
-			return nil, fmt.Errorf("launch queue %s line %d is incomplete", queue.path, index+1)
+			return nil, fmt.Errorf("launch queue %s line %d is version %d, not %d", queue.path, index+1, entry.Version, launchRecordVersion)
 		}
-		state, phase, legacy, stateErr := CanonicalLaunchState(entry.State)
-		if stateErr != nil {
-			return nil, fmt.Errorf("launch queue %s line %d: %w", queue.path, index+1, stateErr)
-		}
-		if legacy {
-			entry.LegacyState = entry.State
-			if entry.Phase == "" {
-				entry.Phase = phase
-			}
-		}
-		entry.State = state
-		if entry.State == LaunchAbandoned {
-			if err := ValidateAbandonedEntry(entry.AbandonedBy, entry.AbandonReason, entry.DecidedAt); err != nil {
-				entry.AuthorityError = err.Error()
-			}
+		if err := validateLaunchEntry(entry); err != nil {
+			return nil, fmt.Errorf("launch queue %s line %d: %w", queue.path, index+1, err)
 		}
 		queue.entries[entry.Ticket] = entry
 		if entry.Ticket >= queue.nextTicket {
@@ -334,6 +429,44 @@ func OpenLaunchQueue(registryRoot, storageRoot string, now func() time.Time, log
 		}
 	}
 	return queue, nil
+}
+
+// validateLaunchEntry enforces the row contract on write and on recovery. Status
+// alone decides whether a row is unfinished or terminal; state and stateKind
+// describe the machine state and never imply terminality.
+func validateLaunchEntry(entry LaunchEntry) error {
+	switch entry.Status {
+	case LaunchStatusQueued, LaunchStatusRunning:
+		if entry.Suspension != nil || entry.Terminal != nil {
+			return fmt.Errorf("ticket %d is %s and carries a suspension or terminal", entry.Ticket, entry.Status)
+		}
+	case LaunchStatusSuspended:
+		if entry.Suspension == nil || entry.Terminal != nil {
+			return fmt.Errorf("ticket %d is suspended and needs a suspension and no terminal", entry.Ticket)
+		}
+		if err := ValidateSuspension(*entry.Suspension); err != nil {
+			return fmt.Errorf("ticket %d suspension: %w", entry.Ticket, err)
+		}
+	case LaunchStatusTerminal:
+		if entry.Terminal == nil || entry.Suspension != nil {
+			return fmt.Errorf("ticket %d is terminal and needs a terminal and no suspension", entry.Ticket)
+		}
+		if err := ValidateTerminal(*entry.Terminal); err != nil {
+			return fmt.Errorf("ticket %d terminal: %w", entry.Ticket, err)
+		}
+		if strings.TrimSpace(entry.State) == "" {
+			return fmt.Errorf("ticket %d is terminal and names no state", entry.Ticket)
+		}
+	default:
+		return fmt.Errorf("ticket %d status %q is not queued, running, suspended or terminal", entry.Ticket, entry.Status)
+	}
+	if (strings.TrimSpace(entry.State) == "") != (strings.TrimSpace(entry.StateKind) == "") {
+		return fmt.Errorf("ticket %d declares state and stateKind together", entry.Ticket)
+	}
+	if entry.StateKind != "" && !validStateKind(entry.StateKind) {
+		return fmt.Errorf("ticket %d stateKind %q is not work, holding or terminal", entry.Ticket, entry.StateKind)
+	}
+	return nil
 }
 
 // Path is the Sassaby collection this queue recovers from.
@@ -380,8 +513,16 @@ func (q *LaunchQueue) projectLocked() {
 	for issue, entry := range current {
 		row := AttemptRecord{
 			Version: attemptRecordVersion, Issue: issue, Ticket: entry.Ticket,
-			Kind: entry.Kind, State: entry.State, Phase: entry.Phase,
+			Kind: entry.Kind, Status: entry.Status, State: entry.State, StateKind: entry.StateKind,
 			RequestedAt: entry.RequestedAt, TS: entry.UpdatedAt,
+		}
+		if entry.Suspension != nil {
+			suspension := *entry.Suspension
+			row.Suspension = &suspension
+		}
+		if entry.Terminal != nil {
+			terminal := *entry.Terminal
+			row.Terminal = &terminal
 		}
 		if last, ok := q.projected[issue]; ok && sameAttemptProjection(last, row) {
 			continue
@@ -492,7 +633,7 @@ func (q *LaunchQueue) TransferTerminal() {
 	}
 	pending := make([]LaunchEntry, 0)
 	for _, entry := range q.entries {
-		if terminalLaunchState(entry.State) && !q.transferred[entry.Ticket] {
+		if terminalLaunchStatus(entry.Status) && !q.transferred[entry.Ticket] {
 			pending = append(pending, entry)
 		}
 	}
@@ -509,8 +650,9 @@ func (q *LaunchQueue) TransferTerminal() {
 	}
 }
 
-// Enqueue stores one request idempotently. An active entry with the same key is
-// returned rather than given a second ticket.
+// Enqueue stores one request idempotently. An unfinished entry with the same
+// key is returned rather than given a second ticket. A request that names a
+// decision file resumes a suspended ticket in place.
 func (q *LaunchQueue) Enqueue(request LaunchRequest) (LaunchEntry, bool, error) {
 	kind, path, err := launchTarget(request)
 	if err != nil {
@@ -534,6 +676,10 @@ func (q *LaunchQueue) Enqueue(request LaunchRequest) (LaunchEntry, bool, error) 
 		author.Issue = issue
 		author.Cwd = path
 		request.Author = &author
+	}
+	decisionFile, err := cleanDecisionFile(request.DecisionFile, kind)
+	if err != nil {
+		return LaunchEntry{}, false, err
 	}
 	resources := request.RequiredResources
 	if len(resources) == 0 {
@@ -576,13 +722,13 @@ func (q *LaunchQueue) Enqueue(request LaunchRequest) (LaunchEntry, bool, error) 
 	defer q.projectLocked()
 	if issue != "" && !explicit {
 		leafState := ""
-		if hasSnapshot && terminalLaunchState(snapshot.State) {
+		if hasSnapshot && snapshot.DecodeError == "" && terminalLaunchStatus(snapshot.Status) {
 			leafState = snapshot.State
 		}
 		recorded, hasTicket := q.terminalTicketLocked(issue)
 		if leafState == "" && !authoritativeLeaf {
 			// The issue leaf has not been published; an existing ticket's run
-			// directory can still record the terminal state that started this
+			// directory can still record the terminal status that started this
 			// condition.
 			for _, entry := range q.entries {
 				if entry.Issue != issue {
@@ -600,48 +746,53 @@ func (q *LaunchQueue) Enqueue(request LaunchRequest) (LaunchEntry, bool, error) 
 		}
 		if leafState == "" && !hasSnapshot && hasTicket {
 			// No leaf record survives: the terminal ticket is the durable
-			// evidence that the issue already finished. An active ticket means
-			// the issue was already re-opened, so it is returned below instead.
-			if _, active := q.oldestActiveForIssueLocked(issue); !active {
+			// evidence that the issue already finished. An unfinished ticket
+			// means the issue was already re-opened, so it is returned below.
+			if _, active := q.oldestUnfinishedForIssueLocked(issue); !active {
 				leafState = recorded.State
+				if recorded.Terminal != nil {
+					snapshot = workflowSnapshot{State: recorded.State, Status: LaunchStatusTerminal, Terminal: recorded.Terminal}
+				}
 			}
 		}
 		if leafState != "" {
+			outcome := ""
+			if snapshot.Terminal != nil {
+				outcome = snapshot.Terminal.Outcome
+			}
 			if hasTicket {
-				return LaunchEntry{}, false, fmt.Errorf(
-					"issue %s is not launchable: terminal state %s recorded by ticket %d; enqueue requires an explicit re-open",
-					issue, leafState, recorded.Ticket)
+				return LaunchEntry{}, false, terminalLaunchRefusal(issue, leafState, outcome, fmt.Sprintf("ticket %d", recorded.Ticket))
 			}
 			if ticket, ok := q.runTicketLocked(issue, snapshot.Run); ok {
-				return LaunchEntry{}, false, fmt.Errorf(
-					"issue %s is not launchable: terminal state %s recorded by ticket %d; enqueue requires an explicit re-open",
-					issue, leafState, ticket)
+				return LaunchEntry{}, false, terminalLaunchRefusal(issue, leafState, outcome, fmt.Sprintf("ticket %d", ticket))
 			}
 			if ticket, ok := q.newestTicketLocked(issue); ok {
-				return LaunchEntry{}, false, fmt.Errorf(
-					"issue %s is not launchable: terminal state %s recorded by ticket %d; enqueue requires an explicit re-open",
-					issue, leafState, ticket)
+				return LaunchEntry{}, false, terminalLaunchRefusal(issue, leafState, outcome, fmt.Sprintf("ticket %d", ticket))
 			}
-			return LaunchEntry{}, false, fmt.Errorf(
-				"issue %s is not launchable: terminal state %s recorded by the issue leaf and no queue ticket recorded it; enqueue requires an explicit re-open",
-				issue, leafState)
+			return LaunchEntry{}, false, terminalLaunchRefusal(issue, leafState, outcome, "the issue leaf and no queue ticket")
 		}
 	}
 	for _, existing := range q.entries {
-		if existing.IdempotencyKey == key && activeLaunchState(existing.State) {
-			return existing, false, nil
+		if existing.IdempotencyKey != key || terminalLaunchStatus(existing.Status) {
+			continue
 		}
+		if decisionFile != "" && !explicit && existing.Status == LaunchStatusSuspended {
+			return q.resumeSuspendedLocked(existing, decisionFile)
+		}
+		return existing, false, nil
 	}
 	if issue != "" && !explicit {
-		if existing, ok := q.oldestActiveForIssueLocked(issue); ok {
+		if existing, ok := q.oldestUnfinishedForIssueLocked(issue); ok {
 			return existing, false, nil
 		}
 	}
-	now := q.now().UTC().Format(time.RFC3339Nano)
-	state, action, parkedAt := LaunchQueued, "enqueue", ""
-	if dependsOn != "" {
-		state, action, parkedAt = LaunchWaitingForDependency, "parked", now
+	if decisionFile != "" && kind == LaunchKindRoute {
+		return LaunchEntry{}, false, fmt.Errorf("a decision file applies to a suspended route, not a new route")
 	}
+	if decisionFile != "" && kind == LaunchKindAuthor {
+		return LaunchEntry{}, false, fmt.Errorf("a decision file applies to a suspended run or route, not an authoring ticket")
+	}
+	now := q.now().UTC().Format(time.RFC3339Nano)
 	ticket := q.nextTicket
 	if kind == LaunchKindAuthor && logPath == "" {
 		logPath, err = q.authorLogPathLocked(issue, ticket)
@@ -650,10 +801,10 @@ func (q *LaunchQueue) Enqueue(request LaunchRequest) (LaunchEntry, bool, error) 
 		}
 	}
 	if issue != "" && explicit {
-		// A legitimate new attempt supersedes the issue's active tickets in the
-		// same transition. Settlement is a policy decision, and the row says so.
-		q.settleIssueLocked(issue, LaunchAbandoned, "policy:superseded",
-			fmt.Sprintf("superseded by ticket %d", ticket), now, 0)
+		// A legitimate new attempt supersedes the issue's unfinished tickets in
+		// the same transition. Settlement is a policy decision, and the row says
+		// so.
+		q.settleIssueLocked(issue, 0, fmt.Sprintf("superseded by ticket %d", ticket), now, q.now())
 	}
 	entry := LaunchEntry{
 		Version: launchRecordVersion, Ticket: ticket, IdempotencyKey: key,
@@ -661,9 +812,16 @@ func (q *LaunchQueue) Enqueue(request LaunchRequest) (LaunchEntry, bool, error) 
 		Author: request.Author, ProviderID: request.ProviderID,
 		Report: request.Report, MaxDuration: request.MaxDuration,
 		Priority: request.Priority, RequiredResources: resources,
-		State: state, Action: action, RequestedAt: now, UpdatedAt: now,
-		DependsOn: dependsOn, WakeWhen: wakeWhen, ParkedAt: parkedAt,
-		Blockers: []string{}, LogPath: logPath, Reopened: explicit,
+		Status: LaunchStatusQueued, Action: "enqueue", RequestedAt: now, UpdatedAt: now,
+		DecisionFile: decisionFile, Blockers: []string{}, LogPath: logPath, Reopened: explicit,
+	}
+	if dependsOn != "" {
+		entry.Status = LaunchStatusSuspended
+		entry.Action = "parked"
+		entry.Suspension = &LaunchSuspension{
+			Reason: SuspensionDependency, Since: now,
+			Dependency: &DependencySuspension{DependsOn: dependsOn, WakeWhen: wakeWhen},
+		}
 	}
 	if err := q.appendLocked(&entry); err != nil {
 		return LaunchEntry{}, false, err
@@ -671,6 +829,51 @@ func (q *LaunchQueue) Enqueue(request LaunchRequest) (LaunchEntry, bool, error) 
 	q.entries[entry.Ticket] = entry
 	q.nextTicket++
 	return entry, true, nil
+}
+
+func terminalLaunchRefusal(issue, state, outcome, recordedBy string) error {
+	terminal := state
+	if outcome != "" {
+		terminal = fmt.Sprintf("%s (%s)", state, outcome)
+	}
+	return fmt.Errorf("issue %s is not launchable: terminal state %s recorded by %s; enqueue requires an explicit re-open", issue, terminal, recordedBy)
+}
+
+// resumeSuspendedLocked requeues a suspended ticket with the authorised decision
+// that resumes it. The decision reference stays on the ticket so the scheduler
+// passes it to `hartebeest resume --decision-file`.
+func (q *LaunchQueue) resumeSuspendedLocked(entry LaunchEntry, decisionFile string) (LaunchEntry, bool, error) {
+	now := q.now().UTC().Format(time.RFC3339Nano)
+	entry.Status = LaunchStatusQueued
+	entry.Suspension = nil
+	entry.DecisionFile = decisionFile
+	entry.Action = "resume"
+	entry.PID = 0
+	entry.Blockers = []string{}
+	entry.LastError = ""
+	entry.NextAttemptAt = ""
+	entry.UpdatedAt = now
+	if err := q.appendLocked(&entry); err != nil {
+		return LaunchEntry{}, false, err
+	}
+	q.entries[entry.Ticket] = entry
+	return entry, false, nil
+}
+
+// cleanDecisionFile validates the authorised decision record a resume carries.
+func cleanDecisionFile(value, kind string) (string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", nil
+	}
+	if !filepath.IsAbs(value) || filepath.Clean(value) != value {
+		return "", fmt.Errorf("decision file %q must be a clean absolute path", value)
+	}
+	info, err := os.Stat(value)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", fmt.Errorf("decision file %q is not a regular file", value)
+	}
+	return value, nil
 }
 
 // AcceptAuthoredRoute is the authoring-to-route handoff. It completes one
@@ -695,8 +898,8 @@ func (q *LaunchQueue) AcceptAuthoredRoute(ticket uint64, routePath string, at ti
 	if author.Kind != LaunchKindAuthor {
 		return LaunchEntry{}, fmt.Errorf("ticket %d is %q, not an authoring ticket", ticket, author.Kind)
 	}
-	if !activeLaunchState(author.State) {
-		return LaunchEntry{}, fmt.Errorf("authoring ticket %d is already %s", ticket, author.State)
+	if terminalLaunchStatus(author.Status) {
+		return LaunchEntry{}, fmt.Errorf("authoring ticket %d is already terminal", ticket)
 	}
 	if issue, _ := readHartebeestLeaf(filepath.Dir(routePath)); issue != "" && issue != author.Issue {
 		return LaunchEntry{}, fmt.Errorf("accepted route names issue %s, but ticket %d is for %s", issue, ticket, author.Issue)
@@ -706,23 +909,24 @@ func (q *LaunchQueue) AcceptAuthoredRoute(ticket uint64, routePath string, at ti
 		return LaunchEntry{}, err
 	}
 	now := at.UTC().Format(time.RFC3339Nano)
-	author.State = LaunchCompleted
-	author.Phase = ""
+	terminal := LaunchTerminal{Outcome: OutcomeDelivered, Delivered: true, DecidedAt: now}
+	author.Status = LaunchStatusTerminal
+	author.State = closedState
+	author.StateKind = StateKindTerminal
+	author.Terminal = &terminal
+	author.Suspension = nil
 	author.Action = "author-accepted"
 	author.PID = 0
 	author.Blockers = []string{}
-	author.PendingLease = nil
-	author.HeldBy = ""
-	author.ExpiresAt = ""
-	author.RetryCount = 0
-	author.Question = ""
-	author.Finding = ""
 	author.LastError = ""
 	author.UpdatedAt = now
 	if err := q.appendLocked(&author); err != nil {
 		return LaunchEntry{}, err
 	}
 	q.entries[ticket] = author
+	// The accepted authoring attempt is the issue's finished attempt; a sibling
+	// ticket is superseded in the same transition.
+	q.settleIssueLocked(author.Issue, ticket, fmt.Sprintf("ticket %d accepted the issue's route", ticket), now, at)
 
 	runTicket := q.nextTicket
 	q.nextTicket++
@@ -733,7 +937,7 @@ func (q *LaunchQueue) AcceptAuthoredRoute(ticket uint64, routePath string, at ti
 		Issue: author.Issue, Priority: author.Priority,
 		ProviderID: author.ProviderID, Report: author.Report, MaxDuration: author.MaxDuration,
 		RequiredResources: normalizeResources(resources),
-		State:             LaunchQueued, Action: "enqueue", RequestedAt: now, UpdatedAt: now,
+		Status:            LaunchStatusQueued, Action: "enqueue", RequestedAt: now, UpdatedAt: now,
 		Blockers: []string{},
 	}
 	if err := q.appendLocked(&entry); err != nil {
@@ -743,10 +947,11 @@ func (q *LaunchQueue) AcceptAuthoredRoute(ticket uint64, routePath string, at ti
 	return entry, nil
 }
 
-// Cancel makes an entry terminal without touching the leaf or any run. A live
+// Cancel makes an entry terminal with an authorised non-delivery outcome. A live
 // Hartebeest process must be stopped first; cancellation is not a process kill.
-// The actor and reason are the authorized decision: an agent may propose
-// abandonment through needs-human, but only human:/policy: may cancel here.
+// The actor and reason are the authorised decision: an agent may propose a
+// cancellation through a decision suspension, but only human:/policy: may write
+// the terminal.
 func (q *LaunchQueue) Cancel(ticket uint64, actor, reason string) (LaunchEntry, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -755,36 +960,41 @@ func (q *LaunchQueue) Cancel(ticket uint64, actor, reason string) (LaunchEntry, 
 	if !ok {
 		return LaunchEntry{}, fmt.Errorf("no queue entry for ticket %d", ticket)
 	}
-	if entry.State == LaunchAbandoned || entry.State == LaunchCompleted {
-		return entry, fmt.Errorf("ticket %d is already terminal (%s)", ticket, entry.State)
+	if terminalLaunchStatus(entry.Status) {
+		outcome := ""
+		if entry.Terminal != nil {
+			outcome = entry.Terminal.Outcome
+		}
+		return entry, fmt.Errorf("ticket %d is already terminal (%s)", ticket, outcome)
 	}
-	if entry.PID > 0 && entry.State == LaunchActive {
+	if entry.PID > 0 {
 		return entry, fmt.Errorf("ticket %d is owned by a live Hartebeest process (pid %d); stop it first", ticket, entry.PID)
 	}
 	now := q.now().UTC().Format(time.RFC3339Nano)
-	if err := ValidateAbandonedEntry(actor, reason, now); err != nil {
+	terminal := LaunchTerminal{
+		Outcome: OutcomeCancelled, Delivered: false,
+		AuthorizedBy: strings.TrimSpace(actor), Reason: strings.TrimSpace(reason), DecidedAt: now,
+	}
+	if err := ValidateTerminal(terminal); err != nil {
 		return entry, err
 	}
-	entry.State = LaunchAbandoned
-	entry.Phase = ""
+	entry.Status = LaunchStatusTerminal
+	entry.Terminal = &terminal
+	entry.Suspension = nil
+	if strings.TrimSpace(entry.State) == "" {
+		entry.State, entry.StateKind = closedState, StateKindTerminal
+	}
 	entry.Action = "cancel"
-	entry.AbandonedBy = strings.TrimSpace(actor)
-	entry.AbandonReason = strings.TrimSpace(reason)
-	entry.DecidedAt = now
 	entry.PID = 0
 	entry.Blockers = []string{}
-	entry.PendingLease = nil
-	entry.HeldBy = ""
-	entry.ExpiresAt = ""
-	entry.RetryCount = 0
 	entry.LastError = ""
-	entry.Question = ""
-	entry.Finding = ""
 	entry.UpdatedAt = now
 	if err := q.appendLocked(&entry); err != nil {
 		return entry, err
 	}
 	q.entries[ticket] = entry
+	q.settleIssueLocked(entry.Issue, ticket,
+		fmt.Sprintf("ticket %d cancelled the issue's attempt", ticket), terminal.DecidedAt, q.now())
 	return entry, nil
 }
 
@@ -806,9 +1016,9 @@ func (q *LaunchQueue) authorLogPathLocked(issue string, ticket uint64) (string, 
 	return filepath.Join(dir, fmt.Sprintf("author-%d.log", ticket)), nil
 }
 
-// Entries returns every ticket: active entries first, sorted by priority then
-// ticket with positions filled in, followed by the settled rows. A settled
-// ticket is reported with its terminal state, not omitted.
+// Entries returns every ticket: unfinished entries first, sorted by priority
+// then ticket with positions filled in, followed by the terminal rows. A
+// terminal ticket is reported with its terminal, not omitted.
 func (q *LaunchQueue) Entries() []LaunchEntry {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -821,8 +1031,8 @@ func (q *LaunchQueue) entriesLocked() []LaunchEntry {
 		entries = append(entries, entry)
 	}
 	sort.SliceStable(entries, func(left, right int) bool {
-		leftActive := activeLaunchState(entries[left].State)
-		rightActive := activeLaunchState(entries[right].State)
+		leftActive := !terminalLaunchStatus(entries[left].Status)
+		rightActive := !terminalLaunchStatus(entries[right].Status)
 		if leftActive != rightActive {
 			return leftActive
 		}
@@ -833,7 +1043,7 @@ func (q *LaunchQueue) entriesLocked() []LaunchEntry {
 	})
 	position := 0
 	for index := range entries {
-		if activeLaunchState(entries[index].State) {
+		if !terminalLaunchStatus(entries[index].Status) {
 			position++
 			entries[index].Position = position
 			continue
@@ -866,13 +1076,14 @@ func (q *LaunchQueue) SetScan(at time.Time, failure error) {
 	}
 }
 
-// RefreshBlockers recomputes the blocker set of every pending entry and appends
-// a row only when it changes.
+// RefreshBlockers recomputes the blocker set of every queued entry and appends a
+// row only when it changes. A suspension carries its own attributes and is not
+// a resource block.
 func (q *LaunchQueue) RefreshBlockers(held map[string]bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for ticket, entry := range q.entries {
-		if entry.State != LaunchQueued && entry.State != LaunchWaitingForLease {
+		if entry.Status != LaunchStatusQueued {
 			continue
 		}
 		if entry.PID > 0 {
@@ -893,20 +1104,21 @@ func (q *LaunchQueue) RefreshBlockers(held map[string]bool) {
 	}
 }
 
-// ClaimNext starts the oldest eligible entry. It marks the entry starting and
-// returns it; the caller launches Hartebeest outside the queue lock.
+// ClaimNext starts the oldest eligible queued entry. A suspended ticket is
+// never claimed: it resumes only when a decision requeues it. It marks the entry
+// running and returns it; the caller launches Hartebeest outside the queue lock.
 func (q *LaunchQueue) ClaimNext(at time.Time, held map[string]bool) (LaunchEntry, bool, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	defer q.projectLocked()
 	for _, entry := range q.entriesLocked() {
-		if entry.State != LaunchQueued && entry.State != LaunchWaitingForLease {
+		if entry.Status != LaunchStatusQueued {
 			continue
 		}
 		if entry.PID > 0 || len(entry.Blockers) > 0 {
 			continue
 		}
-		// An issue whose leaf records a terminal state is not launched again
+		// An issue whose leaf records a terminal status is not launched again
 		// unless the ticket was admitted as an explicit new attempt.
 		if entry.Issue != "" && !entry.Reopened {
 			if _, terminal := q.entryTerminalSnapshot(entry); terminal {
@@ -919,15 +1131,10 @@ func (q *LaunchQueue) ClaimNext(at time.Time, held map[string]bool) (LaunchEntry
 				continue
 			}
 		}
-		entry.State = LaunchActive
-		entry.Phase = "starting"
+		entry.Status = LaunchStatusRunning
+		entry.Suspension = nil
 		entry.Action = "starting"
-		entry.PendingLease = nil
-		entry.HeldBy = ""
-		entry.ExpiresAt = ""
-		entry.RetryCount = 0
-		entry.Question = ""
-		entry.Finding = ""
+		entry.Blockers = []string{}
 		entry.Attempts++
 		entry.LastAttemptAt = at.UTC().Format(time.RFC3339Nano)
 		entry.StartedAt = ""
@@ -952,8 +1159,8 @@ func (q *LaunchQueue) MarkStarted(ticket uint64, result HartebeestResult, at tim
 	if !ok {
 		return
 	}
-	entry.State = LaunchActive
-	entry.Phase = "running"
+	entry.Status = LaunchStatusRunning
+	entry.Suspension = nil
 	entry.Action = "start"
 	entry.PID = result.PID
 	entry.RunDir = result.Run
@@ -967,12 +1174,6 @@ func (q *LaunchQueue) MarkStarted(ticket uint64, result HartebeestResult, at tim
 	entry.LogPath = result.LogPath
 	entry.LastError = ""
 	entry.Blockers = []string{}
-	entry.PendingLease = nil
-	entry.HeldBy = ""
-	entry.ExpiresAt = ""
-	entry.RetryCount = 0
-	entry.Question = ""
-	entry.Finding = ""
 	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
 	if err := q.appendLocked(&entry); err != nil {
 		q.logger.Printf("eland: launch queue append: %v", err)
@@ -981,8 +1182,132 @@ func (q *LaunchQueue) MarkStarted(ticket uint64, result HartebeestResult, at tim
 	}
 }
 
-// MarkStartFailed records a refused launch and schedules a bounded retry.
+// MarkStartFailed records a refused launch and schedules a bounded retry. When
+// the attempt budget is spent the ticket is suspended with reason=failure; it is
+// never marked done.
 func (q *LaunchQueue) MarkStartFailed(ticket uint64, reason string, at time.Time, backoff time.Duration, maxAttempts int) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	defer q.projectLocked()
+	entry, ok := q.entries[ticket]
+	if !ok || terminalLaunchStatus(entry.Status) {
+		return
+	}
+	entry.PID = 0
+	entry.LastError = reason
+	if maxAttempts > 0 && entry.Attempts >= maxAttempts {
+		q.markSuspendedLocked(&entry, 0, "", "", LaunchSuspension{
+			Reason: SuspensionFailure, Finding: reason,
+		}, "failed")
+		return
+	}
+	entry.Status = LaunchStatusQueued
+	entry.Suspension = nil
+	entry.Action = "start-failed"
+	delay := backoff
+	if delay <= 0 {
+		delay = 30 * time.Second
+	}
+	for attempt := 1; attempt < entry.Attempts; attempt++ {
+		delay *= 2
+		if delay >= 10*time.Minute {
+			delay = 10 * time.Minute
+			break
+		}
+	}
+	entry.NextAttemptAt = at.Add(delay).UTC().Format(time.RFC3339Nano)
+	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
+	if err := q.appendLocked(&entry); err != nil {
+		q.logger.Printf("eland: launch queue append: %v", err)
+	} else {
+		q.entries[ticket] = entry
+	}
+}
+
+// ResumeLeaseWaits requeues every lease-suspended ticket whose pending keys are
+// no longer held. A live Hartebeest process is left alone: it retries the lease
+// itself. A lease wait is a suspension, not a decision, so the queue may resume
+// it without an operator.
+func (q *LaunchQueue) ResumeLeaseWaits(held map[string]bool) []uint64 {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	defer q.projectLocked()
+	moved := make([]uint64, 0)
+	now := q.now().UTC().Format(time.RFC3339Nano)
+	for ticket, entry := range q.entries {
+		if entry.Status != LaunchStatusSuspended || entry.PID > 0 ||
+			entry.Suspension == nil || entry.Suspension.Reason != SuspensionLease {
+			continue
+		}
+		var pending []string
+		if entry.Suspension.Lease != nil {
+			pending = entry.Suspension.Lease.Pending
+		}
+		blocked := false
+		for _, resource := range pending {
+			if held[resource] {
+				blocked = true
+				break
+			}
+		}
+		if blocked {
+			continue
+		}
+		entry.Status = LaunchStatusQueued
+		entry.Suspension = nil
+		entry.Action = "lease-acquired"
+		entry.Blockers = []string{}
+		entry.UpdatedAt = now
+		if err := q.appendLocked(&entry); err != nil {
+			q.logger.Printf("eland: launch queue append: %v", err)
+			continue
+		}
+		q.entries[ticket] = entry
+		moved = append(moved, ticket)
+	}
+	return moved
+}
+
+// MarkRunning returns a live process with no suspension to running in its
+// current machine state.
+func (q *LaunchQueue) MarkRunning(ticket uint64, pid int, state, stateKind string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	defer q.projectLocked()
+	q.markRunningLocked(ticket, pid, state, stateKind)
+}
+
+func (q *LaunchQueue) markRunningLocked(ticket uint64, pid int, state, stateKind string) {
+	entry, ok := q.entries[ticket]
+	if !ok || terminalLaunchStatus(entry.Status) {
+		return
+	}
+	nextState, nextKind := state, stateKind
+	if strings.TrimSpace(nextState) == "" {
+		nextState, nextKind = entry.State, entry.StateKind
+	}
+	if entry.Status == LaunchStatusRunning && entry.PID == pid &&
+		entry.State == nextState && entry.StateKind == nextKind {
+		return
+	}
+	entry.Status = LaunchStatusRunning
+	entry.Suspension = nil
+	entry.Action = "running"
+	entry.PID = pid
+	entry.State, entry.StateKind = nextState, nextKind
+	entry.Blockers = []string{}
+	entry.LastError = ""
+	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
+	if err := q.appendLocked(&entry); err != nil {
+		q.logger.Printf("eland: launch queue append: %v", err)
+	} else {
+		q.entries[ticket] = entry
+	}
+}
+
+// MarkSuspended records why execution is halted in the current state. The
+// ticket remains active and resumable; it is never a terminal.
+func (q *LaunchQueue) MarkSuspended(ticket uint64, pid int, state, stateKind string, suspension LaunchSuspension) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	defer q.projectLocked()
@@ -990,82 +1315,183 @@ func (q *LaunchQueue) MarkStartFailed(ticket uint64, reason string, at time.Time
 	if !ok {
 		return
 	}
-	entry.PID = 0
-	entry.LastError = reason
-	entry.PendingLease = nil
-	entry.HeldBy = ""
-	entry.ExpiresAt = ""
-	entry.RetryCount = 0
-	entry.Question = ""
-	entry.Finding = ""
-	if maxAttempts > 0 && entry.Attempts >= maxAttempts {
-		entry.State = LaunchFailed
-		entry.Phase = ""
-		entry.Action = "failed"
-	} else {
-		entry.State = LaunchQueued
-		entry.Phase = ""
-		entry.Action = "start-failed"
-		delay := backoff
-		if delay <= 0 {
-			delay = 30 * time.Second
-		}
-		for attempt := 1; attempt < entry.Attempts; attempt++ {
-			delay *= 2
-			if delay >= 10*time.Minute {
-				delay = 10 * time.Minute
-				break
-			}
-		}
-		entry.NextAttemptAt = at.Add(delay).UTC().Format(time.RFC3339Nano)
+	q.markSuspendedLocked(&entry, pid, state, stateKind, suspension, "suspended")
+}
+
+func (q *LaunchQueue) markSuspendedLocked(entry *LaunchEntry, pid int, state, stateKind string, suspension LaunchSuspension, action string) {
+	if terminalLaunchStatus(entry.Status) {
+		return
 	}
+	if strings.TrimSpace(suspension.Since) == "" {
+		suspension.Since = q.now().UTC().Format(time.RFC3339Nano)
+	}
+	if err := ValidateSuspension(suspension); err != nil {
+		q.logger.Printf("eland: ticket %d suspension refused: %v", entry.Ticket, err)
+		return
+	}
+	if suspension.Dependency != nil {
+		dependsOn, wakeWhen, err := ValidateDependency(suspension.Dependency.DependsOn, suspension.Dependency.WakeWhen)
+		if err != nil {
+			q.logger.Printf("eland: ticket %d dependency suspension refused: %v", entry.Ticket, err)
+			return
+		}
+		suspension.Dependency.DependsOn, suspension.Dependency.WakeWhen = dependsOn, wakeWhen
+	}
+	nextState, nextKind := state, stateKind
+	if strings.TrimSpace(nextState) == "" {
+		nextState, nextKind = entry.State, entry.StateKind
+	}
+	if entry.Status == LaunchStatusSuspended && entry.PID == pid &&
+		entry.State == nextState && entry.StateKind == nextKind &&
+		sameSuspension(entry.Suspension, &suspension) {
+		return
+	}
+	entry.Status = LaunchStatusSuspended
+	entry.Suspension = &suspension
+	entry.Action = action
+	entry.PID = pid
+	entry.State, entry.StateKind = nextState, nextKind
+	entry.Blockers = []string{}
+	entry.NextAttemptAt = ""
+	entry.LastError = ""
 	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
-	if err := q.appendLocked(&entry); err != nil {
+	if err := q.appendLocked(entry); err != nil {
 		q.logger.Printf("eland: launch queue append: %v", err)
 	} else {
-		q.entries[ticket] = entry
+		q.entries[entry.Ticket] = *entry
 	}
 }
 
-// SettleIssue settles every active ticket of one issue with an appended row.
-// A completed route completes them; any other terminal outcome abandons them.
-// It never rewrites an earlier row.
-func (q *LaunchQueue) SettleIssue(issue, state, actor, reason, decidedAt string) []LaunchEntry {
+// MarkLeasePending records a lease suspension. The pending keys, holder, expiry
+// and retry count are suspension attributes, never states.
+func (q *LaunchQueue) MarkLeasePending(ticket uint64, pid int, state, stateKind string, pendingLease []string, heldBy, expiresAt string, retryCount int, reason string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	settled := q.settleIssueLocked(issue, state, actor, reason, decidedAt, 0)
+	defer q.projectLocked()
+	entry, ok := q.entries[ticket]
+	if !ok {
+		return
+	}
+	pendingLease = normalizeResources(pendingLease)
+	suspension := LaunchSuspension{
+		Reason: SuspensionLease, Finding: reason,
+		Lease: &LeaseSuspension{
+			Pending: pendingLease, HeldBy: heldBy, ExpiresAt: expiresAt, RetryCount: retryCount,
+		},
+	}
+	q.markSuspendedLocked(&entry, pid, state, stateKind, suspension, "lease-wait")
+}
+
+// MarkWaitingForDependency records a dependency suspension. The dependency is
+// named by the writer; it is never inferred. A dependency wait with no named
+// dependency is a decision for the operator, never a wait the scheduler
+// pretends to evaluate.
+func (q *LaunchQueue) MarkWaitingForDependency(ticket uint64, pid int, state, stateKind, dependsOn, wakeWhen, reason string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	defer q.projectLocked()
+	entry, ok := q.entries[ticket]
+	if !ok {
+		return
+	}
+	dependsOn, wakeWhen, err := ValidateDependency(dependsOn, wakeWhen)
+	if err != nil || dependsOn == "" {
+		finding := reason
+		if err != nil {
+			finding = err.Error()
+		} else {
+			finding = "a dependency wait named no dependency"
+		}
+		q.markSuspendedLocked(&entry, 0, state, stateKind, LaunchSuspension{
+			Reason:   SuspensionDecision,
+			Question: "The writer recorded a dependency wait without a named dependency; inspect the run.",
+			Finding:  finding,
+		}, "suspended")
+		return
+	}
+	q.markSuspendedLocked(&entry, pid, state, stateKind, LaunchSuspension{
+		Reason:     SuspensionDependency,
+		Dependency: &DependencySuspension{DependsOn: dependsOn, WakeWhen: wakeWhen},
+	}, "dependency-wait")
+}
+
+// MarkTerminal records the completion a ticket ended with. A route is terminal
+// because its status and terminal object say so, never because a state name
+// looks final. Other unfinished tickets of the same issue are superseded in the
+// same transition.
+func (q *LaunchQueue) MarkTerminal(ticket uint64, state, stateKind string, terminal LaunchTerminal, at time.Time) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	defer q.projectLocked()
+	entry, ok := q.entries[ticket]
+	if !ok || terminalLaunchStatus(entry.Status) {
+		return
+	}
+	if strings.TrimSpace(terminal.DecidedAt) == "" {
+		terminal.DecidedAt = at.UTC().Format(time.RFC3339Nano)
+	}
+	if err := ValidateTerminal(terminal); err != nil {
+		q.logger.Printf("eland: ticket %d terminal refused: %v", ticket, err)
+		return
+	}
+	if strings.TrimSpace(state) == "" {
+		state, stateKind = closedState, StateKindTerminal
+	}
+	now := q.now().UTC().Format(time.RFC3339Nano)
+	entry.Status = LaunchStatusTerminal
+	entry.Terminal = &terminal
+	entry.Suspension = nil
+	entry.State, entry.StateKind = state, stateKind
+	entry.Action = "terminal"
+	entry.PID = 0
+	entry.Blockers = []string{}
+	entry.LastError = ""
+	if entry.StartedAt == "" {
+		entry.StartedAt = at.UTC().Format(time.RFC3339Nano)
+	}
+	entry.UpdatedAt = now
+	if err := q.appendLocked(&entry); err != nil {
+		q.logger.Printf("eland: launch queue append: %v", err)
+		return
+	}
+	q.entries[ticket] = entry
+	q.settleIssueLocked(entry.Issue, ticket,
+		fmt.Sprintf("ticket %d closed the issue as %s", ticket, terminal.Outcome), terminal.DecidedAt, q.now())
+}
+
+// SettleIssue supersedes every unfinished ticket of one issue. It never rewrites
+// an earlier row and never marks a ticket done without a terminal object.
+func (q *LaunchQueue) SettleIssue(issue, reason string) []LaunchEntry {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	settled := q.settleIssueLocked(issue, 0, reason, "", q.now())
 	q.projectLocked()
 	return settled
 }
 
-// settleIssueLocked appends one terminal row for every other active ticket of
-// the issue. A completed route completes its siblings; any other terminal
-// outcome abandons them. Settlement never rewrites an earlier row, and an
-// automatic abandonment names its policy actor.
-func (q *LaunchQueue) settleIssueLocked(issue, state, actor, reason, decidedAt string, except uint64) []LaunchEntry {
+// settleIssueLocked makes every other unfinished ticket of the issue terminal
+// with outcome=superseded. The superseding decision is a policy decision, and
+// the row names it. Settlement never rewrites an earlier row, and an unfinished
+// ticket is never silently deleted.
+func (q *LaunchQueue) settleIssueLocked(issue string, except uint64, reason, decidedAt string, at time.Time) []LaunchEntry {
 	issue = strings.TrimSpace(issue)
-	if issue == "" || !terminalLaunchState(state) {
+	if issue == "" {
 		return nil
 	}
-	now := q.now().UTC()
-	if state == LaunchAbandoned {
-		decidedAt = strings.TrimSpace(decidedAt)
-		if decidedAt == "" {
-			decidedAt = now.Format(time.RFC3339Nano)
-		}
-		if err := ValidateAbandonedEntry(actor, reason, decidedAt); err != nil {
-			// Settlement is a policy decision when the triggering record does
-			// not itself carry an authorized human decision.
-			actor = "policy:terminal"
-			if strings.TrimSpace(reason) == "" {
-				reason = "issue reached a terminal state that is not completed"
-			}
-			decidedAt = now.Format(time.RFC3339Nano)
-		}
+	now := at.UTC()
+	if now.IsZero() {
+		now = q.now().UTC()
+	}
+	decidedAt = strings.TrimSpace(decidedAt)
+	if decidedAt == "" {
+		decidedAt = now.Format(time.RFC3339Nano)
+	}
+	if strings.TrimSpace(reason) == "" {
+		reason = fmt.Sprintf("superseded beside ticket %d", except)
 	}
 	tickets := make([]uint64, 0)
 	for ticket, entry := range q.entries {
-		if ticket == except || entry.Issue != issue || !activeLaunchState(entry.State) {
+		if ticket == except || entry.Issue != issue || terminalLaunchStatus(entry.Status) {
 			continue
 		}
 		tickets = append(tickets, ticket)
@@ -1074,23 +1500,20 @@ func (q *LaunchQueue) settleIssueLocked(issue, state, actor, reason, decidedAt s
 	settled := make([]LaunchEntry, 0, len(tickets))
 	for _, ticket := range tickets {
 		entry := q.entries[ticket]
-		entry.State = state
-		entry.Phase = ""
+		terminal := LaunchTerminal{
+			Outcome: OutcomeSuperseded, Delivered: false,
+			AuthorizedBy: "policy:superseded", Reason: strings.TrimSpace(reason), DecidedAt: decidedAt,
+		}
+		if strings.TrimSpace(entry.State) == "" {
+			entry.State, entry.StateKind = closedState, StateKindTerminal
+		}
+		entry.Status = LaunchStatusTerminal
+		entry.Terminal = &terminal
+		entry.Suspension = nil
 		entry.Action = "settled"
 		entry.PID = 0
 		entry.Blockers = []string{}
-		entry.PendingLease = nil
-		entry.HeldBy = ""
-		entry.ExpiresAt = ""
-		entry.RetryCount = 0
-		entry.Question = ""
-		entry.Finding = ""
 		entry.LastError = ""
-		if state == LaunchAbandoned {
-			entry.AbandonedBy = strings.TrimSpace(actor)
-			entry.AbandonReason = strings.TrimSpace(reason)
-			entry.DecidedAt = decidedAt
-		}
 		entry.UpdatedAt = now.Format(time.RFC3339Nano)
 		if err := q.appendLocked(&entry); err != nil {
 			q.logger.Printf("eland: launch queue append: %v", err)
@@ -1102,434 +1525,24 @@ func (q *LaunchQueue) settleIssueLocked(issue, state, actor, reason, decidedAt s
 	return settled
 }
 
-// MarkDone records a terminal run and keeps the row for audit.
-func (q *LaunchQueue) MarkDone(ticket uint64, reason string, at time.Time) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	defer q.projectLocked()
-	entry, ok := q.entries[ticket]
-	if !ok {
-		return
-	}
-	entry.State = LaunchCompleted
-	entry.Phase = ""
-	entry.Action = "done"
-	entry.PID = 0
-	entry.Blockers = []string{}
-	entry.PendingLease = nil
-	entry.HeldBy = ""
-	entry.ExpiresAt = ""
-	entry.RetryCount = 0
-	entry.Question = ""
-	entry.Finding = ""
-	entry.LastError = ""
-	if entry.StartedAt == "" {
-		entry.StartedAt = at.UTC().Format(time.RFC3339Nano)
-	}
-	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
-	if err := q.appendLocked(&entry); err != nil {
-		q.logger.Printf("eland: launch queue append: %v", err)
-	} else {
-		q.entries[ticket] = entry
-	}
-	// A completed route settles every other ticket for the same issue in the
-	// same transition; the append-only rows keep the whole history.
-	q.settleIssueLocked(entry.Issue, LaunchCompleted, "", "", "", ticket)
-}
-
-// MarkFailed records a terminal non-lease failure.
-func (q *LaunchQueue) MarkFailed(ticket uint64, reason string, at time.Time) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	defer q.projectLocked()
-	entry, ok := q.entries[ticket]
-	if !ok {
-		return
-	}
-	entry.State = LaunchFailed
-	entry.Phase = ""
-	entry.Action = "failed"
-	entry.PID = 0
-	entry.Blockers = []string{}
-	entry.PendingLease = nil
-	entry.HeldBy = ""
-	entry.ExpiresAt = ""
-	entry.RetryCount = 0
-	entry.Question = ""
-	entry.Finding = ""
-	entry.LastError = reason
-	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
-	if err := q.appendLocked(&entry); err != nil {
-		q.logger.Printf("eland: launch queue append: %v", err)
-	} else {
-		q.entries[ticket] = entry
-	}
-}
-
-// MarkLeasePending records that Hartebeest is alive and waiting for a lease, or
-// that it stopped on a lease denial and the entry is queued for a resume. The
-// pending keys, holder, expiry and retry count are attributes, not states.
-func (q *LaunchQueue) MarkLeasePending(ticket uint64, pid int, pendingLease []string, heldBy, expiresAt string, retryCount int, reason string) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	defer q.projectLocked()
-	entry, ok := q.entries[ticket]
-	if !ok {
-		return
-	}
-	pendingLease = normalizeResources(pendingLease)
-	if entry.State == LaunchWaitingForLease && entry.PID == pid &&
-		sameStrings(entry.PendingLease, pendingLease) && entry.HeldBy == heldBy &&
-		entry.ExpiresAt == expiresAt && entry.RetryCount == retryCount {
-		return
-	}
-	entry.State = LaunchWaitingForLease
-	entry.Phase = ""
-	entry.Action = "waiting-for-lease"
-	entry.PID = pid
-	entry.Blockers = append([]string(nil), pendingLease...)
-	entry.PendingLease = append([]string(nil), pendingLease...)
-	entry.HeldBy = heldBy
-	entry.ExpiresAt = expiresAt
-	entry.RetryCount = retryCount
-	entry.LastError = reason
-	entry.Question = ""
-	entry.Finding = ""
-	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
-	if err := q.appendLocked(&entry); err != nil {
-		q.logger.Printf("eland: launch queue append: %v", err)
-	} else {
-		q.entries[ticket] = entry
-	}
-}
-
-// MarkWaitingForDependency parks an entry until another issue or route reaches
-// its wake state. The dependency is named by the writer; it is never inferred.
-// The scheduler evaluates it on the normal scan, not continuously.
-func (q *LaunchQueue) MarkWaitingForDependency(ticket uint64, pid int, dependsOn, wakeWhen, parkedAt, reason string) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	defer q.projectLocked()
-	entry, ok := q.entries[ticket]
-	if !ok {
-		return
-	}
-	dependsOn, wakeWhen, err := ValidateDependency(dependsOn, wakeWhen)
-	if err != nil || dependsOn == "" {
-		// The state without a named dependency is not a wait this scheduler can
-		// evaluate. Do not invent one: ask for the decision.
-		finding := reason
-		if err != nil {
-			finding = err.Error()
-		} else {
-			finding = "waiting-for-dependency without dependsOn"
-		}
-		entry.State = LaunchNeedsHuman
-		entry.Phase = ""
-		entry.Action = "needs-human"
-		entry.PID = 0
-		entry.Blockers = []string{}
-		entry.PendingLease = nil
-		entry.HeldBy = ""
-		entry.ExpiresAt = ""
-		entry.Question = "The writer recorded waiting-for-dependency without a named dependency; inspect the run."
-		entry.Finding = finding
-		entry.LastError = finding
-		entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
-		if appendErr := q.appendLocked(&entry); appendErr != nil {
-			q.logger.Printf("eland: launch queue append: %v", appendErr)
-		} else {
-			q.entries[ticket] = entry
-		}
-		return
-	}
-	if parkedAt == "" {
-		parkedAt = q.now().UTC().Format(time.RFC3339Nano)
-	}
-	if entry.State == LaunchWaitingForDependency && entry.PID == pid &&
-		entry.DependsOn == dependsOn && entry.WakeWhen == wakeWhen && entry.ParkedAt == parkedAt {
-		return
-	}
-	entry.State = LaunchWaitingForDependency
-	entry.Phase = ""
-	entry.Action = "waiting-for-dependency"
-	entry.PID = pid
-	entry.Blockers = []string{}
-	entry.PendingLease = nil
-	entry.HeldBy = ""
-	entry.ExpiresAt = ""
-	entry.DependsOn = dependsOn
-	entry.WakeWhen = wakeWhen
-	entry.ParkedAt = parkedAt
-	entry.LastError = reason
-	entry.Question = ""
-	entry.Finding = ""
-	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
-	if err := q.appendLocked(&entry); err != nil {
-		q.logger.Printf("eland: launch queue append: %v", err)
-	} else {
-		q.entries[ticket] = entry
-	}
-}
-
-// DependencyState resolves the recorded workflow state of one named dependency.
-// recorded is false when the dependency has no workflow record: a missing record
-// is not a terminal state and is never guessed.
-type DependencyState func(ref string) (state string, recorded bool, err error)
-
-// Lookup resolves one dependency reference to its newest queue row. A reference
-// may name a ticket, an issue, a run/route path or an idempotency key. Terminal
-// rows stay in the collection, so a completed dependency is still answerable.
-func (q *LaunchQueue) Lookup(ref string) (LaunchEntry, bool) {
-	ref = strings.TrimSpace(ref)
-	if ref == "" {
-		return LaunchEntry{}, false
-	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if ticket, ok := dependencyTicket(ref); ok {
-		entry, found := q.entries[ticket]
-		return entry, found
-	}
-	var best LaunchEntry
-	found := false
-	for _, entry := range q.entries {
-		if entry.Issue != ref && entry.Path != ref && entry.IdempotencyKey != ref {
-			continue
-		}
-		if !found || entry.Ticket > best.Ticket {
-			best, found = entry, true
-		}
-	}
-	return best, found
-}
-
-// dependencyTicket reads a ticket:<n> reference.
-func dependencyTicket(ref string) (uint64, bool) {
-	const prefix = "ticket:"
-	if !strings.HasPrefix(ref, prefix) {
-		return 0, false
-	}
-	var ticket uint64
-	for _, character := range ref[len(prefix):] {
-		if character < '0' || character > '9' {
-			return 0, false
-		}
-		ticket = ticket*10 + uint64(character-'0')
-	}
-	return ticket, ticket > 0
-}
-
-// EvaluateDependencies moves every waiting-for-dependency entry according to the
-// dependency's recorded state. The wake state requeues the entry; an abandoned
-// dependency asks for a decision; a failed dependency fails the entry; a
-// non-terminal or unrecorded dependency stays parked. It returns the tickets it
-// moved.
-func (q *LaunchQueue) EvaluateDependencies(resolve DependencyState) []uint64 {
-	if resolve == nil {
-		return nil
-	}
-	type wait struct {
-		ticket    uint64
-		dependsOn string
-		wakeWhen  string
-	}
-	type decision struct {
-		ticket uint64
-		state  string
-		reason string
-	}
-	q.mu.Lock()
-	waits := make([]wait, 0)
-	for _, entry := range q.entries {
-		if entry.State == LaunchWaitingForDependency {
-			waits = append(waits, wait{ticket: entry.Ticket, dependsOn: entry.DependsOn, wakeWhen: entry.WakeWhen})
-		}
-	}
-	q.mu.Unlock()
-	decisions := make([]decision, 0, len(waits))
-	for _, waiting := range waits {
-		if strings.TrimSpace(waiting.dependsOn) == "" {
-			continue
-		}
-		state, recorded, err := resolve(waiting.dependsOn)
-		if err != nil || !recorded {
-			continue
-		}
-		wakeWhen := waiting.wakeWhen
-		if wakeWhen == "" {
-			wakeWhen = LaunchCompleted
-		}
-		switch {
-		case state == wakeWhen:
-			decisions = append(decisions, decision{ticket: waiting.ticket, state: LaunchQueued})
-		case state == LaunchAbandoned:
-			decisions = append(decisions, decision{ticket: waiting.ticket, state: LaunchNeedsHuman,
-				reason: fmt.Sprintf("dependency %s was abandoned and cannot satisfy the wait for %s", waiting.dependsOn, wakeWhen)})
-		case state == LaunchFailed:
-			decisions = append(decisions, decision{ticket: waiting.ticket, state: LaunchFailed,
-				reason: fmt.Sprintf("dependency %s failed", waiting.dependsOn)})
-		case state == LaunchCompleted:
-			decisions = append(decisions, decision{ticket: waiting.ticket, state: LaunchNeedsHuman,
-				reason: fmt.Sprintf("dependency %s completed but the wait requires %s", waiting.dependsOn, wakeWhen)})
-		}
-	}
-	if len(decisions) == 0 {
-		return nil
-	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	defer q.projectLocked()
-	now := q.now().UTC().Format(time.RFC3339Nano)
-	moved := make([]uint64, 0, len(decisions))
-	for _, decision := range decisions {
-		entry, ok := q.entries[decision.ticket]
-		if !ok || entry.State != LaunchWaitingForDependency {
-			continue
-		}
-		switch decision.state {
-		case LaunchQueued:
-			entry.State = LaunchQueued
-			entry.Action = "dependency-satisfied"
-			entry.LastError = ""
-		case LaunchFailed:
-			entry.State = LaunchFailed
-			entry.Action = "dependency-failed"
-			entry.LastError = decision.reason
-		default:
-			entry.State = LaunchNeedsHuman
-			entry.Action = "dependency-unsatisfied"
-			entry.Question = "The dependency reached a terminal state that cannot satisfy the wait; continue, revise, or abandon?"
-			entry.Finding = decision.reason
-			entry.LastError = decision.reason
-		}
-		entry.Phase = ""
-		entry.ParkedAt = ""
-		entry.UpdatedAt = now
-		if err := q.appendLocked(&entry); err != nil {
-			q.logger.Printf("eland: launch queue append: %v", err)
-			continue
-		}
-		q.entries[decision.ticket] = entry
-		moved = append(moved, decision.ticket)
-	}
-	return moved
-}
-
-// MarkNeedsHuman parks an entry for an authorized decision. It is never claimed
-// and never auto-cancelled.
-func (q *LaunchQueue) MarkNeedsHuman(ticket uint64, question, finding, reason string) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	defer q.projectLocked()
-	entry, ok := q.entries[ticket]
-	if !ok {
-		return
-	}
-	if entry.State == LaunchNeedsHuman && entry.Question == question && entry.Finding == finding {
-		return
-	}
-	entry.State = LaunchNeedsHuman
-	entry.Phase = ""
-	entry.Action = "needs-human"
-	entry.PID = 0
-	entry.Blockers = []string{}
-	entry.PendingLease = nil
-	entry.HeldBy = ""
-	entry.ExpiresAt = ""
-	entry.Question = question
-	entry.Finding = finding
-	entry.LastError = reason
-	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
-	if err := q.appendLocked(&entry); err != nil {
-		q.logger.Printf("eland: launch queue append: %v", err)
-	} else {
-		q.entries[ticket] = entry
-	}
-}
-
-// MarkAbandoned records an authorized decision already present in the writer's
-// record. It is not the proposal path: an agent proposal writes needs-human.
-func (q *LaunchQueue) MarkAbandoned(ticket uint64, actor, reason, decidedAt string) error {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	defer q.projectLocked()
-	entry, ok := q.entries[ticket]
-	if !ok {
-		return fmt.Errorf("no queue entry for ticket %d", ticket)
-	}
-	if err := ValidateAbandonedEntry(actor, reason, decidedAt); err != nil {
-		return err
-	}
-	entry.State = LaunchAbandoned
-	entry.Phase = ""
-	entry.Action = "abandoned"
-	entry.PID = 0
-	entry.Blockers = []string{}
-	entry.PendingLease = nil
-	entry.HeldBy = ""
-	entry.ExpiresAt = ""
-	entry.AbandonedBy = strings.TrimSpace(actor)
-	entry.AbandonReason = strings.TrimSpace(reason)
-	entry.DecidedAt = strings.TrimSpace(decidedAt)
-	entry.Question = ""
-	entry.Finding = ""
-	entry.LastError = ""
-	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
-	if err := q.appendLocked(&entry); err != nil {
-		return err
-	}
-	q.entries[ticket] = entry
-	// The authorized abandonment also settles the issue's other active tickets;
-	// they inherit the decision's actor and reason.
-	q.settleIssueLocked(entry.Issue, LaunchAbandoned, entry.AbandonedBy, entry.AbandonReason, entry.DecidedAt, ticket)
-	return nil
-}
-
-// MarkRunning returns a live process with no pending lease to running.
-func (q *LaunchQueue) MarkRunning(ticket uint64, pid int) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	defer q.projectLocked()
-	entry, ok := q.entries[ticket]
-	if !ok {
-		return
-	}
-	if entry.State == LaunchActive && entry.Phase == "running" && entry.PID == pid {
-		return
-	}
-	entry.State = LaunchActive
-	entry.Phase = "running"
-	entry.Action = "running"
-	entry.PID = pid
-	entry.Blockers = []string{}
-	entry.PendingLease = nil
-	entry.HeldBy = ""
-	entry.ExpiresAt = ""
-	entry.LastError = ""
-	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
-	if err := q.appendLocked(&entry); err != nil {
-		q.logger.Printf("eland: launch queue append: %v", err)
-	} else {
-		q.entries[ticket] = entry
-	}
-}
-
 // appendLocked writes one full snapshot to the Sassaby collection. The newest
 // row for a ticket is its state; the older rows are the audit trail.
 func (q *LaunchQueue) appendLocked(entry *LaunchEntry) error {
 	entry.Version = launchRecordVersion
 	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
-	// Dependency attributes belong to the wait. Any other state drops them in
-	// place, so a caller cannot persist "parked on" beside an active row.
-	if entry.State != LaunchWaitingForDependency {
-		entry.DependsOn = ""
-		entry.WakeWhen = ""
-		entry.ParkedAt = ""
+	switch entry.Status {
+	case LaunchStatusSuspended:
+		entry.Terminal = nil
+	case LaunchStatusTerminal:
+		entry.Suspension = nil
+	default:
+		entry.Suspension = nil
+		entry.Terminal = nil
 	}
-	entry.LegacyState = ""
-	entry.AuthorityError = ""
 	entry.Position = 0
+	if err := validateLaunchEntry(*entry); err != nil {
+		return err
+	}
 	encoded, err := json.Marshal(*entry)
 	if err != nil {
 		return err
@@ -1664,29 +1677,21 @@ func launchRunDir(kind, path string) string {
 	return filepath.Dir(path)
 }
 
-func activeLaunchState(state string) bool {
-	switch state {
-	case LaunchQueued, LaunchActive, LaunchWaitingForLease, LaunchWaitingForDependency,
-		LaunchNeedsHuman, LaunchFailed:
-		return true
-	}
-	return false
-}
-
-// terminalLaunchState reports whether a queue or workflow state ends a ticket.
-func terminalLaunchState(state string) bool {
-	return state == LaunchCompleted || state == LaunchAbandoned
+// terminalLaunchStatus reports whether a ticket status ends a ticket. State
+// names and state kinds never decide this.
+func terminalLaunchStatus(status string) bool {
+	return status == LaunchStatusTerminal
 }
 
 // terminalTicketLocked returns the newest terminal ticket for an issue. A
-// ticket that reached the terminal state itself (not a sibling settled from it)
-// is preferred: that is the ticket which recorded the finished route.
+// ticket that reached its terminal itself (not a sibling settled from it) is
+// preferred: that is the ticket which recorded the finished route.
 func (q *LaunchQueue) terminalTicketLocked(issue string) (LaunchEntry, bool) {
 	issue = strings.TrimSpace(issue)
 	var best, settled LaunchEntry
 	found, settledFound := false, false
 	for _, entry := range q.entries {
-		if issue == "" || entry.Issue != issue || !terminalLaunchState(entry.State) {
+		if issue == "" || entry.Issue != issue || !terminalLaunchStatus(entry.Status) {
 			continue
 		}
 		if entry.Action == "settled" {
@@ -1705,14 +1710,14 @@ func (q *LaunchQueue) terminalTicketLocked(issue string) (LaunchEntry, bool) {
 	return settled, settledFound
 }
 
-// oldestActiveForIssueLocked returns the issue's oldest active ticket, whatever
-// path admitted it.
-func (q *LaunchQueue) oldestActiveForIssueLocked(issue string) (LaunchEntry, bool) {
+// oldestUnfinishedForIssueLocked returns the issue's oldest unfinished ticket,
+// whatever path admitted it. A suspended ticket is unfinished and resumable.
+func (q *LaunchQueue) oldestUnfinishedForIssueLocked(issue string) (LaunchEntry, bool) {
 	issue = strings.TrimSpace(issue)
 	var best LaunchEntry
 	found := false
 	for _, entry := range q.entries {
-		if issue == "" || entry.Issue != issue || !activeLaunchState(entry.State) {
+		if issue == "" || entry.Issue != issue || terminalLaunchStatus(entry.Status) {
 			continue
 		}
 		if !found || entry.Ticket < best.Ticket {
@@ -1723,7 +1728,7 @@ func (q *LaunchQueue) oldestActiveForIssueLocked(issue string) (LaunchEntry, boo
 }
 
 // entryTerminalSnapshot reads the issue leaf for an entry and reports it only
-// when the recorded state is terminal. The issue's own leaf is authoritative;
+// when the recorded status is terminal. The issue's own leaf is authoritative;
 // a run directory may hold an older record.
 func (q *LaunchQueue) entryTerminalSnapshot(entry LaunchEntry) (workflowSnapshot, bool) {
 	if strings.TrimSpace(entry.Issue) == "" {
@@ -1739,14 +1744,14 @@ func (q *LaunchQueue) entryTerminalSnapshot(entry LaunchEntry) (workflowSnapshot
 			snapshot, ok = leaf, true
 		}
 	}
-	if !ok || !terminalLaunchState(snapshot.State) {
+	if !ok || snapshot.DecodeError != "" || !terminalLaunchStatus(snapshot.Status) {
 		return workflowSnapshot{}, false
 	}
 	return snapshot, true
 }
 
 // newestTicketLocked returns the newest ticket for an issue, whatever its
-// state. It is only used to name a ticket in a refusal when the leaf record is
+// status. It is only used to name a ticket in a refusal when the leaf record is
 // terminal but no terminal ticket row exists yet.
 func (q *LaunchQueue) newestTicketLocked(issue string) (uint64, bool) {
 	issue = strings.TrimSpace(issue)
@@ -1789,11 +1794,6 @@ func (q *LaunchQueue) runTicketLocked(issue, run string) (uint64, bool) {
 	return ticket, ticket > 0
 }
 
-func knownLaunchState(state string) bool {
-	_, _, _, err := CanonicalLaunchState(state)
-	return err == nil
-}
-
 func normalizeResources(resources []string) []string {
 	seen := map[string]bool{}
 	out := make([]string, 0, len(resources))
@@ -1830,6 +1830,32 @@ func sameStrings(left, right []string) bool {
 		}
 	}
 	return true
+}
+
+func sameSuspension(left, right *LaunchSuspension) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	if left.Reason != right.Reason || left.Question != right.Question ||
+		left.Finding != right.Finding || left.DecisionRef != right.DecisionRef {
+		return false
+	}
+	return sameLease(left.Lease, right.Lease) && sameDependency(left.Dependency, right.Dependency)
+}
+
+func sameLease(left, right *LeaseSuspension) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	return sameStrings(left.Pending, right.Pending) && left.HeldBy == right.HeldBy &&
+		left.ExpiresAt == right.ExpiresAt && left.RetryCount == right.RetryCount
+}
+
+func sameDependency(left, right *DependencySuspension) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	return left.DependsOn == right.DependsOn && left.WakeWhen == right.WakeWhen
 }
 
 type routeLeaseDocument struct {
@@ -1944,11 +1970,13 @@ func readLaunchLeaseSnapshot(runDir, issue, storageRoot string) (launchLeaseSnap
 		return launchLeaseSnapshot{}, false
 	}
 	if snapshot.State == leaseSnapshotPending {
-		if snapshot.Pending != nil && len(snapshot.Pending.Keys) > 0 {
-			snapshot.Keys = append([]string(nil), snapshot.Pending.Keys...)
-		}
-		for _, blocker := range snapshot.Pending.Blockers {
-			snapshot.Keys = append(snapshot.Keys, blocker.Resource)
+		if snapshot.Pending != nil {
+			if len(snapshot.Pending.Keys) > 0 {
+				snapshot.Keys = append([]string(nil), snapshot.Pending.Keys...)
+			}
+			for _, blocker := range snapshot.Pending.Blockers {
+				snapshot.Keys = append(snapshot.Keys, blocker.Resource)
+			}
 		}
 		snapshot.Keys = normalizeResources(snapshot.Keys)
 	}
@@ -1972,29 +2000,25 @@ func readLeaseSnapshotFile(stateDir string) (launchLeaseSnapshot, bool) {
 	return snapshot, true
 }
 
-// workflowSnapshot is the writer-read canonical workflow record at
-// <stateDir>/workflow.json. It is separate from the lease state.
+// workflowSnapshot is the writer-read version-2 workflow record at
+// <stateDir>/workflow.json. It is separate from the lease state. Status decides
+// whether the route is running, suspended or terminal; state and stateKind
+// describe the machine state and never imply terminality.
 type workflowSnapshot struct {
-	State          string   `json:"state"`
-	Run            string   `json:"run,omitempty"`
-	Phase          string   `json:"phase,omitempty"`
-	Gate           string   `json:"gate,omitempty"`
-	GateResult     string   `json:"gateResult,omitempty"`
-	LastError      string   `json:"lastError,omitempty"`
-	RetryCount     int      `json:"retryCount,omitempty"`
-	PendingLease   []string `json:"pendingLease,omitempty"`
-	HeldBy         string   `json:"heldBy,omitempty"`
-	ExpiresAt      string   `json:"expiresAt,omitempty"`
-	DependsOn      string   `json:"dependsOn,omitempty"`
-	WakeWhen       string   `json:"wakeWhen,omitempty"`
-	ParkedAt       string   `json:"parkedAt,omitempty"`
-	Question       string   `json:"question,omitempty"`
-	Finding        string   `json:"finding,omitempty"`
-	AbandonedBy    string   `json:"abandonedBy,omitempty"`
-	AbandonReason  string   `json:"abandonReason,omitempty"`
-	DecidedAt      string   `json:"decidedAt,omitempty"`
-	LegacyState    string   `json:"-"`
-	AuthorityError string   `json:"-"`
+	V          int               `json:"v"`
+	TS         string            `json:"ts,omitempty"`
+	Issue      string            `json:"issue,omitempty"`
+	Run        string            `json:"run"`
+	Step       string            `json:"step,omitempty"`
+	Instance   string            `json:"instance,omitempty"`
+	State      string            `json:"state"`
+	StateKind  string            `json:"stateKind"`
+	Status     string            `json:"status"`
+	Suspension *LaunchSuspension `json:"suspension,omitempty"`
+	Terminal   *LaunchTerminal   `json:"terminal,omitempty"`
+	// DecodeError names why a present record is unreadable. A missing record is
+	// not an error: the run directory simply has none.
+	DecodeError string `json:"-"`
 }
 
 func readWorkflowSnapshot(runDir, issue, storageRoot string) (workflowSnapshot, bool) {
@@ -2021,70 +2045,54 @@ func readWorkflowSnapshotFile(stateDir string) (workflowSnapshot, bool) {
 	if err != nil {
 		return workflowSnapshot{}, false
 	}
-	var snapshot workflowSnapshot
-	if err := json.Unmarshal(body, &snapshot); err != nil {
-		return workflowSnapshot{AuthorityError: "workflow.json is unreadable: " + err.Error()}, true
-	}
-	state, phase, legacy, err := CanonicalLaunchState(snapshot.State)
+	record, err := decodeWorkflowSnapshot(body)
 	if err != nil {
-		snapshot.State = ""
-		snapshot.AuthorityError = err.Error()
-		return snapshot, true
+		return workflowSnapshot{DecodeError: err.Error()}, true
 	}
-	if legacy {
-		snapshot.LegacyState = snapshot.State
-	}
-	snapshot.State = state
-	if snapshot.Phase == "" {
-		snapshot.Phase = phase
-	}
-	if snapshot.State == LaunchAbandoned {
-		if err := ValidateAbandonedEntry(snapshot.AbandonedBy, snapshot.AbandonReason, snapshot.DecidedAt); err != nil {
-			snapshot.AuthorityError = err.Error()
-		}
-	}
-	return snapshot, true
+	return record, true
 }
 
-func leaseStopReason(reason string) bool {
-	lower := strings.ToLower(reason)
-	return strings.Contains(lower, "lease:") ||
-		strings.Contains(lower, "lease pending") ||
-		strings.Contains(lower, "resources are held") ||
-		strings.Contains(lower, "kudu:")
-}
-
-func routeTerminal(path, state string) bool {
-	if state == "" {
-		return false
+// decodeWorkflowSnapshot reads one version-2 workflow record. An unknown field,
+// version, state kind or status is refused; there is no legacy mapping.
+func decodeWorkflowSnapshot(body []byte) (workflowSnapshot, error) {
+	var record workflowSnapshot
+	decoder := json.NewDecoder(strings.NewReader(string(body)))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&record); err != nil {
+		return workflowSnapshot{}, fmt.Errorf("workflow.json is unreadable: %v", err)
 	}
-	document, err := readRouteLeaseDocument(path)
-	if err != nil {
-		return false
+	if record.V != 2 {
+		return workflowSnapshot{}, fmt.Errorf("workflow.json version %d is not 2", record.V)
 	}
-	for _, terminal := range document.Terminal {
-		if terminal == state {
-			return true
-		}
+	if strings.TrimSpace(record.State) == "" || strings.TrimSpace(record.Run) == "" {
+		return workflowSnapshot{}, fmt.Errorf("workflow.json needs state and run")
 	}
-	return false
-}
-
-func lastStopReason(runDir string) string {
-	lines := tailLines(filepath.Join(runDir, "journal.jsonl"), recordWindow)
-	for index := len(lines) - 1; index >= 0; index-- {
-		var row struct {
-			Outcome string `json:"outcome"`
-			Reason  string `json:"reason"`
-		}
-		if json.Unmarshal([]byte(lines[index]), &row) != nil {
-			continue
-		}
-		if row.Outcome == "stopped" {
-			return row.Reason
-		}
+	if !validStateKind(record.StateKind) {
+		return workflowSnapshot{}, fmt.Errorf("workflow.json stateKind %q is not work, holding or terminal", record.StateKind)
 	}
-	return ""
+	switch record.Status {
+	case LaunchStatusRunning:
+		if record.Suspension != nil || record.Terminal != nil {
+			return workflowSnapshot{}, fmt.Errorf("a running workflow record carries no suspension or terminal")
+		}
+	case LaunchStatusSuspended:
+		if record.Suspension == nil || record.Terminal != nil {
+			return workflowSnapshot{}, fmt.Errorf("a suspended workflow record needs a suspension and no terminal")
+		}
+		if err := ValidateSuspension(*record.Suspension); err != nil {
+			return workflowSnapshot{}, err
+		}
+	case LaunchStatusTerminal:
+		if record.Terminal == nil || record.Suspension != nil {
+			return workflowSnapshot{}, fmt.Errorf("a terminal workflow record needs a terminal and no suspension")
+		}
+		if err := ValidateTerminal(*record.Terminal); err != nil {
+			return workflowSnapshot{}, err
+		}
+	default:
+		return workflowSnapshot{}, fmt.Errorf("workflow.json status %q is not running, suspended or terminal", record.Status)
+	}
+	return record, nil
 }
 
 // LeaseAvailability is the slice of Kudu a scheduler needs. The production
@@ -2247,25 +2255,22 @@ func (s *LaunchScheduler) Run(ctx context.Context) {
 func (s *LaunchScheduler) Reconcile(ctx context.Context) error {
 	now := s.now()
 	// A dependency wait is evaluated on the normal scan, never polled on a
-	// timer of its own: a satisfied dependency requeues the parked entry, and
-	// an abandoned or failed one asks for a decision or fails the entry.
+	// timer of its own.
 	s.queue.EvaluateDependencies(s.dependencyState)
 	// A terminal leaf discovered on a scan settles the issue's stale tickets,
 	// including tickets recovered from a queue written before the transition was
 	// observed. Without this they would remain active and eligible.
-	s.settleTerminalIssues()
+	s.settleTerminalIssues(now)
 	// A queue entry can be recovered without the PID that started it: Eland may
 	// have restarted after the launch but before MarkStarted committed. Adopt the
 	// exact run the controller is already managing instead of starting a second
 	// Hartebeest for the same run directory.
 	running, exited := s.managedRuns()
 	for _, entry := range s.queue.Entries() {
-		// Settled rows are reported by the queue for audit but are no longer
-		// reconciled or launched.
-		if !activeLaunchState(entry.State) {
+		if terminalLaunchStatus(entry.Status) {
 			continue
 		}
-		if entry.PID == 0 && (entry.State == LaunchQueued || entry.State == LaunchWaitingForLease) {
+		if entry.PID == 0 {
 			runDir := entry.RunDir
 			if runDir == "" {
 				runDir = launchRunDir(entry.Kind, entry.Path)
@@ -2276,6 +2281,9 @@ func (s *LaunchScheduler) Reconcile(ctx context.Context) error {
 					LogPath: run.LogPath, StartedAt: run.StartedAt,
 					Issue: run.Issue, Leaf: run.Leaf,
 				}, now)
+				if live, ok := s.queue.entryByTicket(entry.Ticket); ok {
+					s.applyLiveSnapshot(live, run.PID, now)
+				}
 				continue
 			}
 			if run, ok := exited[runDir]; ok && settlesTicket(run, entry) {
@@ -2285,46 +2293,31 @@ func (s *LaunchScheduler) Reconcile(ctx context.Context) error {
 		}
 		if entry.PID > 0 {
 			if s.processAlive(entry.PID) {
-				if snapshot, ok := readWorkflowSnapshot(entry.RunDir, entry.Issue, s.queue.storageRoot); ok {
-					switch snapshot.State {
-					case LaunchWaitingForLease:
-						s.queue.MarkLeasePending(entry.Ticket, entry.PID, snapshot.PendingLease,
-							snapshot.HeldBy, snapshot.ExpiresAt, snapshot.RetryCount, snapshot.LastError)
-						continue
-					case LaunchWaitingForDependency:
-						s.queue.MarkWaitingForDependency(entry.Ticket, entry.PID, snapshot.DependsOn,
-							snapshot.WakeWhen, snapshot.ParkedAt, snapshot.LastError)
-						continue
-					case LaunchActive:
-						s.queue.MarkRunning(entry.Ticket, entry.PID)
-						continue
-					}
-				}
-				if snapshot, ok := readLaunchLeaseSnapshot(entry.RunDir, entry.Issue, s.queue.storageRoot); ok && snapshot.State == leaseSnapshotPending {
-					s.queue.MarkLeasePending(entry.Ticket, entry.PID, snapshot.Keys, "", "", 0, "Hartebeest is waiting for a lease")
-				} else if entry.State == LaunchWaitingForLease {
-					s.queue.MarkRunning(entry.Ticket, entry.PID)
-				}
+				s.applyLiveSnapshot(entry, entry.PID, now)
 				continue
 			}
 			s.settleExited(entry, now)
 			continue
 		}
-		if entry.State == LaunchActive && entry.Phase == "starting" {
+		if entry.Status == LaunchStatusRunning && entry.PID == 0 {
 			if started, ok := parseInstant(entry.LastAttemptAt); ok && now.Sub(started) >= s.startGrace {
 				s.queue.MarkStartFailed(entry.Ticket, "start never produced a Hartebeest pid", now, s.retryBackoff, s.maxAttempts)
 			}
 		}
 	}
-	// A terminal transition discovered above — completed, abandoned or failed —
-	// is a dependency transition too: evaluate once more in the same pass so a
-	// parked entry does not wait for the next scan to notice it.
+	// A terminal transition discovered above is a dependency transition too:
+	// evaluate once more in the same pass so a parked entry does not wait for
+	// the next scan to notice it.
 	s.queue.EvaluateDependencies(s.dependencyState)
 	held, err := s.leases.Held(ctx)
 	if err != nil {
 		s.queue.SetScan(now, err)
 		return err
 	}
+	// A lease wait is a suspension, not a decision: once its keys are free the
+	// ticket requeues without an operator. A live process retries on its own and
+	// is not requeued beside.
+	s.queue.ResumeLeaseWaits(held)
 	s.queue.RefreshBlockers(held)
 	claim, ok, err := s.queue.ClaimNext(now, held)
 	if err != nil {
@@ -2335,6 +2328,7 @@ func (s *LaunchScheduler) Reconcile(ctx context.Context) error {
 		request := HartebeestStart{
 			LogPath: claim.LogPath, ProviderID: claim.ProviderID,
 			Report: claim.Report, MaxDuration: claim.MaxDuration,
+			DecisionFile: claim.DecisionFile,
 		}
 		switch claim.Kind {
 		case LaunchKindAuthor:
@@ -2355,13 +2349,34 @@ func (s *LaunchScheduler) Reconcile(ctx context.Context) error {
 	return nil
 }
 
-// settleTerminalIssues settles the active tickets of every issue whose leaf
-// already records a terminal state. An issue with an explicit re-open ticket is
+// entryByTicket returns the queue's newest row for one ticket.
+func (q *LaunchQueue) entryByTicket(ticket uint64) (LaunchEntry, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	entry, ok := q.entries[ticket]
+	return entry, ok
+}
+
+// applyLiveSnapshot records what the live writer's workflow record says. A
+// missing record leaves the live ticket running: absence is not a suspension.
+func (s *LaunchScheduler) applyLiveSnapshot(entry LaunchEntry, pid int, now time.Time) {
+	snapshot, ok := readWorkflowSnapshot(entry.RunDir, entry.Issue, s.queue.storageRoot)
+	if !ok {
+		if entry.Status != LaunchStatusRunning {
+			s.queue.MarkRunning(entry.Ticket, pid, entry.State, entry.StateKind)
+		}
+		return
+	}
+	s.applyWorkflowSnapshot(entry, snapshot, pid, now)
+}
+
+// settleTerminalIssues settles the unfinished tickets of every issue whose leaf
+// already records a terminal status. An issue with an explicit re-open ticket is
 // exempt: that ticket is the authorized new attempt and may still start.
-func (s *LaunchScheduler) settleTerminalIssues() {
+func (s *LaunchScheduler) settleTerminalIssues(now time.Time) {
 	issues := map[string][]LaunchEntry{}
 	for _, entry := range s.queue.Entries() {
-		if !activeLaunchState(entry.State) || strings.TrimSpace(entry.Issue) == "" {
+		if terminalLaunchStatus(entry.Status) || strings.TrimSpace(entry.Issue) == "" {
 			continue
 		}
 		issues[entry.Issue] = append(issues[entry.Issue], entry)
@@ -2388,43 +2403,204 @@ func (s *LaunchScheduler) settleTerminalIssues() {
 		if !terminal {
 			continue
 		}
-		actor, reason, decidedAt := "", fmt.Sprintf("issue leaf recorded terminal state %s", snapshot.State), ""
-		if snapshot.State == LaunchAbandoned {
-			actor, reason, decidedAt = snapshot.AbandonedBy, snapshot.AbandonReason, snapshot.DecidedAt
+		// The ticket whose run wrote the terminal record carries the true
+		// outcome; every other unfinished ticket was superseded.
+		owner, hasOwner := s.queue.runTicketLocked(issue, snapshot.Run)
+		if hasOwner {
+			if entry, ok := s.queue.entryByTicket(owner); ok && !terminalLaunchStatus(entry.Status) {
+				s.queue.MarkTerminal(owner, snapshot.State, snapshot.StateKind, *snapshot.Terminal, now)
+				continue
+			}
 		}
-		s.queue.SettleIssue(issue, snapshot.State, actor, reason, decidedAt)
+		s.queue.SettleIssue(issue, fmt.Sprintf("issue leaf recorded terminal state %s (%s)", snapshot.State, snapshot.Terminal.Outcome))
 	}
 }
 
-// dependencyState resolves the recorded workflow state of a named dependency.
-// Eland's own queue is the first authority; a run or route path and a canonical
-// issue reference read the writer's workflow record. A dependency with no
-// record is reported as unrecorded, never guessed.
-func (s *LaunchScheduler) dependencyState(ref string) (string, bool, error) {
+// DependencyState resolves the recorded status and terminal outcome of one named
+// dependency. recorded is false when the dependency has no readable record: a
+// missing record is not a terminal and is never guessed.
+type DependencyState func(ref string) (status, outcome string, recorded bool, err error)
+
+// Lookup resolves one dependency reference to its newest queue row. A reference
+// may name a ticket, an issue, a run/route path or an idempotency key. Terminal
+// rows stay in the collection, so a terminal dependency is still answerable.
+func (q *LaunchQueue) Lookup(ref string) (LaunchEntry, bool) {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
-		return "", false, nil
+		return LaunchEntry{}, false
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if ticket, ok := dependencyTicket(ref); ok {
+		entry, found := q.entries[ticket]
+		return entry, found
+	}
+	var best LaunchEntry
+	found := false
+	for _, entry := range q.entries {
+		if entry.Issue != ref && entry.Path != ref && entry.IdempotencyKey != ref {
+			continue
+		}
+		if !found || entry.Ticket > best.Ticket {
+			best, found = entry, true
+		}
+	}
+	return best, found
+}
+
+// dependencyTicket reads a ticket:<n> reference.
+func dependencyTicket(ref string) (uint64, bool) {
+	const prefix = "ticket:"
+	if !strings.HasPrefix(ref, prefix) {
+		return 0, false
+	}
+	var ticket uint64
+	for _, character := range ref[len(prefix):] {
+		if character < '0' || character > '9' {
+			return 0, false
+		}
+		ticket = ticket*10 + uint64(character-'0')
+	}
+	return ticket, ticket > 0
+}
+
+// EvaluateDependencies moves every dependency-suspended entry according to the
+// dependency's recorded status. A terminal dependency that satisfies the wake
+// condition requeues the entry; a terminal dependency that cannot satisfy it
+// asks for a decision; a suspended, running or unrecorded dependency leaves the
+// entry parked. It returns the tickets it moved.
+func (q *LaunchQueue) EvaluateDependencies(resolve DependencyState) []uint64 {
+	if resolve == nil {
+		return nil
+	}
+	type wait struct {
+		ticket    uint64
+		dependsOn string
+		wakeWhen  string
+	}
+	q.mu.Lock()
+	waits := make([]wait, 0)
+	for _, entry := range q.entries {
+		if entry.Status != LaunchStatusSuspended || entry.Suspension == nil ||
+			entry.Suspension.Reason != SuspensionDependency || entry.Suspension.Dependency == nil {
+			continue
+		}
+		waits = append(waits, wait{
+			ticket: entry.Ticket, dependsOn: entry.Suspension.Dependency.DependsOn,
+			wakeWhen: entry.Suspension.Dependency.WakeWhen,
+		})
+	}
+	q.mu.Unlock()
+	type decision struct {
+		ticket  uint64
+		requeue bool
+		finding string
+	}
+	decisions := make([]decision, 0, len(waits))
+	for _, waiting := range waits {
+		if strings.TrimSpace(waiting.dependsOn) == "" {
+			continue
+		}
+		status, outcome, recorded, err := resolve(waiting.dependsOn)
+		if err != nil || !recorded {
+			continue
+		}
+		if status != LaunchStatusTerminal {
+			continue
+		}
+		wakeWhen := waiting.wakeWhen
+		if wakeWhen == "" {
+			wakeWhen = WakeWhenTerminal
+		}
+		if wakeWhen == WakeWhenTerminal || outcome == wakeWhen {
+			decisions = append(decisions, decision{ticket: waiting.ticket, requeue: true})
+			continue
+		}
+		decisions = append(decisions, decision{ticket: waiting.ticket,
+			finding: fmt.Sprintf("dependency %s closed with outcome %s, which cannot satisfy the wait for %s",
+				waiting.dependsOn, outcome, wakeWhen)})
+	}
+	if len(decisions) == 0 {
+		return nil
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	defer q.projectLocked()
+	moved := make([]uint64, 0, len(decisions))
+	for _, decision := range decisions {
+		entry, ok := q.entries[decision.ticket]
+		if !ok || entry.Status != LaunchStatusSuspended || entry.Suspension == nil ||
+			entry.Suspension.Reason != SuspensionDependency {
+			continue
+		}
+		if decision.requeue {
+			entry.Status = LaunchStatusQueued
+			entry.Suspension = nil
+			entry.Action = "dependency-satisfied"
+			entry.LastError = ""
+		} else {
+			q.markSuspendedLocked(&entry, 0, entry.State, entry.StateKind, LaunchSuspension{
+				Reason:   SuspensionDecision,
+				Question: "The dependency reached a terminal outcome that cannot satisfy the wait; continue, revise, or cancel?",
+				Finding:  decision.finding,
+				Dependency: &DependencySuspension{
+					DependsOn: entry.Suspension.Dependency.DependsOn,
+					WakeWhen:  entry.Suspension.Dependency.WakeWhen,
+				},
+			}, "dependency-unsatisfied")
+			moved = append(moved, decision.ticket)
+			continue
+		}
+		entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
+		if err := q.appendLocked(&entry); err != nil {
+			q.logger.Printf("eland: launch queue append: %v", err)
+			continue
+		}
+		q.entries[decision.ticket] = entry
+		moved = append(moved, decision.ticket)
+	}
+	return moved
+}
+
+// dependencyState resolves the recorded status of a named dependency. Eland's
+// own queue is the first authority; a run or route path and a canonical issue
+// reference read the writer's workflow record. A dependency with no readable
+// record is reported as unrecorded, never guessed.
+func (s *LaunchScheduler) dependencyState(ref string) (string, string, bool, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return "", "", false, nil
 	}
 	if entry, ok := s.queue.Lookup(ref); ok {
-		return entry.State, true, nil
+		if entry.Status == LaunchStatusTerminal && entry.Terminal != nil {
+			return entry.Status, entry.Terminal.Outcome, true, nil
+		}
+		return entry.Status, "", true, nil
 	}
 	if filepath.IsAbs(ref) {
 		runDir := ref
 		if info, err := os.Stat(ref); err == nil && info.Mode().IsRegular() {
 			runDir = filepath.Dir(ref)
 		}
-		if snapshot, ok := readWorkflowSnapshot(runDir, "", s.queue.storageRoot); ok && snapshot.State != "" {
-			return snapshot.State, true, nil
+		if snapshot, ok := readWorkflowSnapshot(runDir, "", s.queue.storageRoot); ok && snapshot.DecodeError == "" {
+			return snapshot.Status, workflowOutcome(snapshot), true, nil
 		}
-		return "", false, nil
+		return "", "", false, nil
 	}
 	if project, number, ok := splitIssueRef(ref); ok && s.queue.storageRoot != "" {
 		stateDir := filepath.Join(s.queue.storageRoot, project, number, "state")
-		if snapshot, ok := readWorkflowSnapshotFile(stateDir); ok && snapshot.State != "" {
-			return snapshot.State, true, nil
+		if snapshot, ok := readWorkflowSnapshotFile(stateDir); ok && snapshot.DecodeError == "" {
+			return snapshot.Status, workflowOutcome(snapshot), true, nil
 		}
 	}
-	return "", false, nil
+	return "", "", false, nil
+}
+
+func workflowOutcome(snapshot workflowSnapshot) string {
+	if snapshot.Terminal == nil {
+		return ""
+	}
+	return snapshot.Terminal.Outcome
 }
 
 // managedRuns indexes the controller's runs by run directory. A starter that
@@ -2469,32 +2645,42 @@ func settlesTicket(run HartebeestRun, entry LaunchEntry) bool {
 }
 
 // settleAuthorExited closes an authoring ticket from the plan log. Acceptance
-// creates the successor route ticket in the same transition; a refusal asks for a
-// human decision and creates no run.
+// creates the successor route ticket in the same transition; a refusal suspends
+// the ticket for a decision and creates no run.
 func (s *LaunchScheduler) settleAuthorExited(entry LaunchEntry, now time.Time) {
 	outcome, err := readPlanOutcome(entry.LogPath)
 	if err != nil {
-		s.queue.MarkFailed(entry.Ticket, "route authoring exited without a readable plan log: "+err.Error(), now)
+		s.queue.MarkSuspended(entry.Ticket, 0, entry.State, entry.StateKind, LaunchSuspension{
+			Reason:  SuspensionFailure,
+			Finding: "route authoring exited without a readable plan log: " + err.Error(),
+		})
 		return
 	}
 	switch {
 	case outcome.Route != "":
 		if _, err := s.queue.AcceptAuthoredRoute(entry.Ticket, outcome.Route, now); err != nil {
-			s.queue.MarkNeedsHuman(entry.Ticket,
-				"The route was accepted but its route ticket could not be enqueued; inspect the queue.",
-				err.Error(), err.Error())
+			s.queue.MarkSuspended(entry.Ticket, 0, entry.State, entry.StateKind, LaunchSuspension{
+				Reason:   SuspensionDecision,
+				Question: "The route was accepted but its route ticket could not be enqueued; inspect the queue.",
+				Finding:  err.Error(),
+			})
 		}
 	case outcome.Refusal != "":
 		reason := strings.TrimSpace(outcome.Reason)
 		if reason == "" {
 			reason = "the route planner refused the request"
 		}
-		s.queue.MarkNeedsHuman(entry.Ticket,
-			"The route planner refused the request; inspect the refusal before a new attempt.",
-			reason, "route refused: "+outcome.Refusal)
+		s.queue.MarkSuspended(entry.Ticket, 0, entry.State, entry.StateKind, LaunchSuspension{
+			Reason:      SuspensionDecision,
+			Question:    "The route planner refused the request; inspect the refusal before a new attempt.",
+			Finding:     reason,
+			DecisionRef: entry.LogPath,
+		})
 	default:
-		s.queue.MarkFailed(entry.Ticket,
-			"route authoring exited without a route or refusal: "+planLogTail(entry.LogPath), now)
+		s.queue.MarkSuspended(entry.Ticket, 0, entry.State, entry.StateKind, LaunchSuspension{
+			Reason:  SuspensionFailure,
+			Finding: "route authoring exited without a route or refusal: " + planLogTail(entry.LogPath),
+		})
 	}
 }
 
@@ -2507,71 +2693,47 @@ func (s *LaunchScheduler) settleExited(entry LaunchEntry, now time.Time) {
 	if runDir == "" {
 		runDir = launchRunDir(entry.Kind, entry.Path)
 	}
-	if snapshot, ok := readWorkflowSnapshot(runDir, entry.Issue, s.queue.storageRoot); ok {
-		s.applyWorkflowSnapshot(entry, snapshot, now)
+	snapshot, ok := readWorkflowSnapshot(runDir, entry.Issue, s.queue.storageRoot)
+	if !ok {
+		// A missing workflow record is not a completion and never marks the
+		// ticket done: the exit has no honest outcome, so the ticket suspends.
+		s.queue.MarkSuspended(entry.Ticket, 0, entry.State, entry.StateKind, LaunchSuspension{
+			Reason:  SuspensionFailure,
+			Finding: fmt.Sprintf("Hartebeest exited without a readable workflow record for run %s", runDir),
+		})
 		return
 	}
-	// Backward compatibility for a writer that has not published workflow.json.
-	state, _, _, outcome := latestHartebeestState(runDir)
-	routePath := entry.Path
-	if entry.Kind == LaunchKindRun {
-		routePath = filepath.Join(runDir, "route.accepted.json")
-	}
-	if routeTerminal(routePath, state) {
-		s.queue.MarkDone(entry.Ticket, "route reached terminal state "+state, now)
+	if snapshot.DecodeError != "" {
+		s.queue.MarkSuspended(entry.Ticket, 0, entry.State, entry.StateKind, LaunchSuspension{
+			Reason:  SuspensionFailure,
+			Finding: snapshot.DecodeError,
+		})
 		return
 	}
-	if snapshot, ok := readLaunchLeaseSnapshot(runDir, entry.Issue, s.queue.storageRoot); ok && snapshot.State == leaseSnapshotPending {
-		s.queue.MarkLeasePending(entry.Ticket, 0, snapshot.Keys, "", "", 0, "Hartebeest stopped waiting for a lease")
-		return
-	}
-	reason := ""
-	if outcome == "stopped" {
-		reason = lastStopReason(runDir)
-	}
-	if leaseStopReason(reason) {
-		s.queue.MarkLeasePending(entry.Ticket, 0, nil, "", "", 0, reason)
-		return
-	}
-	if reason == "" {
-		reason = "Hartebeest exited at state " + valueOr(state, "unknown")
-	}
-	s.queue.MarkFailed(entry.Ticket, reason, now)
+	s.applyWorkflowSnapshot(entry, snapshot, 0, now)
 }
 
-func (s *LaunchScheduler) applyWorkflowSnapshot(entry LaunchEntry, snapshot workflowSnapshot, now time.Time) {
-	if snapshot.AuthorityError != "" {
-		s.queue.MarkNeedsHuman(entry.Ticket,
-			"The writer recorded abandoned without an authorized actor; confirm or reject the abandonment.",
-			snapshot.AuthorityError, snapshot.AuthorityError)
-		return
-	}
-	switch snapshot.State {
-	case LaunchCompleted:
-		s.queue.MarkDone(entry.Ticket, "workflow recorded completed", now)
-	case LaunchAbandoned:
-		if err := s.queue.MarkAbandoned(entry.Ticket, snapshot.AbandonedBy, snapshot.AbandonReason, snapshot.DecidedAt); err != nil {
-			s.queue.MarkNeedsHuman(entry.Ticket,
-				"The writer recorded abandoned but the decision is not authorized; confirm or reject it.",
-				err.Error(), err.Error())
+// applyWorkflowSnapshot records what the writer's workflow record says. Status
+// decides: a record may carry stateKind=terminal while its status is suspended
+// (a question refusal at a terminal state), and that ticket stays suspended and
+// resumable.
+func (s *LaunchScheduler) applyWorkflowSnapshot(entry LaunchEntry, snapshot workflowSnapshot, pid int, now time.Time) {
+	switch snapshot.Status {
+	case LaunchStatusRunning:
+		if pid == 0 {
+			// The process is gone but the record still says running. The writer
+			// stopped without publishing a suspension; that is a failure, never
+			// a completion.
+			s.queue.MarkSuspended(entry.Ticket, 0, snapshot.State, snapshot.StateKind, LaunchSuspension{
+				Reason:  SuspensionFailure,
+				Finding: fmt.Sprintf("Hartebeest exited while the workflow recorded running at state %s", snapshot.State),
+			})
+			return
 		}
-	case LaunchNeedsHuman:
-		s.queue.MarkNeedsHuman(entry.Ticket, snapshot.Question, snapshot.Finding, snapshot.LastError)
-	case LaunchFailed:
-		s.queue.MarkFailed(entry.Ticket, valueOr(snapshot.LastError, "workflow recorded failed"), now)
-	case LaunchWaitingForLease:
-		s.queue.MarkLeasePending(entry.Ticket, 0, snapshot.PendingLease,
-			snapshot.HeldBy, snapshot.ExpiresAt, snapshot.RetryCount, snapshot.LastError)
-	case LaunchWaitingForDependency:
-		s.queue.MarkWaitingForDependency(entry.Ticket, 0, snapshot.DependsOn,
-			snapshot.WakeWhen, snapshot.ParkedAt, snapshot.LastError)
-	case LaunchActive:
-		s.queue.MarkFailed(entry.Ticket, "Hartebeest exited while the workflow recorded active", now)
-	case LaunchQueued:
-		s.queue.MarkFailed(entry.Ticket, "Hartebeest exited before starting a queued workflow", now)
-	default:
-		s.queue.MarkNeedsHuman(entry.Ticket,
-			"The writer recorded a workflow state this reader does not recognize; inspect the run.",
-			snapshot.State, "unrecognized workflow state")
+		s.queue.MarkRunning(entry.Ticket, pid, snapshot.State, snapshot.StateKind)
+	case LaunchStatusSuspended:
+		s.queue.MarkSuspended(entry.Ticket, pid, snapshot.State, snapshot.StateKind, *snapshot.Suspension)
+	case LaunchStatusTerminal:
+		s.queue.MarkTerminal(entry.Ticket, snapshot.State, snapshot.StateKind, *snapshot.Terminal, now)
 	}
 }

@@ -100,8 +100,8 @@ func TestCurrentAttemptProjectionFollowsTheTicket(t *testing.T) {
 	if !ok {
 		t.Fatal("enqueue wrote no current-attempt row")
 	}
-	if row.Version != 1 || row.Issue != issue || row.Ticket != entry.Ticket ||
-		row.Kind != LaunchKindAuthor || row.State != LaunchQueued || row.Phase != "" {
+	if row.Version != 2 || row.Issue != issue || row.Ticket != entry.Ticket ||
+		row.Kind != LaunchKindAuthor || row.Status != LaunchStatusQueued || row.State != "" {
 		t.Fatalf("enqueue row = %+v", row)
 	}
 	if row.RequestedAt == "" || row.TS == "" {
@@ -113,20 +113,20 @@ func TestCurrentAttemptProjectionFollowsTheTicket(t *testing.T) {
 		t.Fatalf("ClaimNext = %+v ok=%v err=%v", claimed, ok, err)
 	}
 	row, _ = attempts.newest(leaf)
-	if row.State != LaunchActive || row.Phase != "starting" {
-		t.Fatalf("claimed row = %+v, want active/starting", row)
+	if row.Status != LaunchStatusRunning {
+		t.Fatalf("claimed row = %+v, want running", row)
 	}
 
 	*clock = clock.Add(time.Minute)
 	queue.MarkStarted(entry.Ticket, HartebeestResult{PID: 4242, Run: cwd}, *clock)
 	row, _ = attempts.newest(leaf)
-	if row.State != LaunchActive || row.Phase != "running" {
-		t.Fatalf("started row = %+v, want active/running", row)
+	if row.Status != LaunchStatusRunning {
+		t.Fatalf("started row = %+v, want running", row)
 	}
 
 	// A reconciliation of the same state is not a new attempt.
 	before := attempts.count(leaf)
-	queue.MarkRunning(entry.Ticket, 4242)
+	queue.MarkRunning(entry.Ticket, 4242, "", "")
 	queue.SetScan(*clock, nil)
 	if got := attempts.count(leaf); got != before {
 		t.Fatalf("no-op reconciliations appended %d row(s), want 0", got-before)
@@ -140,7 +140,7 @@ func TestCurrentAttemptProjectionFollowsTheTicket(t *testing.T) {
 		t.Fatal(err)
 	}
 	row, _ = attempts.newest(leaf)
-	if row.Ticket != routeEntry.Ticket || row.Kind != LaunchKindRoute || row.State != LaunchQueued {
+	if row.Ticket != routeEntry.Ticket || row.Kind != LaunchKindRoute || row.Status != LaunchStatusQueued {
 		t.Fatalf("accepted route row = %+v, want ticket %d route/queued", row, routeEntry.Ticket)
 	}
 }
@@ -177,11 +177,12 @@ func TestCurrentAttemptProjectionSupersedesAnOldTicket(t *testing.T) {
 	if !ok {
 		t.Fatal("no projection row")
 	}
-	if row.Ticket != second.Ticket || row.State != LaunchQueued {
+	if row.Ticket != second.Ticket || row.Status != LaunchStatusQueued {
 		t.Fatalf("newest row = %+v, want the new ticket %d queued", row, second.Ticket)
 	}
-	if settled := queue.entries[first.Ticket]; settled.State != LaunchAbandoned {
-		t.Fatalf("superseded ticket %d state = %s, want abandoned", first.Ticket, settled.State)
+	if settled := queue.entries[first.Ticket]; settled.Status != LaunchStatusTerminal ||
+		settled.Terminal == nil || settled.Terminal.Outcome != OutcomeSuperseded {
+		t.Fatalf("superseded ticket %d = %+v, want one terminal superseded", first.Ticket, settled)
 	}
 }
 
@@ -202,8 +203,8 @@ func TestCurrentAttemptProjectionRetriesAfterAWriteFailure(t *testing.T) {
 	if got := attempts.count(leaf); got != 0 {
 		t.Fatalf("rows after a failed write = %d, want 0", got)
 	}
-	if got := queue.entries[entry.Ticket].State; got != LaunchQueued {
-		t.Fatalf("queue state after a failed projection = %s, want queued", got)
+	if got := queue.entries[entry.Ticket].Status; got != LaunchStatusQueued {
+		t.Fatalf("queue status after a failed projection = %s, want queued", got)
 	}
 
 	attempts.mu.Lock()
@@ -214,7 +215,7 @@ func TestCurrentAttemptProjectionRetriesAfterAWriteFailure(t *testing.T) {
 	if !ok {
 		t.Fatal("the projection was not retried")
 	}
-	if row.Ticket != entry.Ticket || row.State != LaunchActive {
+	if row.Ticket != entry.Ticket || row.Status != LaunchStatusRunning {
 		t.Fatalf("retried row = %+v, want ticket %d active", row, entry.Ticket)
 	}
 }
@@ -242,7 +243,7 @@ func TestCurrentAttemptProjectionIsRepairedOnRecovery(t *testing.T) {
 	if !ok {
 		t.Fatal("recovery wrote no projection row")
 	}
-	if row.Ticket != entry.Ticket || row.State != LaunchQueued {
+	if row.Ticket != entry.Ticket || row.Status != LaunchStatusQueued {
 		t.Fatalf("recovered row = %+v, want ticket %d queued", row, entry.Ticket)
 	}
 }
@@ -323,5 +324,46 @@ func TestCurrentAttemptProjectionRefusesAnEscapingPointer(t *testing.T) {
 
 	if got := queue.projectionLeaf(issue); got != covered {
 		t.Fatalf("projection leaf = %q, want the covered leaf %q", got, covered)
+	}
+}
+
+// The projection exposes the new model: status, the machine state and kind, and
+// the nested suspension or terminal a reader displays.
+func TestCurrentAttemptProjectionCarriesSuspensionAndTerminal(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	attempts := newRecordingAttempts()
+	setAttemptsForTest(queue, attempts)
+	issue := "owner/project#1"
+	leaf := attemptLeaf(t, storage, issue)
+	entry := enqueueRouteForIssue(t, queue,
+		writeLaunchRoute(t, filepath.Join(t.TempDir(), "route.json"), "planned", []string{"delivered"}, nil), issue, nil)
+
+	queue.MarkSuspended(entry.Ticket, 0, "closed", StateKindTerminal, LaunchSuspension{
+		Reason: SuspensionQuestion, Question: "Deliver?", Finding: "check failed",
+	})
+	row, ok := attempts.newest(leaf)
+	if !ok {
+		t.Fatal("no projection row after the suspension")
+	}
+	if row.Status != LaunchStatusSuspended || row.State != "closed" || row.StateKind != StateKindTerminal ||
+		row.Suspension == nil || row.Suspension.Reason != SuspensionQuestion || row.Suspension.Question != "Deliver?" {
+		t.Fatalf("suspension row = %+v", row)
+	}
+	if row.Terminal != nil {
+		t.Fatalf("a suspended projection carries a terminal: %+v", row.Terminal)
+	}
+
+	if _, err := queue.Cancel(entry.Ticket, "human:operator", "scope withdrawn"); err != nil {
+		t.Fatal(err)
+	}
+	row, _ = attempts.newest(leaf)
+	if row.Status != LaunchStatusTerminal || row.Terminal == nil ||
+		row.Terminal.Outcome != OutcomeCancelled || row.Terminal.AuthorizedBy != "human:operator" {
+		t.Fatalf("terminal row = %+v", row)
+	}
+	if row.Suspension != nil {
+		t.Fatalf("a terminal projection carries a suspension: %+v", row.Suspension)
 	}
 }

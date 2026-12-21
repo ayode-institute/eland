@@ -203,7 +203,7 @@ func TestLaunchQueueStartsOldestEligible(t *testing.T) {
 	}
 	for _, entry := range queue.Entries() {
 		if entry.Ticket == blocked.Ticket {
-			if entry.State != LaunchQueued || len(entry.Blockers) != 1 || entry.Blockers[0] != "build:global" {
+			if entry.Status != LaunchStatusQueued || len(entry.Blockers) != 1 || entry.Blockers[0] != "build:global" {
 				t.Fatalf("blocked entry = %+v", entry)
 			}
 		}
@@ -230,7 +230,7 @@ func TestLaunchQueueWaitsForARelease(t *testing.T) {
 	if err := scheduler.Reconcile(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if got := queue.Entries(); len(got) != 1 || got[0].Ticket != entry.Ticket || got[0].State != LaunchActive {
+	if got := queue.Entries(); len(got) != 1 || got[0].Ticket != entry.Ticket || got[0].Status != LaunchStatusRunning {
 		t.Fatalf("entries after release = %+v", got)
 	}
 	if len(starter.called()) != 1 {
@@ -274,7 +274,7 @@ func TestLaunchQueueRestartKeepsLiveEntry(t *testing.T) {
 	}
 
 	reopened := openTestQueue(t, storage, now)
-	if entries := reopened.Entries(); len(entries) != 1 || entries[0].State != LaunchActive || entries[0].PID != 4242 {
+	if entries := reopened.Entries(); len(entries) != 1 || entries[0].Status != LaunchStatusRunning || entries[0].PID != 4242 {
 		t.Fatalf("reopened entries = %+v", entries)
 	}
 	secondStarter := &fakeLaunchStarter{}
@@ -304,7 +304,7 @@ func TestLaunchQueueStartFailureBacksOffAndFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	entries := queue.Entries()
-	if len(entries) != 1 || entries[0].State != LaunchQueued || entries[0].Attempts != 1 || entries[0].NextAttemptAt == "" {
+	if len(entries) != 1 || entries[0].Status != LaunchStatusQueued || entries[0].Attempts != 1 || entries[0].NextAttemptAt == "" {
 		t.Fatalf("first failure = %+v", entries)
 	}
 	*clock = clock.Add(2 * time.Second)
@@ -312,7 +312,8 @@ func TestLaunchQueueStartFailureBacksOffAndFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	entries = queue.Entries()
-	if len(entries) != 1 || entries[0].State != LaunchFailed || entries[0].Attempts != 2 {
+	if len(entries) != 1 || entries[0].Status != LaunchStatusSuspended || entries[0].Attempts != 2 ||
+		entries[0].Suspension == nil || entries[0].Suspension.Reason != SuspensionFailure {
 		t.Fatalf("second failure = %+v", entries)
 	}
 }
@@ -327,14 +328,16 @@ func TestLaunchQueueCancelIsTerminalAndAudited(t *testing.T) {
 		t.Fatal(err)
 	}
 	entries := queue.Entries()
-	if len(entries) != 1 || entries[0].Ticket != entry.Ticket || entries[0].State != LaunchAbandoned {
+	if len(entries) != 1 || entries[0].Ticket != entry.Ticket || entries[0].Status != LaunchStatusTerminal ||
+		entries[0].Terminal == nil || entries[0].Terminal.Outcome != OutcomeCancelled {
 		t.Fatalf("cancelled entry is absent or active: %+v", entries)
 	}
 	if _, err := queue.Cancel(entry.Ticket, "human:test", "test"); err == nil {
 		t.Fatal("a terminal ticket was cancelled twice")
 	}
 	history, err := os.ReadFile(PendingLeasesPath(storage))
-	if err != nil || !strings.Contains(string(history), `"action":"cancel"`) {
+	if err != nil || !strings.Contains(string(history), `"action":"cancel"`) ||
+		!strings.Contains(string(history), `"outcome":"cancelled"`) {
 		t.Fatalf("history = %q err=%v", history, err)
 	}
 }
@@ -358,19 +361,28 @@ func TestLaunchQueueLeasePendingStopIsRequeued(t *testing.T) {
 	if err := scheduler.Reconcile(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	// The process is gone, its durable lease snapshot says it was waiting, and
-	// a sibling now holds the key.
+	// The process is gone, its durable workflow record says it was suspended in
+	// the current state waiting for a lease, and a sibling now holds the key.
 	leases.held = map[string]bool{"build:global": true}
-	if err := os.WriteFile(filepath.Join(runDir, "state", "lease.json"),
-		[]byte(`{"v":1,"state":"lease-pending","pending":{"keys":["build:global"]}}`+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeWorkflowFile(t, runDir, map[string]any{
+		"v": 2, "run": filepath.Base(runDir), "state": "implemented", "stateKind": "work",
+		"status": "suspended",
+		"suspension": map[string]any{
+			"reason": "lease", "since": "2026-12-18T18:00:00Z",
+			"lease": map[string]any{
+				"pending": []string{"build:global"}, "heldBy": "another route",
+				"expiresAt": "2026-12-18T20:00:00Z", "retryCount": 1,
+			},
+		},
+	})
 	scheduler.processAlive = func(int) bool { return false }
 	if err := scheduler.Reconcile(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	entries := queue.Entries()
-	if len(entries) != 1 || entries[0].State != LaunchWaitingForLease || len(entries[0].Blockers) != 1 || entries[0].Blockers[0] != "build:global" {
+	if len(entries) != 1 || entries[0].Status != LaunchStatusSuspended || entries[0].Suspension == nil ||
+		entries[0].Suspension.Reason != SuspensionLease || entries[0].Suspension.Lease == nil ||
+		len(entries[0].Suspension.Lease.Pending) != 1 || entries[0].Suspension.Lease.Pending[0] != "build:global" {
 		t.Fatalf("lease-pending entry = %+v", entries)
 	}
 	// Clearing the holder lets the next pass resume it.
@@ -403,7 +415,8 @@ func TestLaunchQueueStaleStarting(t *testing.T) {
 		t.Fatal(err)
 	}
 	entries := queue.Entries()
-	if len(entries) != 1 || entries[0].Ticket != entry.Ticket || entries[0].State != LaunchFailed {
+	if len(entries) != 1 || entries[0].Ticket != entry.Ticket || entries[0].Status != LaunchStatusSuspended ||
+		entries[0].Suspension == nil || entries[0].Suspension.Reason != SuspensionFailure {
 		t.Fatalf("stale starting entry = %+v", entries)
 	}
 }
@@ -469,7 +482,7 @@ func TestLaunchQueueAdoptsAnAlreadyRunningRun(t *testing.T) {
 		t.Fatalf("scheduler started a duplicate: %+v", calls)
 	}
 	got := queue.entries[entry.Ticket]
-	if got.State != LaunchActive || got.Phase != "running" || got.PID != 4242 {
+	if got.Status != LaunchStatusRunning || got.PID != 4242 {
 		t.Fatalf("entry = %+v, want the adopted running run", got)
 	}
 }

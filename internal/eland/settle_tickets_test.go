@@ -14,18 +14,19 @@ import (
 	"testing"
 )
 
-func activeIssueTickets(entries []LaunchEntry, issue string) []LaunchEntry {
+func unfinishedIssueTickets(entries []LaunchEntry, issue string) []LaunchEntry {
 	active := make([]LaunchEntry, 0)
 	for _, entry := range entries {
-		if entry.Issue == issue && activeLaunchState(entry.State) {
+		if entry.Issue == issue && !terminalLaunchStatus(entry.Status) {
 			active = append(active, entry)
 		}
 	}
 	return active
 }
 
-// Two paths for one issue are one admission while the first ticket is active.
-// An explicit new attempt supersedes the old ticket in the same transition.
+// Two paths for one issue are one admission while the first ticket is
+// unfinished. An explicit new attempt supersedes the old ticket in the same
+// transition.
 func TestLaunchQueueIssueScopedAdmissionAcrossPaths(t *testing.T) {
 	storage := t.TempDir()
 	_, now := launchClock(t)
@@ -43,10 +44,10 @@ func TestLaunchQueueIssueScopedAdmissionAcrossPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	if created || second.Ticket != first.Ticket || second.Path != firstPath {
-		t.Fatalf("second path enqueue = %+v created=%v err=%v, want the active ticket %d", second, created, err, first.Ticket)
+		t.Fatalf("second path enqueue = %+v created=%v err=%v, want the unfinished ticket %d", second, created, err, first.Ticket)
 	}
-	if active := activeIssueTickets(queue.Entries(), issue); len(active) != 1 || active[0].Ticket != first.Ticket {
-		t.Fatalf("active tickets = %+v, want only ticket %d", active, first.Ticket)
+	if active := unfinishedIssueTickets(queue.Entries(), issue); len(active) != 1 || active[0].Ticket != first.Ticket {
+		t.Fatalf("unfinished tickets = %+v, want only ticket %d", active, first.Ticket)
 	}
 
 	third, created, err := queue.Enqueue(LaunchRequest{
@@ -59,79 +60,63 @@ func TestLaunchQueueIssueScopedAdmissionAcrossPaths(t *testing.T) {
 		t.Fatalf("new attempt reused ticket %d", first.Ticket)
 	}
 	superseded := queue.entries[first.Ticket]
-	if superseded.State != LaunchAbandoned || superseded.AbandonedBy != "policy:superseded" ||
-		!strings.Contains(superseded.AbandonReason, "ticket") {
+	if superseded.Status != LaunchStatusTerminal || superseded.Terminal == nil ||
+		superseded.Terminal.Outcome != OutcomeSuperseded ||
+		superseded.Terminal.AuthorizedBy != "policy:superseded" ||
+		!strings.Contains(superseded.Terminal.Reason, "ticket") {
 		t.Fatalf("superseded ticket = %+v", superseded)
 	}
-	active := activeIssueTickets(queue.Entries(), issue)
+	active := unfinishedIssueTickets(queue.Entries(), issue)
 	if len(active) != 1 || active[0].Ticket != third.Ticket || active[0].Path != secondPath {
-		t.Fatalf("active tickets after new attempt = %+v", active)
+		t.Fatalf("unfinished tickets after new attempt = %+v", active)
 	}
 }
 
-// A terminal route settles the issue's other active tickets in the same
-// transition: completed when the route completed, abandoned with the decision's
-// actor and reason otherwise.
+// A terminal route settles the issue's other unfinished tickets in the same
+// transition. The ticket whose run wrote the terminal keeps the true outcome;
+// every other unfinished ticket is superseded.
 func TestLaunchQueueTerminalSettlesIssueTickets(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		workflow  map[string]any
-		wantState string
-		wantActor string
-	}{
-		{
-			name:      "completed",
-			workflow:  map[string]any{"v": 1, "state": "completed"},
-			wantState: LaunchCompleted,
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	runDir := writeLaunchRun(t, filepath.Join(t.TempDir(), "run"), "planned", []string{"delivered"}, nil)
+	writeRawQueue(t, storage,
+		map[string]any{"version": 2, "ticket": 1, "idempotencyKey": "run:/a", "kind": "run",
+			"path": "/a", "runDir": runDir, "issue": "owner/project#1", "status": "queued",
+			"requestedAt": "2026-12-18T18:00:00Z", "blockers": []string{}},
+		map[string]any{"version": 2, "ticket": 2, "idempotencyKey": "run:/b", "kind": "run",
+			"path": "/b", "runDir": "/b", "issue": "owner/project#1", "status": "suspended",
+			"state": "planned", "stateKind": "work",
+			"suspension": map[string]any{"reason": "question", "question": "Continue?",
+				"finding": "waiting for a decision"},
+			"requestedAt": "2026-12-18T18:00:00Z", "blockers": []string{}},
+	)
+	queue := openTestQueue(t, storage, now)
+	writeWorkflowFile(t, runDir, map[string]any{
+		"v": 2, "run": filepath.Base(runDir), "state": "closed", "stateKind": "terminal",
+		"status": "terminal",
+		"terminal": map[string]any{
+			"outcome": "delivered", "delivered": true, "decidedAt": "2026-12-18T18:00:00Z",
 		},
-		{
-			name: "abandoned",
-			workflow: map[string]any{
-				"v": 1, "state": "abandoned", "abandonedBy": "human:operator",
-				"abandonReason": "scope withdrawn", "decidedAt": "2026-12-18T18:00:00Z",
-			},
-			wantState: LaunchAbandoned,
-			wantActor: "human:operator",
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			storage := t.TempDir()
-			_, now := launchClock(t)
-			runDir := writeLaunchRun(t, filepath.Join(t.TempDir(), "run"), "planned", []string{"delivered"}, nil)
-			writeRawQueue(t, storage,
-				map[string]any{"version": 1, "ticket": 1, "idempotencyKey": "run:/a", "kind": "run",
-					"path": "/a", "runDir": runDir, "issue": "owner/project#1", "state": "queued",
-					"requestedAt": "2026-12-18T18:00:00Z", "blockers": []string{}},
-				map[string]any{"version": 1, "ticket": 2, "idempotencyKey": "run:/b", "kind": "run",
-					"path": "/b", "runDir": "/b", "issue": "owner/project#1", "state": "needs-human",
-					"question": "Continue?", "requestedAt": "2026-12-18T18:00:00Z", "blockers": []string{}},
-			)
-			queue := openTestQueue(t, storage, now)
-			writeWorkflowFile(t, runDir, tc.workflow)
-			scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, &fakeLaunchStarter{}, now, 3, 0, 0)
-			scheduler.settleExited(queue.entries[1], now())
+	})
+	scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, &fakeLaunchStarter{}, now, 3, 0, 0)
+	scheduler.settleExited(queue.entries[1], now())
 
-			for _, ticket := range []uint64{1, 2} {
-				entry := queue.entries[ticket]
-				if entry.State != tc.wantState {
-					t.Fatalf("ticket %d = %+v, want state %s", ticket, entry, tc.wantState)
-				}
-				if tc.wantActor != "" && entry.AbandonedBy != tc.wantActor {
-					t.Fatalf("ticket %d abandonedBy = %q, want %q", ticket, entry.AbandonedBy, tc.wantActor)
-				}
-			}
-			if got := queue.entries[2].Action; got != "settled" {
-				t.Fatalf("settled ticket action = %q", got)
-			}
-			if active := activeIssueTickets(queue.Entries(), "owner/project#1"); len(active) != 0 {
-				t.Fatalf("active tickets after terminal route = %+v", active)
-			}
-		})
+	owner := queue.entries[1]
+	if owner.Status != LaunchStatusTerminal || owner.Terminal == nil || owner.Terminal.Outcome != OutcomeDelivered {
+		t.Fatalf("owner ticket = %+v, want terminal delivered", owner)
+	}
+	settled := queue.entries[2]
+	if settled.Status != LaunchStatusTerminal || settled.Terminal == nil ||
+		settled.Terminal.Outcome != OutcomeSuperseded || settled.Action != "settled" {
+		t.Fatalf("settled ticket = %+v, want a superseded terminal", settled)
+	}
+	if active := unfinishedIssueTickets(queue.Entries(), "owner/project#1"); len(active) != 0 {
+		t.Fatalf("unfinished tickets after terminal route = %+v", active)
 	}
 }
 
-// An issue whose leaf records a terminal state is refused without an explicit
-// re-open; the refusal names the state and the ticket that recorded it.
+// An issue whose leaf records a terminal status is refused without an explicit
+// re-open; the refusal names the state, outcome and the ticket that recorded it.
 func TestLaunchQueueRefusesEnqueueAfterTerminal(t *testing.T) {
 	storage := t.TempDir()
 	_, now := launchClock(t)
@@ -142,21 +127,28 @@ func TestLaunchQueueRefusesEnqueueAfterTerminal(t *testing.T) {
 	if err != nil || !created {
 		t.Fatalf("first enqueue = %+v created=%v err=%v", entry, created, err)
 	}
-	writeWorkflowFile(t, filepath.Join(storage, "project", "1"), map[string]any{"v": 1, "state": "completed"})
+	writeWorkflowFile(t, filepath.Join(storage, "project", "1"), map[string]any{
+		"v": 2, "run": "whatever", "state": "closed", "stateKind": "terminal",
+		"status": "terminal",
+		"terminal": map[string]any{
+			"outcome": "delivered", "delivered": true, "decidedAt": "2026-12-18T18:00:00Z",
+		},
+	})
 	secondPath := writeLaunchRoute(t, filepath.Join(t.TempDir(), "second.json"), "planned", []string{"delivered"}, nil)
-	// The leaf can be terminal before the queue row is settled; the active
+	// The leaf can be terminal before the queue row is settled; the unfinished
 	// ticket for the issue is still the ticket that recorded it.
 	_, created, err = queue.Enqueue(LaunchRequest{Kind: LaunchKindRoute, Path: secondPath, Issue: issue})
 	if err == nil || created || !strings.Contains(err.Error(), "ticket 1") {
 		t.Fatalf("enqueue against an unsettled terminal leaf = created:%v err:%v", created, err)
 	}
-	queue.MarkDone(entry.Ticket, "route reached terminal state completed", now())
+	queue.MarkTerminal(entry.Ticket, "closed", StateKindTerminal,
+		LaunchTerminal{Outcome: OutcomeDelivered, Delivered: true, DecidedAt: "2026-12-18T18:00:00Z"}, now())
 
 	_, created, err = queue.Enqueue(LaunchRequest{Kind: LaunchKindRoute, Path: secondPath, Issue: issue})
 	if err == nil || created {
 		t.Fatalf("enqueue after terminal = created:%v err:%v, want a refusal", created, err)
 	}
-	for _, want := range []string{"completed", "ticket 1", "re-open"} {
+	for _, want := range []string{"closed", "delivered", "ticket 1", "re-open"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("refusal %q does not name %q", err, want)
 		}
@@ -168,7 +160,7 @@ func TestLaunchQueueRefusesEnqueueAfterTerminal(t *testing.T) {
 	if err != nil || !created {
 		t.Fatalf("re-open = %+v created=%v err=%v", reopened, created, err)
 	}
-	if reopened.Ticket == entry.Ticket || reopened.State != LaunchQueued {
+	if reopened.Ticket == entry.Ticket || reopened.Status != LaunchStatusQueued {
 		t.Fatalf("reopened entry = %+v", reopened)
 	}
 }
@@ -182,16 +174,21 @@ func TestLaunchQueueRefusesEnqueueAfterTerminalRouteState(t *testing.T) {
 	issue := "owner/project#1"
 	firstPath := writeLaunchRoute(t, filepath.Join(t.TempDir(), "first.json"), "planned", []string{"delivered"}, nil)
 	enqueueRouteForIssue(t, queue, firstPath, issue, nil)
-	writeWorkflowFile(t, filepath.Dir(firstPath), map[string]any{"v": 1, "state": "abandoned",
-		"abandonedBy": "human:operator", "abandonReason": "scope withdrawn",
-		"decidedAt": "2026-12-18T18:00:00Z"})
+	writeWorkflowFile(t, filepath.Dir(firstPath), map[string]any{
+		"v": 2, "run": filepath.Base(filepath.Dir(firstPath)), "state": "closed", "stateKind": "terminal",
+		"status": "terminal",
+		"terminal": map[string]any{
+			"outcome": "rejected", "delivered": false, "authorizedBy": "human:operator",
+			"reason": "scope withdrawn", "decidedAt": "2026-12-18T18:00:00Z",
+		},
+	})
 
 	secondPath := writeLaunchRoute(t, filepath.Join(t.TempDir(), "second.json"), "planned", []string{"delivered"}, nil)
 	_, created, err := queue.Enqueue(LaunchRequest{Kind: LaunchKindRoute, Path: secondPath, Issue: issue})
 	if err == nil || created {
 		t.Fatalf("enqueue after terminal route state = created:%v err:%v, want a refusal", created, err)
 	}
-	for _, want := range []string{"abandoned", "ticket 1", "re-open"} {
+	for _, want := range []string{"closed", "rejected", "ticket 1", "re-open"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("refusal %q does not name %q", err, want)
 		}
@@ -207,7 +204,13 @@ func TestLaunchQueueDoesNotStartAfterTerminalLeaf(t *testing.T) {
 	issue := "owner/project#1"
 	firstPath := writeLaunchRoute(t, filepath.Join(t.TempDir(), "first.json"), "planned", []string{"delivered"}, nil)
 	entry := enqueueRouteForIssue(t, queue, firstPath, issue, nil)
-	writeWorkflowFile(t, filepath.Join(storage, "project", "1"), map[string]any{"v": 1, "state": "completed"})
+	writeWorkflowFile(t, filepath.Join(storage, "project", "1"), map[string]any{
+		"v": 2, "run": filepath.Base(filepath.Dir(firstPath)), "state": "closed", "stateKind": "terminal",
+		"status": "terminal",
+		"terminal": map[string]any{
+			"outcome": "delivered", "delivered": true, "decidedAt": "2026-12-18T18:00:00Z",
+		},
+	})
 
 	starter := &fakeLaunchStarter{}
 	scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, starter, now, 3, 0, 0)
@@ -217,11 +220,12 @@ func TestLaunchQueueDoesNotStartAfterTerminalLeaf(t *testing.T) {
 	if calls := starter.called(); len(calls) != 0 {
 		t.Fatalf("a terminal issue was started: %+v", calls)
 	}
-	if got := queue.entries[entry.Ticket]; got.State != LaunchCompleted {
-		t.Fatalf("ticket = %+v, want completed", got)
+	if got := queue.entries[entry.Ticket]; got.Status != LaunchStatusTerminal ||
+		got.Terminal == nil || got.Terminal.Outcome != OutcomeDelivered {
+		t.Fatalf("ticket = %+v, want terminal delivered", got)
 	}
-	if active := activeIssueTickets(queue.Entries(), issue); len(active) != 0 {
-		t.Fatalf("active tickets after terminal scan = %+v", active)
+	if active := unfinishedIssueTickets(queue.Entries(), issue); len(active) != 0 {
+		t.Fatalf("unfinished tickets after terminal scan = %+v", active)
 	}
 
 	secondPath := writeLaunchRoute(t, filepath.Join(t.TempDir(), "second.json"), "planned", []string{"delivered"}, nil)
@@ -241,16 +245,18 @@ func TestLaunchQueueDoesNotStartAfterTerminalLeaf(t *testing.T) {
 }
 
 // Settlement appends a new row per ticket; the earlier rows are untouched, and
-// Entries/Status report the settled rows with their terminal state.
+// Entries/Status report the settled rows with their terminal.
 func TestLaunchQueueSettlementIsAppendOnlyAndReported(t *testing.T) {
 	storage := t.TempDir()
 	_, now := launchClock(t)
 	writeRawQueue(t, storage,
-		map[string]any{"version": 1, "ticket": 1, "idempotencyKey": "run:/a", "kind": "run",
-			"path": "/a", "issue": "owner/project#1", "state": "queued",
+		map[string]any{"version": 2, "ticket": 1, "idempotencyKey": "run:/a", "kind": "run",
+			"path": "/a", "issue": "owner/project#1", "status": "queued",
 			"requestedAt": "2026-12-18T18:00:00Z", "blockers": []string{}},
-		map[string]any{"version": 1, "ticket": 2, "idempotencyKey": "run:/b", "kind": "run",
-			"path": "/b", "issue": "owner/project#1", "state": "failed", "lastError": "refused",
+		map[string]any{"version": 2, "ticket": 2, "idempotencyKey": "run:/b", "kind": "run",
+			"path": "/b", "issue": "owner/project#1", "status": "suspended",
+			"state": "planned", "stateKind": "work",
+			"suspension":  map[string]any{"reason": "failure", "finding": "refused"},
 			"requestedAt": "2026-12-18T18:00:00Z", "blockers": []string{}},
 	)
 	queue := openTestQueue(t, storage, now)
@@ -263,7 +269,8 @@ func TestLaunchQueueSettlementIsAppendOnlyAndReported(t *testing.T) {
 		t.Fatalf("before rows = %d", len(beforeLines))
 	}
 
-	queue.MarkDone(1, "route reached terminal state completed", now())
+	queue.MarkTerminal(1, "closed", StateKindTerminal,
+		LaunchTerminal{Outcome: OutcomeDelivered, Delivered: true, DecidedAt: "2026-12-18T18:00:00Z"}, now())
 
 	after, err := os.ReadFile(PendingLeasesPath(storage))
 	if err != nil {
@@ -287,11 +294,12 @@ func TestLaunchQueueSettlementIsAppendOnlyAndReported(t *testing.T) {
 		for _, entry := range entries {
 			byTicket[entry.Ticket] = entry
 		}
-		if got := byTicket[1].State; got != LaunchCompleted {
-			t.Fatalf("ticket 1 state = %q, want completed", got)
+		if got := byTicket[1]; got.Status != LaunchStatusTerminal || got.Terminal == nil || got.Terminal.Outcome != OutcomeDelivered {
+			t.Fatalf("ticket 1 = %+v, want terminal delivered", got)
 		}
-		if got := byTicket[2].State; got != LaunchCompleted || byTicket[2].Action != "settled" {
-			t.Fatalf("ticket 2 = %+v, want a reported settled row", byTicket[2])
+		if got := byTicket[2]; got.Status != LaunchStatusTerminal || got.Terminal == nil ||
+			got.Terminal.Outcome != OutcomeSuperseded || got.Action != "settled" {
+			t.Fatalf("ticket 2 = %+v, want a reported settled row", got)
 		}
 	}
 }
