@@ -65,7 +65,7 @@ func TestHartebeestAdoptRunningResume(t *testing.T) {
 	runDir := writeHartebeestRun(t, leaf)
 	registry := &fakeRegistry{}
 	controller := testController(t, root, &now, &fakeSteer{}, registry, time.Second)
-	hb := NewHartebeestController(controller.monitor, registry, "/bin/true", "/bin/true",
+	hb := NewHartebeestController(controller.monitor, registry, "/bin/true",
 		"eland-host", "eland/run", time.Second, 3*time.Second, nil)
 
 	command := exec.Command(os.Args[0], "resume", "--run", runDir)
@@ -152,7 +152,7 @@ func TestHartebeestAdoptRunningPlan(t *testing.T) {
 	cwd := t.TempDir()
 	registry := &fakeRegistry{}
 	controller := testController(t, root, &now, &fakeSteer{}, registry, time.Second)
-	hb := NewHartebeestController(controller.monitor, registry, "/bin/true", "/bin/true",
+	hb := NewHartebeestController(controller.monitor, registry, "/bin/true",
 		"eland-host", "eland/run", time.Second, 3*time.Second, nil)
 	hb.SetRegistryRoot(root)
 

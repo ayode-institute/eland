@@ -22,22 +22,23 @@ const (
 	commandDetail = 512
 )
 
-// Steerer delivers one wake. The production implementation invokes the
-// established Klipspringer command; tests substitute a recorder.
+// Steerer delivers one wake. The production implementation invokes Hartebeest's
+// steer, which recovers the run from the ready file and owns Klipspringer; tests
+// substitute a recorder.
 type Steerer interface {
 	Steer(ctx context.Context, readyFile, text string) (string, error)
 }
 
-// CommandSteerer runs `klipspringer steer --ready-file <path> --text <text>`.
-// The command reads the URL, session id and process environment itself, so Eland
-// never handles the OpenCode password.
-type CommandSteerer struct {
+// HartebeestSteerer runs `hartebeest steer --ready-file <path> --text <text>`.
+// Eland names Hartebeest only: the run, the Klipspringer binary and the recorded
+// launch are Hartebeest's to resolve.
+type HartebeestSteerer struct {
 	Binary  string
 	Timeout time.Duration
 }
 
 // Steer delivers one text to the instance named by readyFile.
-func (s CommandSteerer) Steer(ctx context.Context, readyFile, text string) (string, error) {
+func (s HartebeestSteerer) Steer(ctx context.Context, readyFile, text string) (string, error) {
 	if strings.TrimSpace(readyFile) == "" {
 		return "", errors.New("no readyFile recorded in @session")
 	}
@@ -46,7 +47,7 @@ func (s CommandSteerer) Steer(ctx context.Context, readyFile, text string) (stri
 	}
 	binary := s.Binary
 	if strings.TrimSpace(binary) == "" {
-		binary = "klipspringer"
+		binary = "hartebeest"
 	}
 	timeout := s.Timeout
 	if timeout <= 0 {

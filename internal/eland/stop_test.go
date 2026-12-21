@@ -73,6 +73,23 @@ func startKlipspringerChild(t *testing.T, readyFile, marker string) *exec.Cmd {
 	return command
 }
 
+// fakeStepStopper performs the stop locally; the production stopper asks
+// Hartebeest, which owns Klipspringer.
+type fakeStepStopper struct{ timeout time.Duration }
+
+func (f fakeStepStopper) Stop(_ context.Context, readyFile string, force bool) (string, string, error) {
+	ready, err := readReady(readyFile)
+	if err != nil {
+		return "not-found", err.Error(), nil
+	}
+	timeout := f.timeout
+	if timeout <= 0 {
+		timeout = time.Second
+	}
+	outcome, message := signalProcessAndWait(ready.PID, timeout, force)
+	return outcome, message, nil
+}
+
 func waitFor(t *testing.T, ready func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -94,7 +111,7 @@ func TestHartebeestStopReportsAStaleLease(t *testing.T) {
 		t.Fatal(err)
 	}
 	child := startHartebeestChild(t, runDir, false)
-	controller := NewHartebeestController(nil, &fakeRegistry{}, "/bin/true", "/bin/true",
+	controller := NewHartebeestController(nil, &fakeRegistry{}, "/bin/true",
 		"host", "run", time.Second, time.Second, nil)
 	controller.SetLeaseInspector("", &fakeLeaseInspector{status: &LeaseStatus{LeaseID: "lse_427", Valid: true}})
 	managed := &managedHartebeest{
@@ -119,7 +136,7 @@ func TestHartebeestForcedStopReportsABypassedRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 	child := startHartebeestChild(t, runDir, true)
-	controller := NewHartebeestController(nil, &fakeRegistry{}, "/bin/true", "/bin/true",
+	controller := NewHartebeestController(nil, &fakeRegistry{}, "/bin/true",
 		"host", "run", time.Second, 500*time.Millisecond, nil)
 	controller.SetLeaseInspector("", &fakeLeaseInspector{status: &LeaseStatus{LeaseID: "lse_427", Valid: true}})
 	managed := &managedHartebeest{
@@ -158,5 +175,28 @@ func TestKlipspringerStopReportsAStaleLease(t *testing.T) {
 	}
 	if !seen["stop-succeeded"] || !seen["lease-release-timeout"] {
 		t.Fatalf("intervention rows = %+v", registry.rows)
+	}
+}
+
+func TestHartebeestStopperReadsTheWrapperOutcome(t *testing.T) {
+	argsPath := filepath.Join(t.TempDir(), "args.txt")
+	script := filepath.Join(t.TempDir(), "fake-hartebeest")
+	body := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$ARGS_FILE\"\necho '{\"pid\":42,\"outcome\":\"stopped\",\"message\":\"\"}'\n"
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARGS_FILE", argsPath)
+	outcome, message, err := (HartebeestStopper{Binary: script, Timeout: 2 * time.Second}).
+		Stop(context.Background(), "/state/ready.json", true)
+	if err != nil || outcome != "stopped" || message != "" {
+		t.Fatalf("stop = %q %q %v", outcome, message, err)
+	}
+	args, err := os.ReadFile(argsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "stop\n--ready-file\n/state/ready.json\n--timeout\n2s\n--force\n"
+	if string(args) != want {
+		t.Fatalf("args = %q, want %q", args, want)
 	}
 }

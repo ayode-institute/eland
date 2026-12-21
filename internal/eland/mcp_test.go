@@ -90,7 +90,9 @@ func testController(t *testing.T, root string, now *time.Time, steer Steerer, re
 func testControllerWithStorage(t *testing.T, root, storageRoot string, now *time.Time, steer Steerer, registry Registry, stopTimeout time.Duration) *Controller {
 	t.Helper()
 	monitor := newMonitorWithStorage(t, root, storageRoot, now, steer, registry, time.Hour)
-	return NewController(monitor, registry, "eland-host", "eland/run", stopTimeout, nil)
+	controller := NewController(monitor, registry, "eland-host", "eland/run", stopTimeout, nil)
+	controller.SetStepStopper(fakeStepStopper{timeout: time.Second})
+	return controller
 }
 
 func testHandler(t *testing.T, controller *Controller, hartebeest *HartebeestController) http.Handler {
@@ -100,7 +102,7 @@ func testHandler(t *testing.T, controller *Controller, hartebeest *HartebeestCon
 func testHandlerWithQueue(t *testing.T, controller *Controller, hartebeest *HartebeestController, queue *LaunchQueue) http.Handler {
 	t.Helper()
 	if hartebeest == nil {
-		hartebeest = NewHartebeestController(controller.monitor, &fakeRegistry{}, "/bin/true", "/bin/true", "eland-host", "eland/run", time.Second, time.Second, nil)
+		hartebeest = NewHartebeestController(controller.monitor, &fakeRegistry{}, "/bin/true", "eland-host", "eland/run", time.Second, time.Second, nil)
 	}
 	return NewMCPHandler(controller, hartebeest, queue)
 }
@@ -367,7 +369,7 @@ func TestMCPStartHartebeestAndStopRuns(t *testing.T) {
 	hartebeest := fakeHartebeest(t)
 	registry := &fakeRegistry{}
 	controller := testController(t, root, &now, &fakeSteer{}, registry, 3*time.Second)
-	hb := NewHartebeestController(controller.monitor, registry, hartebeest, "/bin/true", "eland-host", "eland/run", 2*time.Second, 3*time.Second, nil)
+	hb := NewHartebeestController(controller.monitor, registry, hartebeest, "eland-host", "eland/run", 2*time.Second, 3*time.Second, nil)
 	server := httptest.NewServer(testHandler(t, controller, hb))
 	defer server.Close()
 
@@ -386,7 +388,7 @@ func TestMCPStartHartebeestAndStopRuns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "resume\n--run\n" + runDir + "\n--accept\nevidence\n--klipspringer\n/bin/true\n"
+	want := "resume\n--run\n" + runDir + "\n--accept\nevidence\n"
 	if string(args) != want {
 		t.Fatalf("args = %q, want %q", args, want)
 	}
@@ -435,7 +437,7 @@ func TestMCPStartHartebeestFailureIsRecorded(t *testing.T) {
 	}
 	registry := &fakeRegistry{}
 	controller := testController(t, root, &now, &fakeSteer{}, registry, time.Second)
-	hb := NewHartebeestController(controller.monitor, registry, failing, "/bin/true", "eland-host", "eland/run", 2*time.Second, time.Second, nil)
+	hb := NewHartebeestController(controller.monitor, registry, failing, "eland-host", "eland/run", 2*time.Second, time.Second, nil)
 	server := httptest.NewServer(testHandler(t, controller, hb))
 	defer server.Close()
 

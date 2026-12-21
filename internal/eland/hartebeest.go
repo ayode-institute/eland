@@ -108,7 +108,6 @@ type HartebeestController struct {
 	monitor      *Monitor
 	registry     Registry
 	binary       string
-	klipspringer string
 	host         string
 	run          string
 	startGrace   time.Duration
@@ -122,12 +121,12 @@ type HartebeestController struct {
 }
 
 // NewHartebeestController returns the controller for the configured binaries.
-func NewHartebeestController(monitor *Monitor, registry Registry, binary, klipspringer, host, run string, startGrace, stopTimeout time.Duration, logger *log.Logger) *HartebeestController {
+func NewHartebeestController(monitor *Monitor, registry Registry, binary, host, run string, startGrace, stopTimeout time.Duration, logger *log.Logger) *HartebeestController {
 	if logger == nil {
 		logger = log.Default()
 	}
 	return &HartebeestController{
-		monitor: monitor, registry: registry, binary: binary, klipspringer: klipspringer,
+		monitor: monitor, registry: registry, binary: binary,
 		host: host, run: run, startGrace: startGrace, stopTimeout: stopTimeout,
 		logger: logger, runs: map[string]*managedHartebeest{},
 	}
@@ -237,9 +236,6 @@ func (c *HartebeestController) Start(ctx context.Context, request HartebeestStar
 			args = append(args, "--route", target)
 		}
 		args = append(args, "--accept", "evidence")
-		if strings.TrimSpace(c.klipspringer) != "" {
-			args = append(args, "--klipspringer", c.klipspringer)
-		}
 		if strings.TrimSpace(request.ProviderID) != "" {
 			args = append(args, "--provider-id", request.ProviderID)
 		}
@@ -425,9 +421,6 @@ func (c *HartebeestController) planArgs(plan *AuthorRequest) ([]string, error) {
 			return nil, fmt.Errorf("max duration %q: %w", plan.MaxDuration, err)
 		}
 		args = append(args, "--max-duration", plan.MaxDuration)
-	}
-	if strings.TrimSpace(c.klipspringer) != "" {
-		args = append(args, "--klipspringer", c.klipspringer)
 	}
 	return args, nil
 }

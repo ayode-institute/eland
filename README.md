@@ -2,12 +2,12 @@
 
 Eland supervises the Klipspringer instances that currently hold a Sassaby live
 claim. It watches their local state snapshots on a repeating timer, wakes a live
-but stalled instance through the established `klipspringer steer` path, and
+but stalled instance through Hartebeest's established `steer` path, and
 writes its supervision actions to the issue leaf as `@interventions`.
 
 Eland is deliberately small. It does not author routes itself, dispatch work,
 assign agents or models, scan run directories for instances, or own the Nyala
-deferred-delivery queue. It stops only the Klipspringer steps and Hartebeest runs
+deferred-delivery queue. It stops only the steps Hartebeest runs and the Hartebeest runs
 it was told to supervise. It owns one recoverable admission queue for issue
 authoring and route launches, described below; it is Eland's own state, not a
 Nyala work queue. An authoring ticket starts Hartebeest's route author; an
@@ -61,7 +61,7 @@ For each entry in `_live`, Eland:
 6. for a `stalled` instance that is not freshly reported dead, runs:
 
    ```sh
-   klipspringer steer --ready-file <@session.readyFile> --text "<wake>"
+   hartebeest steer --ready-file <@session.readyFile> --text "<wake>"
    ```
 
 7. appends an `@interventions` row to the same leaf.
@@ -305,7 +305,7 @@ once and left alone; Eland does not guess or restart it.
 
 - Wake only on `stalled`; a fresh supervision row with `alive:false` makes the
   instance dead and suppresses the wake.
-- Use `klipspringer steer` with `delivery: steer`; do not interrupt by default.
+- Use Hartebeest's `steer` with `delivery: steer`; do not interrupt by default.
 - One wake per stuck episode, then `--wake-cooldown` (default 10 minutes) before
   another wake while the instance remains stalled.
 - A wake refusal is recorded and consumes the cooldown; Eland does not retry on
@@ -393,30 +393,31 @@ and storage root.
 | `enqueue_route` | `route`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation`, `dependsOn`, `wakeWhen`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Enqueues a new accepted route; a duplicate active request for the issue returns the existing ticket, and an explicit new attempt supersedes it |
 | `enqueue_issue` | `issue`, `prompt_file`, `cwd`, `config`, `machine`, `state_root`; optional `context_file`, `surface_manifest`, `provider_id`, `report`, `max_duration`, `priority`, `log_path`, `operation`, `dependsOn`, `wakeWhen`, `newAttempt`, `reopen` | Admits one issue for route authoring; on an accepted route it creates the route ticket for the same issue, and on a refusal it moves the authoring ticket to `needs-human` |
 | `cancel_queue_entry` | `ticket`, `actor`, `reason` | Abandons one entry with an authorized decision; a live Hartebeest process must be stopped first |
-| `stop_instances` | `live_keys`, `instances`, or `all`; optional `force` | Stops Klipspringer steps by SIGINT, then reports whether the route's lease was released |
+| `stop_instances` | `live_keys`, `instances`, or `all`; optional `force` | Asks Hartebeest to stop the step, then reports whether the route's lease was released |
 | `stop_runs` | `runs` or `all`; optional `force` | Stops Hartebeest runs by SIGINT, then reports whether the lease was released |
 
 `start_instance` takes exactly one of:
 
-- `run`: an absolute Hartebeest run directory, launched as `hartebeest resume --run ... --accept evidence --klipspringer <path>`;
-- `route`: an absolute accepted route file, launched as `hartebeest run --route ... --accept evidence --klipspringer <path>`.
+- `run`: an absolute Hartebeest run directory, launched as `hartebeest resume --run ... --accept evidence`;
+- `route`: an absolute accepted route file, launched as `hartebeest run --route ... --accept evidence`.
 
 Route authoring is admitted through `enqueue_issue`; `start_instance` does not
 start a plan directly.
 
-Eland uses the configured `--hartebeest` and `--klipspringer` binaries. It does
-not name the programs Hartebeest hands to Klipspringer: that selection belongs
-to Hartebeest's runtime policy (`~/.config/eland/runtime.json`). Eland does
-not construct a Klipspringer run-config: Hartebeest owns the route and starts the
-Klipspringer step. The command's stdout/stderr go to `log_path`, or to
+Eland uses only the configured `--hartebeest` binary. It does not name
+Klipspringer or the programs Hartebeest hands to it: that selection belongs to
+Hartebeest's runtime policy (`~/.config/eland/runtime.json`). Eland does not
+construct a Klipspringer run-config, wake an instance itself, or signal one:
+Hartebeest owns the route, starts the Klipspringer step, and performs the steer
+and stop. The command's stdout/stderr go to `log_path`, or to
 `<run>/eland-hartebeest.log` / `<route>.eland.log` by default. Eland waits a
 short startup grace, then returns the Hartebeest pid, mode, run/route, log path,
 start time, and the leaf/issue when the run record names them. The Hartebeest
 process survives an Eland exit.
 
-`stop_instances` resolves each Klipspringer target through its `@session` ready
-row to the ready file, reads the Klipspringer supervisor pid, verifies the pid's
-command line is a Klipspringer `run`, and sends SIGINT. It logs `stop-issued` and
+`stop_instances` resolves each target through its `@session` ready row to the
+ready file and asks Hartebeest to stop it; Hartebeest verifies the process is a
+Klipspringer `run` and signals it. Eland logs `stop-issued` and
 `stop-succeeded`/`stop-failed`, and suppresses the instance from the monitor
 until the stop timeout plus five seconds.
 
@@ -456,9 +457,8 @@ without starting a duplicate writer. `list_state` marks an adopted run with
 | `--interval` | `30s` | scan cadence |
 | `--stale-after` | `40s` | age after which a liveness/supervision row is unobservable |
 | `--wake-cooldown` | `10m` | minimum interval between wakes for one stuck instance |
-| `--command-timeout` | `15s` | timeout for one `klipspringer steer` |
+| `--command-timeout` | `15s` | timeout for one Hartebeest `steer` |
 | `--hartebeest` | `hartebeest` | Hartebeest executable used for plan, run and resume |
-| `--klipspringer` | `klipspringer` | Klipspringer executable used for steer and by Hartebeest |
 | `--wake-text` | built-in prompt | literal wake text |
 | `--start-grace` | `2s` | how long `start_instance` waits before reporting the Hartebeest process started |
 | `--stop-timeout` | `30s` | how long a stop waits after SIGINT |
@@ -477,7 +477,7 @@ flag. `registry.json` may be replaced with `--registry-config`.
 | File | Read by | Purpose |
 |---|---|---|
 | `~/.config/eland/registry.json` | Eland | the Sassaby registry: `version` (must be 1), `registryDirectory`, optional `storageRoot` and `projects[]`, an optional `mount` block (`ensure`, `sassaby`, `sourceDirectory`, `controlSocket`, `maxPadding`, `maxBytes`, `waitSeconds`, `logPath`) and an optional `queue` block (`ensure`, `binary`, `storeRoot`, `concurrency`, `pidFile`, `logPath`, `waitMillis`). With `mount.ensure`, Eland starts the mount and waits for the kernel to report `fuse.sassaby`; without it, a non-mounted root is reported and Eland continues only when the operator manages the mount elsewhere. `queue.ensure` requires at least one project handler. |
-| `~/.config/eland/runtime.json` | Hartebeest, from the same operator directory | the local runtime policy: `tmpRoot`, a `binaries` block (`blesbok`, `opencode`) and ordered `childEnvironment` entries. Optional; absent means the built-in defaults. |
+| `~/.config/eland/runtime.json` | Hartebeest, from the same operator directory | the local runtime policy: `tmpRoot`, a `binaries` block (`klipspringer`, `blesbok`, `opencode`) and ordered `childEnvironment` entries. Optional; absent means the built-in defaults. |
 
 `runtime.json` belongs to this host and is never committed to a repository:
 
@@ -494,8 +494,9 @@ flag. `registry.json` may be replaced with `--registry-config`.
 `registry.json` is the host's registry declaration; `--sassaby-root` still wins
 when given. `runtime.json` is the host's runtime policy: `tmpRoot` names the
 filesystem a run's scratch directory is created on (default `/dev/shm`),
-`binaries` names the `blesbok` and `opencode` programs Hartebeest hands to
-Klipspringer, and `childEnvironment` is applied in order; modes are `replace`,
+`binaries` names the Klipspringer that performs the step and the `blesbok` and
+`opencode` programs Hartebeest hands to it, and `childEnvironment` is applied in
+order; modes are `replace`,
 `prepend`, `append`, `unset` and `pass`; tokens are `{{home}}`,
 `{{projectDirectory}}` and `{{scratchDirectory}}`. Runtime-owned names
 (`OPENCODE_*`, `CMA_*`, the AWS credential keys, loader hooks) are refused.
