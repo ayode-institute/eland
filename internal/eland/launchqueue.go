@@ -2156,7 +2156,7 @@ func (s *LaunchScheduler) Reconcile(ctx context.Context) error {
 				}, now)
 				continue
 			}
-			if _, ok := exited[runDir]; ok {
+			if run, ok := exited[runDir]; ok && settlesTicket(run, entry) {
 				s.settleExited(entry, now)
 				continue
 			}
@@ -2326,6 +2326,24 @@ func (s *LaunchScheduler) managedRuns() (running, exited map[string]HartebeestRu
 		}
 	}
 	return running, exited
+}
+
+// settlesTicket reports whether an exited Hartebeest run may settle this queue
+// entry. A superseded attempt keeps the same run directory, so the ticket's
+// request time is the boundary: a run that started before this ticket was
+// requested belongs to the attempt it replaced and must not be read as this
+// ticket's result. An adopted run carries no start time; a missing fact never
+// excludes the run, so the recovery path is unchanged.
+func settlesTicket(run HartebeestRun, entry LaunchEntry) bool {
+	started, ok := parseInstant(run.StartedAt)
+	if !ok {
+		return true
+	}
+	requested, ok := parseInstant(entry.RequestedAt)
+	if !ok {
+		return true
+	}
+	return !started.Before(requested)
 }
 
 // settleAuthorExited closes an authoring ticket from the plan log. Acceptance

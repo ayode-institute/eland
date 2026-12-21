@@ -275,6 +275,75 @@ func TestStartPlanReturnsAResultWhenPlanExitsDuringStartup(t *testing.T) {
 	}
 }
 
+func TestSchedulerDoesNotSettleANewAuthorAttemptAgainstAPriorExit(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	cwd, prompt, config, machine, stateRoot := authorFixture(t)
+	entry := authorEntry(t, queue, cwd, prompt, config, machine, stateRoot, "owner/project#4")
+
+	// The superseded attempt left its plan behind under the same run directory.
+	// It started before this ticket was requested, so it cannot answer for it.
+	starter := &fakeLaunchStarter{
+		running: []HartebeestRun{{
+			Run: cwd, Mode: "plan", PID: 4242, Status: "exited",
+			LogPath:   filepath.Join(cwd, ".eland-plan.log"),
+			StartedAt: now().Add(-time.Minute).UTC().Format(time.RFC3339Nano),
+		}},
+		result: HartebeestResult{Mode: "plan", Run: cwd, LogPath: entry.LogPath},
+	}
+	scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, starter, now, 3, time.Second, time.Second)
+	if err := scheduler.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	calls := starter.called()
+	if len(calls) != 1 || calls[0].Plan == nil {
+		t.Fatalf("starter calls = %+v, want the new attempt launched", calls)
+	}
+	started := queue.entries[entry.Ticket]
+	if started.State != LaunchActive || started.Phase != "running" || started.LogPath != entry.LogPath {
+		t.Fatalf("authoring ticket after reconcile = %+v", started)
+	}
+}
+
+func TestSchedulerSettlesARecoveredAuthorAttemptAgainstItsOwnExit(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	cwd, prompt, config, machine, stateRoot := authorFixture(t)
+	entry := authorEntry(t, queue, cwd, prompt, config, machine, stateRoot, "owner/project#5")
+
+	planDir := filepath.Join(cwd, "plans", "recovered")
+	if err := os.MkdirAll(planDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	routePath := writeLaunchRoute(t, filepath.Join(planDir, "route.accepted.json"), "planned", []string{"succeeded"}, nil)
+	if err := os.WriteFile(entry.LogPath,
+		[]byte("run "+planDir+"\nroute accepted "+routePath+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	starter := &fakeLaunchStarter{
+		running: []HartebeestRun{{
+			Run: cwd, Mode: "plan", PID: 4242, Status: "exited",
+			LogPath:   entry.LogPath,
+			StartedAt: now().Add(time.Second).UTC().Format(time.RFC3339Nano),
+		}},
+	}
+	scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, starter, now, 3, time.Second, time.Second)
+	if err := scheduler.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, call := range starter.called() {
+		if call.Plan != nil {
+			t.Fatalf("starter calls = %+v, want the recorded exit settled without a second plan", starter.called())
+		}
+	}
+	author := queue.entries[entry.Ticket]
+	if author.State != LaunchCompleted || author.Action != "author-accepted" {
+		t.Fatalf("authoring ticket after recovery = %+v", author)
+	}
+}
+
 func TestMCPEnqueueIssueCreatesAnAuthoringTicket(t *testing.T) {
 	root, _ := newRoot(t)
 	clock, now := launchClock(t)

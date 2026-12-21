@@ -231,6 +231,13 @@ spans. `merge:development` is never reserved by admission. Kudu
 remains authoritative and the queue is advisory: a client outside Eland can take
 a resource after the check, and Hartebeest's lease-pending retry is the backstop.
 
+An explicit new attempt supersedes the issue's active tickets. A Hartebeest
+process that belonged to the superseded attempt shares the run directory but
+started before the new ticket was requested, so it cannot settle that ticket:
+the scheduler launches the new attempt rather than reading the prior exit as its
+result. A recovered ticket still settles against its own exit, which started
+after the ticket was requested.
+
 ```sh
 eland --launch-queue \
   --lease-store-root "$HOME/sassaby/registry/fleet" \
@@ -397,6 +404,8 @@ Route authoring is admitted through `enqueue_issue`; `start_instance` does not
 start a plan directly.
 
 Eland uses the configured `--hartebeest` and `--klipspringer` binaries. It does
+not name the programs Hartebeest hands to Klipspringer: that selection belongs
+to Hartebeest's runtime policy (`~/.config/eland/runtime.json`). Eland does
 not construct a Klipspringer run-config: Hartebeest owns the route and starts the
 Klipspringer step. The command's stdout/stderr go to `log_path`, or to
 `<run>/eland-hartebeest.log` / `<route>.eland.log` by default. Eland waits a
@@ -467,7 +476,7 @@ flag. `registry.json` may be replaced with `--registry-config`.
 | File | Read by | Purpose |
 |---|---|---|
 | `~/.config/eland/registry.json` | Eland | the Sassaby registry: `version` (must be 1), `registryDirectory`, optional `storageRoot` and `projects[]`, an optional `mount` block (`ensure`, `sassaby`, `sourceDirectory`, `controlSocket`, `maxPadding`, `maxBytes`, `waitSeconds`, `logPath`) and an optional `queue` block (`ensure`, `binary`, `storeRoot`, `concurrency`, `pidFile`, `logPath`, `waitMillis`). With `mount.ensure`, Eland starts the mount and waits for the kernel to report `fuse.sassaby`; without it, a non-mounted root is reported and Eland continues only when the operator manages the mount elsewhere. `queue.ensure` requires at least one project handler. |
-| `~/.config/eland/runtime.json` | Hartebeest, from the same operator directory | the local runtime policy: `tmpRoot` and ordered `childEnvironment` entries. Optional; absent means the built-in defaults. |
+| `~/.config/eland/runtime.json` | Hartebeest, from the same operator directory | the local runtime policy: `tmpRoot`, a `binaries` block (`blesbok`, `opencode`) and ordered `childEnvironment` entries. Optional; absent means the built-in defaults. |
 
 `runtime.json` belongs to this host and is never committed to a repository:
 
@@ -483,11 +492,12 @@ flag. `registry.json` may be replaced with `--registry-config`.
 
 `registry.json` is the host's registry declaration; `--sassaby-root` still wins
 when given. `runtime.json` is the host's runtime policy: `tmpRoot` names the
-filesystem a run's scratch directory is created on (default `/dev/shm`), and
-`childEnvironment` is applied in order; modes are `replace`, `prepend`, `append`,
-`unset` and `pass`; tokens are `{{home}}`, `{{projectDirectory}}` and
-`{{scratchDirectory}}`. Runtime-owned names (`OPENCODE_*`, `CMA_*`, the AWS
-credential keys, loader hooks) are refused.
+filesystem a run's scratch directory is created on (default `/dev/shm`),
+`binaries` names the `blesbok` and `opencode` programs Hartebeest hands to
+Klipspringer, and `childEnvironment` is applied in order; modes are `replace`,
+`prepend`, `append`, `unset` and `pass`; tokens are `{{home}}`,
+`{{projectDirectory}}` and `{{scratchDirectory}}`. Runtime-owned names
+(`OPENCODE_*`, `CMA_*`, the AWS credential keys, loader hooks) are refused.
 
 ## Build and check
 
