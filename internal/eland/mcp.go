@@ -535,7 +535,7 @@ func mcpTools() []mcpTool {
 		},
 		{
 			Name:        "enqueue_issue",
-			Description: "Admit one issue for route authoring. Eland launches hartebeest plan, and on an accepted route it creates the run ticket for the same issue in one transition. On a refusal the ticket becomes needs-human and no run ticket is created.",
+			Description: "Admit one issue for route authoring. Eland launches hartebeest plan, and on an accepted route it creates the route ticket for the same issue in one transition. On a refusal the ticket becomes needs-human and no route ticket is created.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
