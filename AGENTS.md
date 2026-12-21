@@ -9,10 +9,12 @@ https://ayode.institute
 # eland contributor instructions
 
 Read `README.md`. Eland supervises the Klipspringer instances that hold a Sassaby
-live claim. It is deliberately small: it does not dispatch work, plan routes,
-assign agents or models, restart or kill processes, scan run directories, or own
-the Nyala deferred-delivery queue. It owns only the monitor and one recoverable
-admission queue for route launches.
+live claim. It is deliberately small: it does not author routes itself, dispatch
+work, assign agents or models, restart or kill processes, scan run directories,
+or own the Nyala deferred-delivery queue. It owns only the monitor and one
+recoverable admission queue for issue authoring and route launches. An authoring
+ticket starts Hartebeest's route author; the accepted route continues as a run
+ticket under the same issue.
 
 ## Evidence and refusal
 

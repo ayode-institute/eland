@@ -251,6 +251,23 @@ func renderLaunchEntry(entry LaunchEntry) string {
 	if len(entry.RequiredResources) > 0 {
 		fmt.Fprintf(&out, "\nresources: %s", strings.Join(entry.RequiredResources, ", "))
 	}
+	if entry.Author != nil {
+		fmt.Fprintf(&out, "\nauthor issue: %s", valueOr(entry.Author.Issue, "unknown"))
+		fmt.Fprintf(&out, "\nprompt: %s", entry.Author.PromptFile)
+		fmt.Fprintf(&out, "\ncwd: %s", entry.Author.Cwd)
+		fmt.Fprintf(&out, "\nconfig: %s", entry.Author.Config)
+		fmt.Fprintf(&out, "\nmachine: %s", entry.Author.Machine)
+		fmt.Fprintf(&out, "\nstate root: %s", entry.Author.StateRoot)
+	}
+	if entry.ProviderID != "" {
+		fmt.Fprintf(&out, "\nprovider: %s", entry.ProviderID)
+	}
+	if entry.Report != "" {
+		fmt.Fprintf(&out, "\nreport: %s", entry.Report)
+	}
+	if entry.MaxDuration != "" {
+		fmt.Fprintf(&out, "\nmax duration: %s", entry.MaxDuration)
+	}
 	if len(entry.PendingLease) > 0 {
 		fmt.Fprintf(&out, "\npending lease: %s", strings.Join(entry.PendingLease, ", "))
 	}

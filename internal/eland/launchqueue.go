@@ -28,8 +28,9 @@ import (
 // change is appended to the Sassaby collection _index/@pendingLeases, and a
 // restart replays the newest row per ticket. It is not a Nyala work queue.
 const (
-	LaunchKindRun   = "run"
-	LaunchKindRoute = "route"
+	LaunchKindRun    = "run"
+	LaunchKindRoute  = "route"
+	LaunchKindAuthor = "author"
 
 	LaunchQueued               = "queued"
 	LaunchActive               = "active"
@@ -115,20 +116,41 @@ func PendingLeasesPath(registryRoot string) string {
 	return filepath.Join(registryRoot, "_index", "@pendingLeases")
 }
 
+// AuthorRequest is the input for an authoring ticket: the operator prompt and
+// the Hartebeest plan inputs. The ticket records this request so a restart can
+// launch the route author without the caller being present.
+type AuthorRequest struct {
+	Issue           string `json:"issue"`
+	PromptFile      string `json:"promptFile"`
+	Cwd             string `json:"cwd"`
+	Config          string `json:"config"`
+	Machine         string `json:"machine"`
+	StateRoot       string `json:"stateRoot"`
+	ContextFile     string `json:"contextFile,omitempty"`
+	SurfaceManifest string `json:"surfaceManifest,omitempty"`
+	ProviderID      string `json:"providerId,omitempty"`
+	Report          string `json:"report,omitempty"`
+	MaxDuration     string `json:"maxDuration,omitempty"`
+}
+
 // LaunchEntry is one durable admission request. A row is a full snapshot: the
 // newest row for a ticket is its current state, and older rows are the audit
 // trail.
 type LaunchEntry struct {
-	Version           int      `json:"version"`
-	Ticket            uint64   `json:"ticket"`
-	IdempotencyKey    string   `json:"idempotencyKey"`
-	Kind              string   `json:"kind"`
-	Path              string   `json:"path"`
-	RunDir            string   `json:"runDir,omitempty"`
-	Issue             string   `json:"issue,omitempty"`
-	Priority          int      `json:"priority,omitempty"`
-	RequiredResources []string `json:"requiredResources"`
-	State             string   `json:"state"`
+	Version           int            `json:"version"`
+	Ticket            uint64         `json:"ticket"`
+	IdempotencyKey    string         `json:"idempotencyKey"`
+	Kind              string         `json:"kind"`
+	Path              string         `json:"path"`
+	RunDir            string         `json:"runDir,omitempty"`
+	Issue             string         `json:"issue,omitempty"`
+	Author            *AuthorRequest `json:"author,omitempty"`
+	ProviderID        string         `json:"providerId,omitempty"`
+	Report            string         `json:"report,omitempty"`
+	MaxDuration       string         `json:"maxDuration,omitempty"`
+	Priority          int            `json:"priority,omitempty"`
+	RequiredResources []string       `json:"requiredResources"`
+	State             string         `json:"state"`
 	// Phase is Eland's internal detail (starting/running); the persisted
 	// workflow state is active.
 	Phase         string   `json:"phase,omitempty"`
@@ -174,15 +196,19 @@ type LaunchEntry struct {
 
 // LaunchRequest asks to put one run or route in the queue.
 type LaunchRequest struct {
-	Kind              string   `json:"kind,omitempty"`
-	Path              string   `json:"path,omitempty"`
-	Run               string   `json:"run,omitempty"`
-	Route             string   `json:"route,omitempty"`
-	Issue             string   `json:"issue,omitempty"`
-	Priority          int      `json:"priority,omitempty"`
-	RequiredResources []string `json:"requiredResources,omitempty"`
-	LogPath           string   `json:"logPath,omitempty"`
-	Operation         string   `json:"operation,omitempty"`
+	Kind              string         `json:"kind,omitempty"`
+	Path              string         `json:"path,omitempty"`
+	Run               string         `json:"run,omitempty"`
+	Route             string         `json:"route,omitempty"`
+	Author            *AuthorRequest `json:"author,omitempty"`
+	Issue             string         `json:"issue,omitempty"`
+	ProviderID        string         `json:"providerId,omitempty"`
+	Report            string         `json:"report,omitempty"`
+	MaxDuration       string         `json:"maxDuration,omitempty"`
+	Priority          int            `json:"priority,omitempty"`
+	RequiredResources []string       `json:"requiredResources,omitempty"`
+	LogPath           string         `json:"logPath,omitempty"`
+	Operation         string         `json:"operation,omitempty"`
 	// DependsOn and WakeWhen admit the entry into waiting-for-dependency instead
 	// of queued. WakeWhen defaults to completed.
 	DependsOn string `json:"dependsOn,omitempty"`
@@ -392,8 +418,17 @@ func (q *LaunchQueue) Enqueue(request LaunchRequest) (LaunchEntry, bool, error) 
 	}
 	runDir := launchRunDir(kind, path)
 	issue := strings.TrimSpace(request.Issue)
-	if issue == "" {
+	if issue == "" && kind != LaunchKindAuthor {
 		issue, _ = readHartebeestLeaf(runDir)
+	}
+	if kind == LaunchKindAuthor {
+		if issue == "" {
+			return LaunchEntry{}, false, fmt.Errorf("an authoring ticket requires an issue")
+		}
+		author := *request.Author
+		author.Issue = issue
+		author.Cwd = path
+		request.Author = &author
 	}
 	resources := request.RequiredResources
 	if len(resources) == 0 {
@@ -502,6 +537,12 @@ func (q *LaunchQueue) Enqueue(request LaunchRequest) (LaunchEntry, bool, error) 
 		state, action, parkedAt = LaunchWaitingForDependency, "parked", now
 	}
 	ticket := q.nextTicket
+	if kind == LaunchKindAuthor && logPath == "" {
+		logPath, err = q.authorLogPathLocked(issue, ticket)
+		if err != nil {
+			return LaunchEntry{}, false, err
+		}
+	}
 	if issue != "" && explicit {
 		// A legitimate new attempt supersedes the issue's active tickets in the
 		// same transition. Settlement is a policy decision, and the row says so.
@@ -511,6 +552,8 @@ func (q *LaunchQueue) Enqueue(request LaunchRequest) (LaunchEntry, bool, error) 
 	entry := LaunchEntry{
 		Version: launchRecordVersion, Ticket: ticket, IdempotencyKey: key,
 		Kind: kind, Path: path, RunDir: launchRunDir(kind, path), Issue: issue,
+		Author: request.Author, ProviderID: request.ProviderID,
+		Report: request.Report, MaxDuration: request.MaxDuration,
 		Priority: request.Priority, RequiredResources: resources,
 		State: state, Action: action, RequestedAt: now, UpdatedAt: now,
 		DependsOn: dependsOn, WakeWhen: wakeWhen, ParkedAt: parkedAt,
@@ -522,6 +565,75 @@ func (q *LaunchQueue) Enqueue(request LaunchRequest) (LaunchEntry, bool, error) 
 	q.entries[entry.Ticket] = entry
 	q.nextTicket++
 	return entry, true, nil
+}
+
+// AcceptAuthoredRoute is the authoring-to-run handoff. It completes one
+// authoring ticket and creates the run ticket for the route it accepted in one
+// queue transition, so a restart cannot leave the accepted route orphaned.
+func (q *LaunchQueue) AcceptAuthoredRoute(ticket uint64, routePath string, at time.Time) (LaunchEntry, error) {
+	routePath = strings.TrimSpace(routePath)
+	if !filepath.IsAbs(routePath) || filepath.Clean(routePath) != routePath {
+		return LaunchEntry{}, fmt.Errorf("route path %q must be a clean absolute path", routePath)
+	}
+	info, err := os.Stat(routePath)
+	if err != nil || !info.Mode().IsRegular() {
+		return LaunchEntry{}, fmt.Errorf("route %q is not a regular file", routePath)
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	author, ok := q.entries[ticket]
+	if !ok {
+		return LaunchEntry{}, fmt.Errorf("no queue entry for ticket %d", ticket)
+	}
+	if author.Kind != LaunchKindAuthor {
+		return LaunchEntry{}, fmt.Errorf("ticket %d is %q, not an authoring ticket", ticket, author.Kind)
+	}
+	if !activeLaunchState(author.State) {
+		return LaunchEntry{}, fmt.Errorf("authoring ticket %d is already %s", ticket, author.State)
+	}
+	if issue, _ := readHartebeestLeaf(filepath.Dir(routePath)); issue != "" && issue != author.Issue {
+		return LaunchEntry{}, fmt.Errorf("accepted route names issue %s, but ticket %d is for %s", issue, ticket, author.Issue)
+	}
+	resources, err := deriveLaunchResources(LaunchKindRoute, routePath, author.Issue, q.storageRoot)
+	if err != nil {
+		return LaunchEntry{}, err
+	}
+	now := at.UTC().Format(time.RFC3339Nano)
+	author.State = LaunchCompleted
+	author.Phase = ""
+	author.Action = "author-accepted"
+	author.PID = 0
+	author.Blockers = []string{}
+	author.PendingLease = nil
+	author.HeldBy = ""
+	author.ExpiresAt = ""
+	author.RetryCount = 0
+	author.Question = ""
+	author.Finding = ""
+	author.LastError = ""
+	author.UpdatedAt = now
+	if err := q.appendLocked(&author); err != nil {
+		return LaunchEntry{}, err
+	}
+	q.entries[ticket] = author
+
+	runTicket := q.nextTicket
+	q.nextTicket++
+	entry := LaunchEntry{
+		Version: launchRecordVersion, Ticket: runTicket,
+		IdempotencyKey: LaunchKindRoute + ":" + routePath,
+		Kind:           LaunchKindRoute, Path: routePath, RunDir: filepath.Dir(routePath),
+		Issue: author.Issue, Priority: author.Priority,
+		ProviderID: author.ProviderID, Report: author.Report, MaxDuration: author.MaxDuration,
+		RequiredResources: normalizeResources(resources),
+		State:             LaunchQueued, Action: "enqueue", RequestedAt: now, UpdatedAt: now,
+		Blockers: []string{},
+	}
+	if err := q.appendLocked(&entry); err != nil {
+		return LaunchEntry{}, err
+	}
+	q.entries[runTicket] = entry
+	return entry, nil
 }
 
 // Cancel makes an entry terminal without touching the leaf or any run. A live
@@ -566,6 +678,24 @@ func (q *LaunchQueue) Cancel(ticket uint64, actor, reason string) (LaunchEntry, 
 	}
 	q.entries[ticket] = entry
 	return entry, nil
+}
+
+// authorLogPathLocked is the default plan log for an authoring ticket. The
+// queue row carries the path so a restart can read the planner's result even
+// after the process is gone.
+func (q *LaunchQueue) authorLogPathLocked(issue string, ticket uint64) (string, error) {
+	if q.storageRoot == "" {
+		return "", fmt.Errorf("an authoring ticket needs a log path or a storage root")
+	}
+	project, number, ok := splitIssueRef(issue)
+	if !ok {
+		return "", fmt.Errorf("authoring issue %q is not canonical", issue)
+	}
+	dir := filepath.Join(q.storageRoot, project, number, "logs")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", fmt.Errorf("create authoring log directory: %w", err)
+	}
+	return filepath.Join(dir, fmt.Sprintf("author-%d.log", ticket)), nil
 }
 
 // Entries returns every ticket: active entries first, sorted by priority then
@@ -1314,6 +1444,63 @@ func appendPlainQueueFile(path string, encoded []byte) error {
 func launchTarget(request LaunchRequest) (kind, path string, err error) {
 	kind = strings.TrimSpace(request.Kind)
 	path = strings.TrimSpace(request.Path)
+	if kind == "" && request.Author != nil {
+		kind = LaunchKindAuthor
+	}
+	if kind == LaunchKindAuthor {
+		if request.Author == nil {
+			return "", "", fmt.Errorf("authoring requires an author request")
+		}
+		if path == "" {
+			path = strings.TrimSpace(request.Author.Cwd)
+		}
+		if path == "" || !filepath.IsAbs(path) || filepath.Clean(path) != path {
+			return "", "", fmt.Errorf("authoring working directory %q must be a clean absolute path", path)
+		}
+		info, statErr := os.Stat(path)
+		if statErr != nil || !info.IsDir() {
+			return "", "", fmt.Errorf("authoring working directory %q is not a directory", path)
+		}
+		if strings.TrimSpace(request.Issue) == "" {
+			return "", "", fmt.Errorf("authoring requires an issue")
+		}
+		if _, err := planInput(request.Author.PromptFile, path, "prompt file", true); err != nil {
+			return "", "", err
+		}
+		if _, err := planInput(request.Author.Config, path, "config", true); err != nil {
+			return "", "", err
+		}
+		if _, err := planInput(request.Author.Machine, path, "machine", true); err != nil {
+			return "", "", err
+		}
+		if _, err := cleanAbsolute(request.Author.StateRoot, "state root"); err != nil {
+			return "", "", err
+		}
+		for _, optional := range []struct {
+			value string
+			name  string
+		}{
+			{request.Author.ContextFile, "request-context file"},
+			{request.Author.SurfaceManifest, "surface manifest"},
+			{request.Author.Report, "model-validation report"},
+		} {
+			if strings.TrimSpace(optional.value) == "" {
+				continue
+			}
+			if _, err := planInput(optional.value, path, optional.name, false); err != nil {
+				return "", "", err
+			}
+		}
+		if provider := strings.TrimSpace(request.Author.ProviderID); provider != "" && provider != "blesbok" && provider != "modelrouter" {
+			return "", "", fmt.Errorf("provider %q must be blesbok or modelrouter", provider)
+		}
+		if strings.TrimSpace(request.Author.MaxDuration) != "" {
+			if _, err := time.ParseDuration(request.Author.MaxDuration); err != nil {
+				return "", "", fmt.Errorf("max duration %q: %w", request.Author.MaxDuration, err)
+			}
+		}
+		return kind, path, nil
+	}
 	if path == "" {
 		if strings.TrimSpace(request.Run) != "" && strings.TrimSpace(request.Route) != "" {
 			return "", "", fmt.Errorf("enqueue takes exactly one of run or route")
@@ -1328,7 +1515,7 @@ func launchTarget(request LaunchRequest) (kind, path string, err error) {
 		kind = LaunchKindRun
 	}
 	if kind != LaunchKindRun && kind != LaunchKindRoute {
-		return "", "", fmt.Errorf("kind must be %q or %q", LaunchKindRun, LaunchKindRoute)
+		return "", "", fmt.Errorf("kind must be %q, %q or %q", LaunchKindRun, LaunchKindRoute, LaunchKindAuthor)
 	}
 	path = strings.TrimSpace(path)
 	if path == "" || !filepath.IsAbs(path) || filepath.Clean(path) != path {
@@ -1349,7 +1536,7 @@ func launchTarget(request LaunchRequest) (kind, path string, err error) {
 }
 
 func launchRunDir(kind, path string) string {
-	if kind == LaunchKindRun {
+	if kind == LaunchKindRun || kind == LaunchKindAuthor {
 		return path
 	}
 	return filepath.Dir(path)
@@ -1555,6 +1742,9 @@ func readRouteLeaseDocument(path string) (routeLeaseDocument, error) {
 // reserves merge:development: that key belongs to the trunk write, not to a
 // planning or build launch.
 func deriveLaunchResources(kind, path, issue, storageRoot string) ([]string, error) {
+	if kind == LaunchKindAuthor {
+		return nil, nil
+	}
 	routePath := path
 	if kind == LaunchKindRun {
 		routePath = filepath.Join(path, "route.accepted.json")
@@ -2020,10 +2210,16 @@ func (s *LaunchScheduler) Reconcile(ctx context.Context) error {
 		return err
 	}
 	if ok {
-		request := HartebeestStart{LogPath: claim.LogPath}
-		if claim.Kind == LaunchKindRoute {
+		request := HartebeestStart{
+			LogPath: claim.LogPath, ProviderID: claim.ProviderID,
+			Report: claim.Report, MaxDuration: claim.MaxDuration,
+		}
+		switch claim.Kind {
+		case LaunchKindAuthor:
+			request.Plan = claim.Author
+		case LaunchKindRoute:
 			request.Route = claim.Path
-		} else {
+		default:
 			request.Run = claim.Path
 		}
 		result, startErr := s.starter.Start(ctx, request)
@@ -2132,7 +2328,41 @@ func (s *LaunchScheduler) managedRuns() (running, exited map[string]HartebeestRu
 	return running, exited
 }
 
+// settleAuthorExited closes an authoring ticket from the plan log. Acceptance
+// creates the successor run ticket in the same transition; a refusal asks for a
+// human decision and creates no run.
+func (s *LaunchScheduler) settleAuthorExited(entry LaunchEntry, now time.Time) {
+	outcome, err := readPlanOutcome(entry.LogPath)
+	if err != nil {
+		s.queue.MarkFailed(entry.Ticket, "route authoring exited without a readable plan log: "+err.Error(), now)
+		return
+	}
+	switch {
+	case outcome.Route != "":
+		if _, err := s.queue.AcceptAuthoredRoute(entry.Ticket, outcome.Route, now); err != nil {
+			s.queue.MarkNeedsHuman(entry.Ticket,
+				"The route was accepted but its run ticket could not be enqueued; inspect the queue.",
+				err.Error(), err.Error())
+		}
+	case outcome.Refusal != "":
+		reason := strings.TrimSpace(outcome.Reason)
+		if reason == "" {
+			reason = "the route planner refused the request"
+		}
+		s.queue.MarkNeedsHuman(entry.Ticket,
+			"The route planner refused the request; inspect the refusal before a new attempt.",
+			reason, "route refused: "+outcome.Refusal)
+	default:
+		s.queue.MarkFailed(entry.Ticket,
+			"route authoring exited without a route or refusal: "+planLogTail(entry.LogPath), now)
+	}
+}
+
 func (s *LaunchScheduler) settleExited(entry LaunchEntry, now time.Time) {
+	if entry.Kind == LaunchKindAuthor {
+		s.settleAuthorExited(entry, now)
+		return
+	}
 	runDir := entry.RunDir
 	if runDir == "" {
 		runDir = launchRunDir(entry.Kind, entry.Path)

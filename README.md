@@ -5,11 +5,12 @@ claim. It watches their local state snapshots on a repeating timer, wakes a live
 but stalled instance through the established `klipspringer steer` path, and
 writes every action it takes to the issue leaf as `@interventions`.
 
-Eland is deliberately small. It does not dispatch work, plan routes, assign
-agents or models, restart or kill processes, scan run directories, or own the
-Nyala deferred-delivery queue. It does own one recoverable admission queue for
-route launches, described below; it is Eland's own state, not a Nyala work
-queue.
+Eland is deliberately small. It does not author routes itself, dispatch work,
+assign agents or models, restart or kill processes, scan run directories, or own
+the Nyala deferred-delivery queue. It owns one recoverable admission queue for
+issue authoring and route launches, described below; it is Eland's own state, not
+a Nyala work queue. An authoring ticket starts Hartebeest's route author; an
+accepted route is continued as a run ticket under the same issue.
 
 ![A common eland young bull in Etosha National Park, Namibia](https://upload.wikimedia.org/wikipedia/commons/thumb/3/31/Taurotragus_oryx_-_young_bull_-_Etosha_2015.jpg/960px-Taurotragus_oryx_-_young_bull_-_Etosha_2015.jpg)
 
@@ -120,10 +121,46 @@ A ticket is durable:
 }
 ```
 
+An **authoring ticket** uses the same envelope with `"kind": "author"` and an
+`author` object:
+
+```json
+{
+  "version": 1,
+  "ticket": 1843,
+  "idempotencyKey": "author:/home/.../checkout:prompt:...",
+  "kind": "author",
+  "path": "/home/.../checkout",
+  "issue": "ayode-institute/example-repository#42",
+  "author": {
+    "issue": "ayode-institute/example-repository#42",
+    "promptFile": "/home/.../prompt.md",
+    "cwd": "/home/.../checkout",
+    "config": "agents/hartebeest.json",
+    "machine": "agents/state-machine.json",
+    "stateRoot": "/home/.../state",
+    "providerId": "modelrouter",
+    "report": "/home/.../model-validation.json",
+    "maxDuration": "2h"
+  },
+  "state": "queued",
+  "action": "enqueue",
+  "requestedAt": "2026-12-21T00:00:00Z",
+  "attempts": 0,
+  "blockers": []
+}
+```
+
+The scheduler launches `hartebeest plan` for this ticket and marks it `active`
+with phase `authoring`. An accepted route completes the authoring ticket and
+creates a `run` ticket for the same route in one transition, so the ordinary
+route path continues without a second admission request. A refused route moves
+the ticket to `needs-human` with the refusal reason and creates no run ticket.
+
 States are the canonical workflow set: `queued`, `active`,
 `waiting-for-lease`, `waiting-for-dependency`, `needs-human`, `failed`,
-`completed` and `abandoned`. `active` carries an internal `phase` of `starting`
-or `running`. `completed` and `abandoned` are terminal: the ticket is reported
+`completed` and `abandoned`. `active` carries an internal `phase` of `starting`,
+`running` or `authoring`. `completed` and `abandoned` are terminal: the ticket is reported
 by the in-process queue for the current session, and its history is transferred
 to the issue log before removal. After a restart, the per-issue log is the
 audit record. Admission is issue-scoped:
@@ -184,9 +221,10 @@ appends new rows; it never rewrites the log.
 
 The scheduler starts the **oldest eligible** entry, not simply the head: an
 entry waiting on `build:global` does not idle an unrelated route whose stack
-lease is free. A route uses the spans that open at its entry state; a run uses
-the writer's current `lease.json` snapshot when it exists, otherwise the union of
-its non-merge spans. `merge:development` is never reserved by admission. Kudu
+lease is free. An authoring ticket requires no build or stack lease. A route
+uses the spans that open at its entry state; a run uses the writer's current
+`lease.json` snapshot when it exists, otherwise the union of its non-merge
+spans. `merge:development` is never reserved by admission. Kudu
 remains authoritative and the queue is advisory: a client outside Eland can take
 a resource after the check, and Hartebeest's lease-pending retry is the backstop.
 
@@ -332,10 +370,11 @@ and storage root.
 |---|---|---|
 | `list_state` | none | Full monitor state: daemon configuration including storage root, last scan, every Klipspringer `_live` instance with its state dir/source, and every Hartebeest run Eland started |
 | `list_instances` | none | Lightweight running Klipspringer list: `live_key`, issue, step, instance, agent, pid, verdict, leaf, ready file, state dir/source |
-| `start_instance` | `run` or `route`; optional `log_path`, `queue`, `issue`, `priority`, `requiredResources`, `operation`, `dependsOn`, `wakeWhen`, `newAttempt`, `reopen` | Starts one **Hartebeest** run, or enqueues it when `queue` is true |
+| `start_instance` | `run` or `route`; optional `log_path`, `queue`, `issue`, `priority`, `requiredResources`, `operation`, `dependsOn`, `wakeWhen`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Starts one **Hartebeest** run, or enqueues it when `queue` is true |
 | `list_queue` | none | Every ticket with canonical workflow state, phase, issue, required resources, blockers, position, attempts and workflow attributes; active entries come first and settled rows stay visible; `legacyState` names a mapped old token |
-| `enqueue_run` | `run`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation`, `newAttempt`, `reopen` | Enqueues a run resume; a duplicate active request for the issue returns the existing ticket, and an explicit new attempt supersedes it |
-| `enqueue_route` | `route`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation`, `newAttempt`, `reopen` | Enqueues a new accepted route; a duplicate active request for the issue returns the existing ticket, and an explicit new attempt supersedes it |
+| `enqueue_run` | `run`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Enqueues a run resume; a duplicate active request for the issue returns the existing ticket, and an explicit new attempt supersedes it |
+| `enqueue_route` | `route`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Enqueues a new accepted route; a duplicate active request for the issue returns the existing ticket, and an explicit new attempt supersedes it |
+| `enqueue_issue` | `issue`, `prompt_file`, `cwd`, `config`, `machine`, `state_root`; optional `context_file`, `surface_manifest`, `provider_id`, `report`, `max_duration`, `priority`, `log_path`, `operation`, `dependsOn`, `wakeWhen`, `newAttempt`, `reopen` | Admits one issue for route authoring; on an accepted route it creates the run ticket for the same issue, and on a refusal it moves the authoring ticket to `needs-human` |
 | `cancel_queue_entry` | `ticket`, `actor`, `reason` | Abandons one entry with an authorized decision; a live Hartebeest process must be stopped first |
 | `stop_instances` | `live_keys`, `instances`, or `all`; optional `force` | Stops Klipspringer steps by SIGINT, then reports whether the route's lease was released |
 | `stop_runs` | `runs` or `all`; optional `force` | Stops Hartebeest runs by SIGINT, then reports whether the lease was released |
@@ -344,6 +383,9 @@ and storage root.
 
 - `run`: an absolute Hartebeest run directory, launched as `hartebeest resume --run ... --accept evidence --klipspringer <path>`;
 - `route`: an absolute accepted route file, launched as `hartebeest run --route ... --accept evidence --klipspringer <path>`.
+
+Route authoring is admitted through `enqueue_issue`; `start_instance` does not
+start a plan directly.
 
 Eland uses the configured `--hartebeest` and `--klipspringer` binaries. It does
 not construct a Klipspringer run-config: Hartebeest owns the route and starts the
@@ -397,7 +439,7 @@ run with `adopted: yes`.
 | `--stale-after` | `40s` | age after which a liveness/supervision row is unobservable |
 | `--wake-cooldown` | `10m` | minimum interval between wakes for one stuck instance |
 | `--command-timeout` | `15s` | timeout for one `klipspringer steer` |
-| `--hartebeest` | `hartebeest` | Hartebeest executable used for run/resume |
+| `--hartebeest` | `hartebeest` | Hartebeest executable used for plan, run and resume |
 | `--klipspringer` | `klipspringer` | Klipspringer executable used for steer and by Hartebeest |
 | `--wake-text` | built-in prompt | literal wake text |
 | `--start-grace` | `2s` | how long `start_instance` waits before reporting the Hartebeest process started |
@@ -485,15 +527,18 @@ make build     # bin/eland
 - An instance with no `readyFile` in `@session` is logged as `wake-refused`; it
   cannot be steered from the registry alone.
 - `start_instance` starts Hartebeest, not Klipspringer. Hartebeest must own a
-  route the configured binary can resume or execute; a bare issue/leaf/step is
-  not a Hartebeest launch.
+  route the configured binary can resume or execute, or an authoring request
+  admitted through `enqueue_issue`; a bare issue/leaf/step is not a Hartebeest
+  launch.
 - A stale supervision snapshot is not evidence of death; Eland falls back to a
   fresh liveness verdict and otherwise reports unobservable.
 - Local snapshots are read from one issue `state/` directory; a snapshot whose
   `instance` names another instance is ignored and the legacy row is used.
 - Eland does not remove stale `_live` links; Blesbok owns the claim.
-- Eland does not re-plan a route or invent a Klipspringer launch. It wakes or
-  stops the processes it was told to supervise, and starts Hartebeest runs.
+- Eland does not author a route itself or invent a Klipspringer launch. An
+  authoring ticket starts Hartebeest's route author; an accepted route continues
+  as a run ticket. Eland wakes or stops the processes it was told to supervise,
+  and starts Hartebeest runs.
 - A leaf with worker and observer instances is handled by `liveKey` and
   `instance`; the newest row in a shared collection is never assumed to belong
   to the instance being judged.

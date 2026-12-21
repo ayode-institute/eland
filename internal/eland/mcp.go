@@ -9,12 +9,16 @@ package eland
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -225,6 +229,9 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 			WakeWhen          string   `json:"wakeWhen"`
 			NewAttempt        bool     `json:"newAttempt"`
 			Reopen            bool     `json:"reopen"`
+			ProviderID        string   `json:"provider_id"`
+			Report            string   `json:"report"`
+			MaxDuration       string   `json:"max_duration"`
 		}
 		if err := decodeStrict(call.Arguments, &arguments); err != nil {
 			return mcpToolResult{}, err
@@ -238,6 +245,8 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 			LogPath:           arguments.LogPath, Operation: arguments.Operation,
 			DependsOn: arguments.DependsOn, WakeWhen: arguments.WakeWhen,
 			NewAttempt: arguments.NewAttempt, Reopen: arguments.Reopen,
+			ProviderID: arguments.ProviderID, Report: arguments.Report,
+			MaxDuration: arguments.MaxDuration,
 		}
 		if call.Name == "enqueue_run" {
 			request.Kind, request.Path = LaunchKindRun, arguments.Run
@@ -245,6 +254,73 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 			request.Kind, request.Path = LaunchKindRoute, arguments.Route
 		}
 		entry, created, err := server.launchQueue.Enqueue(request)
+		if err != nil {
+			return toolResultError("enqueue failed: " + err.Error()), nil
+		}
+		summary := renderLaunchEntry(entry)
+		if !created {
+			summary = "already queued; " + summary
+		}
+		return toolResult(summary, entry), nil
+	case "enqueue_issue":
+		var arguments struct {
+			Issue           string `json:"issue"`
+			PromptFile      string `json:"prompt_file"`
+			Cwd             string `json:"cwd"`
+			Config          string `json:"config"`
+			Machine         string `json:"machine"`
+			StateRoot       string `json:"state_root"`
+			ContextFile     string `json:"context_file"`
+			SurfaceManifest string `json:"surface_manifest"`
+			ProviderID      string `json:"provider_id"`
+			Report          string `json:"report"`
+			MaxDuration     string `json:"max_duration"`
+			Priority        int    `json:"priority"`
+			LogPath         string `json:"log_path"`
+			Operation       string `json:"operation"`
+			DependsOn       string `json:"dependsOn"`
+			WakeWhen        string `json:"wakeWhen"`
+			NewAttempt      bool   `json:"newAttempt"`
+			Reopen          bool   `json:"reopen"`
+		}
+		if err := decodeStrict(call.Arguments, &arguments); err != nil {
+			return mcpToolResult{}, err
+		}
+		if server.launchQueue == nil {
+			return toolResultError("launch queue is disabled"), nil
+		}
+		if _, _, ok := splitIssueRef(arguments.Issue); !ok {
+			return toolResultError("issue must be a canonical owner/repository#number"), nil
+		}
+		if !filepath.IsAbs(arguments.PromptFile) || filepath.Clean(arguments.PromptFile) != arguments.PromptFile {
+			return toolResultError("prompt_file must be a clean absolute path"), nil
+		}
+		prompt, err := os.ReadFile(arguments.PromptFile)
+		if err != nil {
+			return toolResultError("read prompt file: " + err.Error()), nil
+		}
+		if len(prompt) > 2<<20 {
+			return toolResultError("prompt file exceeds 2 MiB"), nil
+		}
+		sum := sha256.Sum256(prompt)
+		operation := strings.TrimSpace(arguments.Operation)
+		if operation == "" {
+			operation = "prompt:" + hex.EncodeToString(sum[:])
+		}
+		author := &AuthorRequest{
+			Issue: arguments.Issue, PromptFile: arguments.PromptFile, Cwd: arguments.Cwd,
+			Config: arguments.Config, Machine: arguments.Machine, StateRoot: arguments.StateRoot,
+			ContextFile: arguments.ContextFile, SurfaceManifest: arguments.SurfaceManifest,
+			ProviderID: arguments.ProviderID, Report: arguments.Report, MaxDuration: arguments.MaxDuration,
+		}
+		entry, created, err := server.launchQueue.Enqueue(LaunchRequest{
+			Kind: LaunchKindAuthor, Path: arguments.Cwd, Issue: arguments.Issue,
+			Author: author, ProviderID: arguments.ProviderID, Report: arguments.Report,
+			MaxDuration: arguments.MaxDuration, Priority: arguments.Priority,
+			LogPath: arguments.LogPath, Operation: operation,
+			DependsOn: arguments.DependsOn, WakeWhen: arguments.WakeWhen,
+			NewAttempt: arguments.NewAttempt, Reopen: arguments.Reopen,
+		})
 		if err != nil {
 			return toolResultError("enqueue failed: " + err.Error()), nil
 		}
@@ -293,6 +369,9 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 			WakeWhen          string   `json:"wakeWhen"`
 			NewAttempt        bool     `json:"newAttempt"`
 			Reopen            bool     `json:"reopen"`
+			ProviderID        string   `json:"provider_id"`
+			Report            string   `json:"report"`
+			MaxDuration       string   `json:"max_duration"`
 		}
 		if err := decodeStrict(call.Arguments, &arguments); err != nil {
 			return mcpToolResult{}, err
@@ -307,6 +386,8 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 				LogPath: arguments.LogPath, Operation: arguments.Operation,
 				DependsOn: arguments.DependsOn, WakeWhen: arguments.WakeWhen,
 				NewAttempt: arguments.NewAttempt, Reopen: arguments.Reopen,
+				ProviderID: arguments.ProviderID, Report: arguments.Report,
+				MaxDuration: arguments.MaxDuration,
 			}
 			entry, created, err := server.launchQueue.Enqueue(request)
 			if err != nil {
@@ -318,7 +399,11 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 			}
 			return toolResult(summary, entry), nil
 		}
-		result, err := server.hartebeest.Start(ctx, HartebeestStart{Run: arguments.Run, Route: arguments.Route, LogPath: arguments.LogPath})
+		result, err := server.hartebeest.Start(ctx, HartebeestStart{
+			Run: arguments.Run, Route: arguments.Route, LogPath: arguments.LogPath,
+			ProviderID: arguments.ProviderID, Report: arguments.Report,
+			MaxDuration: arguments.MaxDuration,
+		})
 		if err != nil {
 			return toolResultError("start_instance failed: " + err.Error()), nil
 		}
@@ -386,6 +471,9 @@ func mcpTools() []mcpTool {
 					"priority":          map[string]any{"type": "integer", "description": "Higher starts first among eligible entries"},
 					"requiredResources": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional resource keys for the queued entry"},
 					"operation":         map[string]any{"type": "string", "description": "Optional idempotency suffix"},
+					"provider_id":       map[string]any{"type": "string", "enum": []string{"blesbok", "modelrouter"}, "description": "Optional provider selection passed to Hartebeest"},
+					"report":            map[string]any{"type": "string", "description": "Optional absolute model-validation report path"},
+					"max_duration":      map[string]any{"type": "string", "description": "Optional total session cap, for example 2h"},
 					"dependsOn":         map[string]any{"type": "string", "description": "Optional canonical issue, route, run or ticket:<n> this entry waits for; the entry is admitted as waiting-for-dependency"},
 					"wakeWhen":          map[string]any{"type": "string", "enum": []string{"completed", "abandoned"}, "description": "Terminal state the dependency must reach; defaults to completed"},
 					"newAttempt":        map[string]any{"type": "boolean", "description": "Explicitly start a new attempt for an issue that already has an active ticket or whose leaf records a terminal state; the previous active ticket is superseded"},
@@ -411,6 +499,9 @@ func mcpTools() []mcpTool {
 					"requiredResources": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional resource keys; derived from the route when omitted"},
 					"log_path":          map[string]any{"type": "string", "description": "Optional absolute Hartebeest log path"},
 					"operation":         map[string]any{"type": "string", "description": "Optional idempotency suffix"},
+					"provider_id":       map[string]any{"type": "string", "enum": []string{"blesbok", "modelrouter"}, "description": "Optional provider selection passed to Hartebeest"},
+					"report":            map[string]any{"type": "string", "description": "Optional absolute model-validation report path"},
+					"max_duration":      map[string]any{"type": "string", "description": "Optional total session cap, for example 2h"},
 					"dependsOn":         map[string]any{"type": "string", "description": "Optional canonical issue, route, run or ticket:<n> this entry waits for; the entry is admitted as waiting-for-dependency"},
 					"wakeWhen":          map[string]any{"type": "string", "enum": []string{"completed", "abandoned"}, "description": "Terminal state the dependency must reach; defaults to completed"},
 					"newAttempt":        map[string]any{"type": "boolean", "description": "Explicitly start a new attempt for an issue that already has an active ticket or whose leaf records a terminal state; the previous active ticket is superseded"},
@@ -431,11 +522,43 @@ func mcpTools() []mcpTool {
 					"requiredResources": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional resource keys; derived from the route when omitted"},
 					"log_path":          map[string]any{"type": "string", "description": "Optional absolute Hartebeest log path"},
 					"operation":         map[string]any{"type": "string", "description": "Optional idempotency suffix"},
+					"provider_id":       map[string]any{"type": "string", "enum": []string{"blesbok", "modelrouter"}, "description": "Optional provider selection passed to Hartebeest"},
+					"report":            map[string]any{"type": "string", "description": "Optional absolute model-validation report path"},
+					"max_duration":      map[string]any{"type": "string", "description": "Optional total session cap, for example 2h"},
 					"dependsOn":         map[string]any{"type": "string", "description": "Optional canonical issue, route, run or ticket:<n> this entry waits for; the entry is admitted as waiting-for-dependency"},
 					"wakeWhen":          map[string]any{"type": "string", "enum": []string{"completed", "abandoned"}, "description": "Terminal state the dependency must reach; defaults to completed"},
 					"newAttempt":        map[string]any{"type": "boolean", "description": "Explicitly start a new attempt for an issue that already has an active ticket or whose leaf records a terminal state; the previous active ticket is superseded"},
 					"reopen":            map[string]any{"type": "boolean", "description": "Explicitly re-open an issue whose leaf records a terminal state"},
 				},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "enqueue_issue",
+			Description: "Admit one issue for route authoring. Eland launches hartebeest plan, and on an accepted route it creates the run ticket for the same issue in one transition. On a refusal the ticket becomes needs-human and no run ticket is created.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"issue":            map[string]any{"type": "string", "description": "Canonical owner/repository#number"},
+					"prompt_file":      map[string]any{"type": "string", "description": "Absolute path to the operator prompt; read at launch and hashed into the ticket key"},
+					"cwd":              map[string]any{"type": "string", "description": "Absolute working directory the route planner runs against"},
+					"config":           map[string]any{"type": "string", "description": "Hartebeest configuration path, absolute or relative to cwd"},
+					"machine":          map[string]any{"type": "string", "description": "State-machine path, absolute or relative to cwd"},
+					"state_root":       map[string]any{"type": "string", "description": "Absolute durable state root outside the checkout"},
+					"context_file":     map[string]any{"type": "string", "description": "Optional absolute request-context file"},
+					"surface_manifest": map[string]any{"type": "string", "description": "Optional absolute surface manifest"},
+					"provider_id":      map[string]any{"type": "string", "enum": []string{"blesbok", "modelrouter"}, "description": "Optional provider selection passed to Hartebeest"},
+					"report":           map[string]any{"type": "string", "description": "Optional absolute model-validation report path"},
+					"max_duration":     map[string]any{"type": "string", "description": "Optional total session cap, for example 2h"},
+					"priority":         map[string]any{"type": "integer", "description": "Higher starts first among eligible entries"},
+					"log_path":         map[string]any{"type": "string", "description": "Optional absolute plan log path; defaults under the storage root"},
+					"operation":        map[string]any{"type": "string", "description": "Optional idempotency suffix; defaults to the prompt digest"},
+					"dependsOn":        map[string]any{"type": "string", "description": "Optional issue, route, run or ticket:<n> to wait for"},
+					"wakeWhen":         map[string]any{"type": "string", "enum": []string{"completed", "abandoned"}, "description": "Terminal state the dependency must reach"},
+					"newAttempt":       map[string]any{"type": "boolean", "description": "Explicitly supersede the issue's active ticket"},
+					"reopen":           map[string]any{"type": "boolean", "description": "Explicitly re-open an issue whose leaf records a terminal state"},
+				},
+				"required":             []string{"issue", "prompt_file", "cwd", "config", "machine", "state_root"},
 				"additionalProperties": false,
 			},
 		},
