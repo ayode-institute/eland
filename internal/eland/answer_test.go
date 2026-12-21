@@ -186,6 +186,11 @@ func TestAnswerQueueEntryDispositionNeedsAuthority(t *testing.T) {
 	}); err == nil || !strings.Contains(err.Error(), "non-delivery") {
 		t.Fatalf("delivered disposition = %v", err)
 	}
+	if _, err := queue.AnswerQueueEntry(entry.Ticket, AnswerRequest{
+		Decision: "answer", Answer: "A", DecidedAt: "yesterday",
+	}); err == nil || !strings.Contains(err.Error(), "RFC3339") {
+		t.Fatalf("malformed instant = %v, want an RFC3339 refusal", err)
+	}
 	resumed, err := queue.AnswerQueueEntry(entry.Ticket, AnswerRequest{
 		Decision: "disposition", Outcome: OutcomeWithdrawn,
 		AuthorizedBy: "human:operator", Reason: "the approach is no longer wanted",
@@ -212,6 +217,7 @@ func TestAnswerQueueEntryRefusesAnUnusableEscalation(t *testing.T) {
 		{"correlation", `{"version":1,"question":"Q","decision":"escalate"}`, "correlationId"},
 		{"question", `{"version":1,"correlationId":"esc-1","decision":"escalate"}`, "question"},
 		{"decision", `{"version":1,"correlationId":"esc-1","question":"Q","decision":"answer"}`, "decision"},
+		{"instant", `{"version":1,"correlationId":"esc-1","at":"yesterday","question":"Q","decision":"escalate"}`, "RFC3339"},
 		{"unknown field", `{"version":1,"correlationId":"esc-1","question":"Q","decision":"escalate","legacy":true}`, "unknown"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -152,6 +152,11 @@ func readAnswerEscalation(suspension *LaunchSuspension) (escalationRecord, error
 	default:
 		return escalationRecord{}, fmt.Errorf("escalation record %s has decision %q, not escalate, stop or unavailable", reference, record.Decision)
 	}
+	if strings.TrimSpace(record.At) != "" {
+		if _, err := time.Parse(time.RFC3339, strings.TrimSpace(record.At)); err != nil {
+			return escalationRecord{}, fmt.Errorf("escalation record %s has at %q, not RFC3339: %v", reference, record.At, err)
+		}
+	}
 	return record, nil
 }
 
@@ -170,6 +175,9 @@ func buildAnswerDecision(entry LaunchEntry, escalation escalationRecord, request
 	}
 	if decision.DecidedAt == "" {
 		decision.DecidedAt = now().UTC().Format(time.RFC3339)
+	}
+	if _, err := time.Parse(time.RFC3339, decision.DecidedAt); err != nil {
+		return answerDecision{}, fmt.Errorf("decidedAt %q is not RFC3339: %v", decision.DecidedAt, err)
 	}
 	switch decision.Decision {
 	case "answer":
