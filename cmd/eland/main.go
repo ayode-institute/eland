@@ -168,6 +168,7 @@ func run() int {
 			log.Printf("eland: launch queue: %v", err)
 			return 2
 		}
+		queue.SetAttempts(eland.SassabyAttempts{})
 		socket := eland.RegistryControlSocket(registryConfig)
 		queue.SetTransfer(socket, registryConfig.Mount.Sassaby)
 		if socket == "" {

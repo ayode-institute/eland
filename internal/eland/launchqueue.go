@@ -253,6 +253,14 @@ type LaunchQueue struct {
 	transfer    func(LaunchEntry) error
 	transferred map[uint64]bool
 	transferMu  sync.Mutex
+	// registryRoot is the Sassaby root the issue leaves are addressed under.
+	registryRoot string
+	// attempts writes the per-issue current-attempt projection. It is nil until
+	// a writer is configured; the queue still recovers from its own log.
+	attempts AttemptWriter
+	// projected is the newest projection this process wrote per issue. A
+	// transition that does not change the current attempt appends no row.
+	projected map[string]AttemptRecord
 }
 
 // OpenLaunchQueue reads and replays _index/@pendingLeases. A malformed row is
@@ -272,8 +280,9 @@ func OpenLaunchQueue(registryRoot, storageRoot string, now func() time.Time, log
 	}
 	queue := &LaunchQueue{
 		path: PendingLeasesPath(registryRoot), storageRoot: storageRoot,
-		now: now, logger: logger, nextTicket: 1, entries: map[uint64]LaunchEntry{},
-		transferred: map[uint64]bool{},
+		registryRoot: registryRoot,
+		now:          now, logger: logger, nextTicket: 1, entries: map[uint64]LaunchEntry{},
+		transferred: map[uint64]bool{}, projected: map[string]AttemptRecord{},
 	}
 	// A Sassaby mount provides the atomic [_count] append selector. A plain
 	// directory does not; it appends directly to the collection file, which keeps
@@ -332,6 +341,102 @@ func (q *LaunchQueue) Path() string { return q.path }
 
 // PendingLeasesReference is the collection path relative to the Sassaby root.
 const PendingLeasesReference = "_index/@pendingLeases"
+
+// SetAttempts enables the per-issue current-attempt projection. The admission
+// log remains the durable queue; the projection is the small record readers use
+// to tell a new ticket from the last step the issue completed.
+//
+// The projection is written through the mount's append selector. A plain
+// directory has no selector, so the writer is refused rather than creating a
+// literal `@attempts[_count]` file that no reader would ever see.
+func (q *LaunchQueue) SetAttempts(writer AttemptWriter) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.plain {
+		q.logger.Printf("eland: current-attempt projection disabled: %s is not a Sassaby mount", q.registryRoot)
+		return
+	}
+	q.attempts = writer
+}
+
+// projectLocked writes the current-attempt projection for every issue whose
+// attempt changed. It is called with the queue lock held, after a transition, so
+// the row it writes is the attempt the queue has already accepted.
+func (q *LaunchQueue) projectLocked() {
+	if q.attempts == nil || q.registryRoot == "" {
+		return
+	}
+	current := map[string]LaunchEntry{}
+	for _, entry := range q.entries {
+		issue := strings.TrimSpace(entry.Issue)
+		if issue == "" {
+			continue
+		}
+		existing, seen := current[issue]
+		if !seen || attemptSupersedes(entry, existing) {
+			current[issue] = entry
+		}
+	}
+	for issue, entry := range current {
+		row := AttemptRecord{
+			Version: attemptRecordVersion, Issue: issue, Ticket: entry.Ticket,
+			Kind: entry.Kind, State: entry.State, Phase: entry.Phase,
+			RequestedAt: entry.RequestedAt, TS: entry.UpdatedAt,
+		}
+		if last, ok := q.projected[issue]; ok && sameAttemptProjection(last, row) {
+			continue
+		}
+		leaf := q.projectionLeaf(issue)
+		if leaf == "" {
+			continue
+		}
+		if err := q.attempts.AppendAttempt(leaf, row); err != nil {
+			q.logger.Printf("eland: append current attempt for %s: %v", issue, err)
+			continue
+		}
+		q.projected[issue] = row
+	}
+}
+
+// projectionLeaf returns the leaf a reader will actually answer from. A covered
+// issue's leaf holds only `@pointer`, and the reader follows it to the umbrella,
+// so a projection written on the covered leaf would be where nobody reads. The
+// pointer is followed one hop; anything malformed or escaping leaves the
+// projection on the issue's own leaf rather than guessing a target.
+func (q *LaunchQueue) projectionLeaf(issue string) string {
+	leaf := derivedRegistryLeaf(q.registryRoot, issue)
+	if leaf == "" {
+		return ""
+	}
+	body, err := os.ReadFile(filepath.Join(leaf, "@pointer"))
+	if err != nil {
+		return leaf
+	}
+	target := ""
+	for _, line := range strings.Split(string(body), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.Contains(line, `"_metadata"`) {
+			continue
+		}
+		var row struct {
+			Leaf string `json:"leaf"`
+		}
+		if err := json.Unmarshal([]byte(line), &row); err != nil {
+			return leaf
+		}
+		if strings.TrimSpace(row.Leaf) != "" {
+			target = strings.TrimSpace(row.Leaf)
+		}
+	}
+	if target == "" || filepath.IsAbs(target) {
+		return leaf
+	}
+	cleaned := filepath.Clean(target)
+	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+		return leaf
+	}
+	return filepath.Join(q.registryRoot, cleaned)
+}
 
 // SetTransfer enables terminal-ticket transfer through the Sassaby control
 // socket. An empty socket or storage root leaves the feature disabled; the
@@ -468,6 +573,7 @@ func (q *LaunchQueue) Enqueue(request LaunchRequest) (LaunchEntry, bool, error) 
 
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	defer q.projectLocked()
 	if issue != "" && !explicit {
 		leafState := ""
 		if hasSnapshot && terminalLaunchState(snapshot.State) {
@@ -581,6 +687,7 @@ func (q *LaunchQueue) AcceptAuthoredRoute(ticket uint64, routePath string, at ti
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	defer q.projectLocked()
 	author, ok := q.entries[ticket]
 	if !ok {
 		return LaunchEntry{}, fmt.Errorf("no queue entry for ticket %d", ticket)
@@ -643,6 +750,7 @@ func (q *LaunchQueue) AcceptAuthoredRoute(ticket uint64, routePath string, at ti
 func (q *LaunchQueue) Cancel(ticket uint64, actor, reason string) (LaunchEntry, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	defer q.projectLocked()
 	entry, ok := q.entries[ticket]
 	if !ok {
 		return LaunchEntry{}, fmt.Errorf("no queue entry for ticket %d", ticket)
@@ -750,6 +858,7 @@ func (q *LaunchQueue) Status() LaunchQueueStatus {
 func (q *LaunchQueue) SetScan(at time.Time, failure error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	defer q.projectLocked()
 	q.lastScanAt = at.UTC().Format(time.RFC3339Nano)
 	q.lastError = ""
 	if failure != nil {
@@ -789,6 +898,7 @@ func (q *LaunchQueue) RefreshBlockers(held map[string]bool) {
 func (q *LaunchQueue) ClaimNext(at time.Time, held map[string]bool) (LaunchEntry, bool, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	defer q.projectLocked()
 	for _, entry := range q.entriesLocked() {
 		if entry.State != LaunchQueued && entry.State != LaunchWaitingForLease {
 			continue
@@ -837,6 +947,7 @@ func (q *LaunchQueue) ClaimNext(at time.Time, held map[string]bool) (LaunchEntry
 func (q *LaunchQueue) MarkStarted(ticket uint64, result HartebeestResult, at time.Time) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	defer q.projectLocked()
 	entry, ok := q.entries[ticket]
 	if !ok {
 		return
@@ -874,6 +985,7 @@ func (q *LaunchQueue) MarkStarted(ticket uint64, result HartebeestResult, at tim
 func (q *LaunchQueue) MarkStartFailed(ticket uint64, reason string, at time.Time, backoff time.Duration, maxAttempts int) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	defer q.projectLocked()
 	entry, ok := q.entries[ticket]
 	if !ok {
 		return
@@ -921,7 +1033,9 @@ func (q *LaunchQueue) MarkStartFailed(ticket uint64, reason string, at time.Time
 func (q *LaunchQueue) SettleIssue(issue, state, actor, reason, decidedAt string) []LaunchEntry {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.settleIssueLocked(issue, state, actor, reason, decidedAt, 0)
+	settled := q.settleIssueLocked(issue, state, actor, reason, decidedAt, 0)
+	q.projectLocked()
+	return settled
 }
 
 // settleIssueLocked appends one terminal row for every other active ticket of
@@ -992,6 +1106,7 @@ func (q *LaunchQueue) settleIssueLocked(issue, state, actor, reason, decidedAt s
 func (q *LaunchQueue) MarkDone(ticket uint64, reason string, at time.Time) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	defer q.projectLocked()
 	entry, ok := q.entries[ticket]
 	if !ok {
 		return
@@ -1026,6 +1141,7 @@ func (q *LaunchQueue) MarkDone(ticket uint64, reason string, at time.Time) {
 func (q *LaunchQueue) MarkFailed(ticket uint64, reason string, at time.Time) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	defer q.projectLocked()
 	entry, ok := q.entries[ticket]
 	if !ok {
 		return
@@ -1056,6 +1172,7 @@ func (q *LaunchQueue) MarkFailed(ticket uint64, reason string, at time.Time) {
 func (q *LaunchQueue) MarkLeasePending(ticket uint64, pid int, pendingLease []string, heldBy, expiresAt string, retryCount int, reason string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	defer q.projectLocked()
 	entry, ok := q.entries[ticket]
 	if !ok {
 		return
@@ -1092,6 +1209,7 @@ func (q *LaunchQueue) MarkLeasePending(ticket uint64, pid int, pendingLease []st
 func (q *LaunchQueue) MarkWaitingForDependency(ticket uint64, pid int, dependsOn, wakeWhen, parkedAt, reason string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	defer q.projectLocked()
 	entry, ok := q.entries[ticket]
 	if !ok {
 		return
@@ -1261,6 +1379,7 @@ func (q *LaunchQueue) EvaluateDependencies(resolve DependencyState) []uint64 {
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	defer q.projectLocked()
 	now := q.now().UTC().Format(time.RFC3339Nano)
 	moved := make([]uint64, 0, len(decisions))
 	for _, decision := range decisions {
@@ -1302,6 +1421,7 @@ func (q *LaunchQueue) EvaluateDependencies(resolve DependencyState) []uint64 {
 func (q *LaunchQueue) MarkNeedsHuman(ticket uint64, question, finding, reason string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	defer q.projectLocked()
 	entry, ok := q.entries[ticket]
 	if !ok {
 		return
@@ -1333,6 +1453,7 @@ func (q *LaunchQueue) MarkNeedsHuman(ticket uint64, question, finding, reason st
 func (q *LaunchQueue) MarkAbandoned(ticket uint64, actor, reason, decidedAt string) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	defer q.projectLocked()
 	entry, ok := q.entries[ticket]
 	if !ok {
 		return fmt.Errorf("no queue entry for ticket %d", ticket)
@@ -1369,6 +1490,7 @@ func (q *LaunchQueue) MarkAbandoned(ticket uint64, actor, reason, decidedAt stri
 func (q *LaunchQueue) MarkRunning(ticket uint64, pid int) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	defer q.projectLocked()
 	entry, ok := q.entries[ticket]
 	if !ok {
 		return
