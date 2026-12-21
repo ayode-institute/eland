@@ -6,7 +6,7 @@
 
 // Command eland supervises the Klipspringer instances that currently hold a
 // Sassaby live claim. It reads only <sassaby-root>/_live and the leaves those
-// links name; it wakes a stalled instance through `klipspringer steer`, records
+// links name; it wakes a stalled instance through `hartebeest steer`, records
 // every action in <leaf>/@interventions, and serves the same state over MCP.
 package main
 
@@ -38,11 +38,10 @@ func run() int {
 	interval := flag.Duration("interval", 30*time.Second, "how often to scan _live")
 	staleAfter := flag.Duration("stale-after", 40*time.Second, "age after which a liveness or supervision row is unobservable")
 	cooldown := flag.Duration("wake-cooldown", 10*time.Minute, "minimum interval between wakes for one stuck instance")
-	commandTimeout := flag.Duration("command-timeout", 15*time.Second, "timeout for one klipspringer steer")
+	commandTimeout := flag.Duration("command-timeout", 15*time.Second, "timeout for one Hartebeest steer")
 	startGrace := flag.Duration("start-grace", 2*time.Second, "how long start_instance waits before reporting the Hartebeest process started")
 	stopTimeout := flag.Duration("stop-timeout", 30*time.Second, "how long a stop waits after SIGINT")
-	hartebeest := flag.String("hartebeest", "hartebeest", "hartebeest executable used for run and resume")
-	klipspringer := flag.String("klipspringer", "klipspringer", "klipspringer executable used for steer and by Hartebeest")
+	hartebeest := flag.String("hartebeest", "hartebeest", "hartebeest executable used for plan, run, resume, steer and stop")
 	wakeText := flag.String("wake-text", "", "literal wake text; empty uses the built-in progress prompt")
 	registryConfigPath := flag.String("registry-config", eland.DefaultRegistryConfigPath(), "registry mount configuration path")
 	launchQueue := flag.Bool("launch-queue", false, "enable the recoverable pending-launch queue")
@@ -110,7 +109,7 @@ func run() int {
 		Interval:    *interval,
 		StaleAfter:  *staleAfter,
 		Cooldown:    *cooldown,
-		Steer:       eland.CommandSteerer{Binary: *klipspringer, Timeout: *commandTimeout},
+		Steer:       eland.HartebeestSteerer{Binary: *hartebeest, Timeout: *commandTimeout},
 		Registry:    eland.SassabyRegistry{},
 		Host:        host,
 		Run: fmt.Sprintf("%s/%s/%s-%d-eland",
@@ -147,8 +146,9 @@ func run() int {
 	leaseInspector := eland.KuduLeases{Root: leaseRoot}
 	controller := eland.NewController(monitor, eland.SassabyRegistry{}, host, cfg.Run, *stopTimeout, log.Default())
 	controller.SetLeaseInspector(leaseInspector)
+	controller.SetStepStopper(eland.HartebeestStopper{Binary: *hartebeest, Timeout: *stopTimeout})
 	hartebeestController := eland.NewHartebeestController(monitor, eland.SassabyRegistry{},
-		*hartebeest, *klipspringer, host, cfg.Run, *startGrace, *stopTimeout, log.Default())
+		*hartebeest, host, cfg.Run, *startGrace, *stopTimeout, log.Default())
 	hartebeestController.SetLeaseInspector(*storageRoot, leaseInspector)
 	hartebeestController.SetRegistryRoot(*root)
 	if adopted, adoptErr := hartebeestController.Adopt(); adoptErr != nil {

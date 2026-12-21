@@ -609,15 +609,15 @@ func TestNewRejectsRelativeStorageRoot(t *testing.T) {
 	}
 }
 
-func TestCommandSteererRunsKlipspringerSteer(t *testing.T) {
+func TestHartebeestSteererRunsHartebeestSteer(t *testing.T) {
 	argsPath := filepath.Join(t.TempDir(), "args.txt")
-	script := filepath.Join(t.TempDir(), "fake-klipspringer")
+	script := filepath.Join(t.TempDir(), "fake-hartebeest")
 	body := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$ARGS_FILE\"\n"
 	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("ARGS_FILE", argsPath)
-	if _, err := (CommandSteerer{Binary: script, Timeout: 2 * time.Second}).Steer(context.Background(), "/state/ready.json", "wake text"); err != nil {
+	if _, err := (HartebeestSteerer{Binary: script, Timeout: 2 * time.Second}).Steer(context.Background(), "/state/ready.json", "wake text"); err != nil {
 		t.Fatal(err)
 	}
 	bodyBytes, err := os.ReadFile(argsPath)

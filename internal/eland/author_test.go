@@ -200,7 +200,7 @@ func TestPlanArgsCarryAuthoringInputsAndModelSelection(t *testing.T) {
 	if err := os.WriteFile(report, []byte("{}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	controller := NewHartebeestController(nil, &fakeRegistry{}, "/bin/true", "/bin/true",
+	controller := NewHartebeestController(nil, &fakeRegistry{}, "/bin/true",
 		"host", "run", time.Second, time.Second, nil)
 	controller.SetLeaseInspector(filepath.Dir(stateRoot), nil)
 	controller.SetRegistryRoot(filepath.Dir(cwd))
@@ -252,7 +252,7 @@ func TestStartPlanReturnsAResultWhenPlanExitsDuringStartup(t *testing.T) {
 		t.Fatal(err)
 	}
 	logPath := filepath.Join(t.TempDir(), "plan.log")
-	controller := NewHartebeestController(nil, &fakeRegistry{}, script, "/bin/true",
+	controller := NewHartebeestController(nil, &fakeRegistry{}, script,
 		"host", "run", 200*time.Millisecond, time.Second, nil)
 	controller.SetLeaseInspector(filepath.Dir(stateRoot), nil)
 	controller.SetRegistryRoot(filepath.Dir(cwd))

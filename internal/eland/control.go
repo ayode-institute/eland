@@ -7,12 +7,15 @@
 package eland
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -67,6 +70,7 @@ type Controller struct {
 	host        string
 	run         string
 	leases      LeaseInspector
+	stopper     StepStopper
 }
 
 // NewController returns the Klipspringer view for one monitor and registry.
@@ -84,6 +88,72 @@ func NewController(monitor *Monitor, registry Registry, host, run string, stopTi
 // Klipspringer step's route still holds a lease.
 func (c *Controller) SetLeaseInspector(inspector LeaseInspector) {
 	c.leases = inspector
+}
+
+// SetStepStopper attaches the operation that stops a Klipspringer step.
+func (c *Controller) SetStepStopper(stopper StepStopper) {
+	c.stopper = stopper
+}
+
+// StepStopper stops the Klipspringer step a ready file names. The production
+// implementation invokes Hartebeest, which owns Klipspringer and verifies the
+// process before signalling; tests substitute a recorder.
+type StepStopper interface {
+	Stop(ctx context.Context, readyFile string, force bool) (outcome, message string, err error)
+}
+
+// HartebeestStopper runs `hartebeest stop --ready-file <path> [--force]` and
+// reads the outcome Hartebeest reports. Eland names Hartebeest only; the run,
+// the Klipspringer binary and the process check are Hartebeest's.
+type HartebeestStopper struct {
+	Binary  string
+	Timeout time.Duration
+}
+
+type stopReport struct {
+	Outcome string `json:"outcome"`
+	Message string `json:"message"`
+}
+
+// Stop performs one stop and never invents an outcome the wrapper did not report.
+func (s HartebeestStopper) Stop(ctx context.Context, readyFile string, force bool) (string, string, error) {
+	if strings.TrimSpace(readyFile) == "" {
+		return "not-found", "no readyFile recorded for this instance", nil
+	}
+	if !filepath.IsAbs(readyFile) || filepath.Clean(readyFile) != readyFile {
+		return "not-found", fmt.Sprintf("readyFile %q is not a clean absolute path", readyFile), nil
+	}
+	binary := s.Binary
+	if strings.TrimSpace(binary) == "" {
+		binary = "hartebeest"
+	}
+	timeout := s.Timeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	arguments := []string{"stop", "--ready-file", readyFile, "--timeout", timeout.String()}
+	if force {
+		arguments = append(arguments, "--force")
+	}
+	commandCtx, cancel := context.WithTimeout(ctx, timeout+15*time.Second)
+	defer cancel()
+	output, err := exec.CommandContext(commandCtx, binary, arguments...).Output()
+	if err != nil {
+		detail := err.Error()
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
+			detail = strings.TrimSpace(string(exitErr.Stderr))
+		}
+		return "error", detail, nil
+	}
+	var report stopReport
+	if err := json.Unmarshal(bytes.TrimSpace(output), &report); err != nil {
+		return "error", fmt.Sprintf("hartebeest stop answered with %q", strings.TrimSpace(string(output))), nil
+	}
+	if report.Outcome == "" {
+		return "error", "hartebeest stop named no outcome", nil
+	}
+	return report.Outcome, report.Message, nil
 }
 
 // State enriches the monitor's instances with the supervisor pid from each ready
@@ -231,15 +301,23 @@ func (c *Controller) stopOne(ctx context.Context, target stopTarget, force bool)
 		switch {
 		case ready.PID <= 0:
 			setFailure("not-found", "ready file names no supervisor pid")
-		case !klipspringerProcess(ready.PID):
-			setFailure("refused", fmt.Sprintf("pid %d is not a running Klipspringer process", ready.PID))
+		case c.stopper == nil:
+			setFailure("error", "no step stopper configured")
 		default:
-			c.monitor.Suppress(target.readyFile, time.Now().Add(c.stopTimeout+5*time.Second))
 			if err := c.registry.Append(target.leaf, c.controlRow(target, "stop-issued", "issued",
-				fmt.Sprintf("Stopping Klipspringer for issue %s at %s (pid %d)", target.issue, target.step, ready.PID))); err != nil {
+				fmt.Sprintf("Stopping the step for issue %s at %s (pid %d)", target.issue, target.step, ready.PID))); err != nil {
 				c.logger.Printf("eland: append @interventions stop for %s: %v", target.leaf, err)
 			}
-			processOutcome, message = signalProcessAndWait(ready.PID, c.stopTimeout, force)
+			var stopErr error
+			processOutcome, message, stopErr = c.stopper.Stop(ctx, target.readyFile, force)
+			if stopErr != nil {
+				processOutcome, message = "error", stopErr.Error()
+			}
+			// A refusal never touched the process; leaving it suppressed would
+			// hide a step Eland did not stop from the monitor for the window.
+			if processOutcome != "refused" && processOutcome != "not-found" && processOutcome != "error" {
+				c.monitor.Suppress(target.readyFile, time.Now().Add(c.stopTimeout+5*time.Second))
+			}
 		}
 	}
 	lease := verifyStopLease(ctx, c.leases, snapshot, processOutcome)
@@ -321,24 +399,6 @@ func readTail(path string, limit int64) string {
 		return ""
 	}
 	return string(body)
-}
-
-func klipspringerProcess(pid int) bool {
-	body, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
-	if err != nil {
-		return false
-	}
-	args := strings.Split(strings.TrimRight(string(body), "\x00"), "\x00")
-	binary, run := false, false
-	for _, arg := range args {
-		if strings.EqualFold(filepath.Base(arg), "klipspringer") {
-			binary = true
-		}
-		if arg == "run" {
-			run = true
-		}
-	}
-	return binary && run
 }
 
 func processRunning(pid int) bool {

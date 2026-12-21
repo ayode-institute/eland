@@ -10,7 +10,7 @@ https://ayode.institute
 
 Eland supervises the Klipspringer instances that hold a Sassaby live claim. It
 watches their local state snapshots, wakes a live but stalled instance through
-`klipspringer steer`, and writes every action to the issue leaf as
+Hartebeest's `steer`, and writes every action to the issue leaf as
 `@interventions`. It also owns one recoverable admission queue for issue
 authoring and route launches.
 

@@ -191,7 +191,7 @@ func TestMonitorReassertsTheQueueWorkerOnEachScan(t *testing.T) {
 		StaleAfter: time.Second,
 		Cooldown:   time.Second,
 		Registry:   SassabyRegistry{},
-		Steer:      CommandSteerer{Binary: "true"},
+		Steer:      HartebeestSteerer{Binary: "true"},
 		Host:       "test",
 		Run:        "test/run",
 		Logger:     log.New(io.Discard, "", 0),
