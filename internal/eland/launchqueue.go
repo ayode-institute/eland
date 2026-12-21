@@ -567,8 +567,8 @@ func (q *LaunchQueue) Enqueue(request LaunchRequest) (LaunchEntry, bool, error) 
 	return entry, true, nil
 }
 
-// AcceptAuthoredRoute is the authoring-to-run handoff. It completes one
-// authoring ticket and creates the run ticket for the route it accepted in one
+// AcceptAuthoredRoute is the authoring-to-route handoff. It completes one
+// authoring ticket and creates the route ticket for the route it accepted in one
 // queue transition, so a restart cannot leave the accepted route orphaned.
 func (q *LaunchQueue) AcceptAuthoredRoute(ticket uint64, routePath string, at time.Time) (LaunchEntry, error) {
 	routePath = strings.TrimSpace(routePath)
@@ -2329,7 +2329,7 @@ func (s *LaunchScheduler) managedRuns() (running, exited map[string]HartebeestRu
 }
 
 // settleAuthorExited closes an authoring ticket from the plan log. Acceptance
-// creates the successor run ticket in the same transition; a refusal asks for a
+// creates the successor route ticket in the same transition; a refusal asks for a
 // human decision and creates no run.
 func (s *LaunchScheduler) settleAuthorExited(entry LaunchEntry, now time.Time) {
 	outcome, err := readPlanOutcome(entry.LogPath)
@@ -2341,7 +2341,7 @@ func (s *LaunchScheduler) settleAuthorExited(entry LaunchEntry, now time.Time) {
 	case outcome.Route != "":
 		if _, err := s.queue.AcceptAuthoredRoute(entry.Ticket, outcome.Route, now); err != nil {
 			s.queue.MarkNeedsHuman(entry.Ticket,
-				"The route was accepted but its run ticket could not be enqueued; inspect the queue.",
+				"The route was accepted but its route ticket could not be enqueued; inspect the queue.",
 				err.Error(), err.Error())
 		}
 	case outcome.Refusal != "":

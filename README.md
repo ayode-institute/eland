@@ -3,14 +3,15 @@
 Eland supervises the Klipspringer instances that currently hold a Sassaby live
 claim. It watches their local state snapshots on a repeating timer, wakes a live
 but stalled instance through the established `klipspringer steer` path, and
-writes every action it takes to the issue leaf as `@interventions`.
+writes its supervision actions to the issue leaf as `@interventions`.
 
 Eland is deliberately small. It does not author routes itself, dispatch work,
-assign agents or models, restart or kill processes, scan run directories, or own
-the Nyala deferred-delivery queue. It owns one recoverable admission queue for
-issue authoring and route launches, described below; it is Eland's own state, not
-a Nyala work queue. An authoring ticket starts Hartebeest's route author; an
-accepted route is continued as a run ticket under the same issue.
+assign agents or models, scan run directories for instances, or own the Nyala
+deferred-delivery queue. It stops only the Klipspringer steps and Hartebeest runs
+it was told to supervise. It owns one recoverable admission queue for issue
+authoring and route launches, described below; it is Eland's own state, not a
+Nyala work queue. An authoring ticket starts Hartebeest's route author; an
+accepted route is continued as a route ticket under the same issue.
 
 ![A common eland young bull in Etosha National Park, Namibia](https://upload.wikimedia.org/wikipedia/commons/thumb/3/31/Taurotragus_oryx_-_young_bull_-_Etosha_2015.jpg/960px-Taurotragus_oryx_-_young_bull_-_Etosha_2015.jpg)
 
@@ -57,7 +58,7 @@ For each entry in `_live`, Eland:
 4. reads `liveness.json` and `supervision.json` into the existing liveness and
    supervision row shapes;
 5. decides whether the instance is healthy, stalled, dead, or unobservable;
-6. for a stalled, alive instance, runs:
+6. for a `stalled` instance that is not freshly reported dead, runs:
 
    ```sh
    klipspringer steer --ready-file <@session.readyFile> --text "<wake>"
@@ -65,9 +66,10 @@ For each entry in `_live`, Eland:
 
 7. appends an `@interventions` row to the same leaf.
 
-No run-tree scan, process-tree search, or ready-file discovery is performed. The
-leaf is self-sufficient because the `@session` ready row records the absolute
-`readyFile` the launcher supplied.
+The monitor performs no run-tree scan, process-tree search, or ready-file
+discovery; it discovers Klipspringer instances only from `_live`. (Hartebeest
+adoption separately scans `/proc`.) The leaf is self-sufficient because the
+`@session` ready row records the absolute `readyFile` the launcher supplied.
 
 ## Pending-launch queue
 
@@ -152,15 +154,16 @@ An **authoring ticket** uses the same envelope with `"kind": "author"` and an
 ```
 
 The scheduler launches `hartebeest plan` for this ticket and marks it `active`
-with phase `authoring`. An accepted route completes the authoring ticket and
-creates a `run` ticket for the same route in one transition, so the ordinary
-route path continues without a second admission request. A refused route moves
-the ticket to `needs-human` with the refusal reason and creates no run ticket.
+(phase `starting`, then `running`). An accepted route completes the authoring
+ticket and creates a `route` ticket for the same route in one transition, so the
+ordinary route path continues without a second admission request. A refused route
+moves the ticket to `needs-human` with the refusal reason and creates no route
+ticket.
 
 States are the canonical workflow set: `queued`, `active`,
 `waiting-for-lease`, `waiting-for-dependency`, `needs-human`, `failed`,
-`completed` and `abandoned`. `active` carries an internal `phase` of `starting`,
-`running` or `authoring`. `completed` and `abandoned` are terminal: the ticket is reported
+`completed` and `abandoned`. `active` carries an internal `phase` of `starting`
+or `running`. `completed` and `abandoned` are terminal: the ticket is reported
 by the in-process queue for the current session, and its history is transferred
 to the issue log before removal. After a restart, the per-issue log is the
 audit record. Admission is issue-scoped:
@@ -200,7 +203,6 @@ Readers accept the old tokens for one release and expose the mapped token as
 | `running` | `active` (`phase=running`) |
 | `lease-pending` | `waiting-for-lease` |
 | `lease pending` | `waiting-for-lease` |
-| `failed` | `failed` |
 | `done` | `completed` |
 | `cancelled` | `abandoned` (flagged if no authorized actor) |
 
@@ -219,9 +221,10 @@ issue's other active tickets in the same transition: `completed` when the route
 completed, `abandoned` with the decision's actor and reason otherwise. Settlement
 appends new rows; it never rewrites the log.
 
-The scheduler starts the **oldest eligible** entry, not simply the head: an
-entry waiting on `build:global` does not idle an unrelated route whose stack
-lease is free. An authoring ticket requires no build or stack lease. A route
+The scheduler starts the **highest-priority eligible** entry, oldest first among
+equal priorities, not simply the head: an entry waiting on `build:global` does
+not idle an unrelated route whose stack lease is free. An authoring ticket
+requires no build or stack lease. A route
 uses the spans that open at its entry state; a run uses the writer's current
 `lease.json` snapshot when it exists, otherwise the union of its non-merge
 spans. `merge:development` is never reserved by admission. Kudu
@@ -266,7 +269,9 @@ When both the local file and the legacy row are missing, the instance is
 **unobservable**, never dead.
 
 `@state` belongs to Hartebeest: it is the route transition history. Eland does
-not write it. Eland writes only `@interventions`.
+not write it. Within an issue leaf, Eland writes only `@interventions`; its
+admission queue is the separate `_index/@pendingLeases` collection, and terminal
+ticket history is transferred to `logs/leases.jsonl`.
 
 ## Health rule
 
@@ -290,13 +295,15 @@ once and left alone; Eland does not guess or restart it.
 
 ## Wake rule
 
-- Wake only on `stalled` and `alive`.
+- Wake only on `stalled`; a fresh supervision row with `alive:false` makes the
+  instance dead and suppresses the wake.
 - Use `klipspringer steer` with `delivery: steer`; do not interrupt by default.
 - One wake per stuck episode, then `--wake-cooldown` (default 10 minutes) before
   another wake while the instance remains stalled.
 - A wake refusal is recorded and consumes the cooldown; Eland does not retry on
   every tick.
-- A successful wake that is followed by a working verdict records `recovered`.
+- A verdict that becomes healthy after `stalled` or `unobservable` records
+  `recovered`; no successful wake is required.
 
 The default wake text is a short progress prompt naming the step and idle time.
 `--wake-text` replaces it with literal text.
@@ -341,7 +348,9 @@ fallback and no record segments.
 - `targetRun` / `targetHost` name the observed Klipspringer instance.
 - `action` is one of `wake-issued`, `wake-refused`, `recovered`, `dead`,
   `unobservable`, `start-issued`, `start-failed`, `stop-issued`,
-  `stop-succeeded`, `stop-failed`, `adopted`.
+  `stop-succeeded`, `stop-failed`, `adopted`, `lease-released`, `lease-held`,
+  `lease-release-timeout`, `lease-release-bypassed`,
+  `lease-release-unverified`.
 - `outcome` is `issued` or `refused` for wake actions.
 - `source` names the evidence family (`@liveness+@supervision`); `list_state`
   separately reports whether the current read came from `local` files, `legacy`
@@ -368,13 +377,13 @@ and storage root.
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `list_state` | none | Full monitor state: daemon configuration including storage root, last scan, every Klipspringer `_live` instance with its state dir/source, and every Hartebeest run Eland started |
-| `list_instances` | none | Lightweight running Klipspringer list: `live_key`, issue, step, instance, agent, pid, verdict, leaf, ready file, state dir/source |
+| `list_state` | none | Full monitor state: daemon configuration including storage root, last scan, every Klipspringer `_live` instance with its state dir/source, and every Hartebeest run Eland started or adopted (`adopted: true`); includes the launch-queue status when `--launch-queue` is enabled |
+| `list_instances` | none | Lightweight running Klipspringer list: `liveKey`, issue, step, instance, agent, `targetPid`/`supervisorPid`, verdict, leaf, `readyFile`, `stateDir`/`stateSource` |
 | `start_instance` | `run` or `route`; optional `log_path`, `queue`, `issue`, `priority`, `requiredResources`, `operation`, `dependsOn`, `wakeWhen`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Starts one **Hartebeest** run, or enqueues it when `queue` is true |
 | `list_queue` | none | Every ticket with canonical workflow state, phase, issue, required resources, blockers, position, attempts and workflow attributes; active entries come first and settled rows stay visible; `legacyState` names a mapped old token |
-| `enqueue_run` | `run`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Enqueues a run resume; a duplicate active request for the issue returns the existing ticket, and an explicit new attempt supersedes it |
-| `enqueue_route` | `route`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Enqueues a new accepted route; a duplicate active request for the issue returns the existing ticket, and an explicit new attempt supersedes it |
-| `enqueue_issue` | `issue`, `prompt_file`, `cwd`, `config`, `machine`, `state_root`; optional `context_file`, `surface_manifest`, `provider_id`, `report`, `max_duration`, `priority`, `log_path`, `operation`, `dependsOn`, `wakeWhen`, `newAttempt`, `reopen` | Admits one issue for route authoring; on an accepted route it creates the run ticket for the same issue, and on a refusal it moves the authoring ticket to `needs-human` |
+| `enqueue_run` | `run`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation`, `dependsOn`, `wakeWhen`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Enqueues a run resume; a duplicate active request for the issue returns the existing ticket, and an explicit new attempt supersedes it |
+| `enqueue_route` | `route`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation`, `dependsOn`, `wakeWhen`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Enqueues a new accepted route; a duplicate active request for the issue returns the existing ticket, and an explicit new attempt supersedes it |
+| `enqueue_issue` | `issue`, `prompt_file`, `cwd`, `config`, `machine`, `state_root`; optional `context_file`, `surface_manifest`, `provider_id`, `report`, `max_duration`, `priority`, `log_path`, `operation`, `dependsOn`, `wakeWhen`, `newAttempt`, `reopen` | Admits one issue for route authoring; on an accepted route it creates the route ticket for the same issue, and on a refusal it moves the authoring ticket to `needs-human` |
 | `cancel_queue_entry` | `ticket`, `actor`, `reason` | Abandons one entry with an authorized decision; a live Hartebeest process must be stopped first |
 | `stop_instances` | `live_keys`, `instances`, or `all`; optional `force` | Stops Klipspringer steps by SIGINT, then reports whether the route's lease was released |
 | `stop_runs` | `runs` or `all`; optional `force` | Stops Hartebeest runs by SIGINT, then reports whether the lease was released |
@@ -399,12 +408,12 @@ process survives an Eland exit.
 row to the ready file, reads the Klipspringer supervisor pid, verifies the pid's
 command line is a Klipspringer `run`, and sends SIGINT. It logs `stop-issued` and
 `stop-succeeded`/`stop-failed`, and suppresses the instance from the monitor
-until the stop timeout.
+until the stop timeout plus five seconds.
 
 `stop_runs` does the same for managed Hartebeest processes: it verifies the pid
-is a Hartebeest `run`/`resume`, sends SIGINT, waits, and optionally SIGKILLs.
-Hartebeest handles SIGINT and SIGTERM as a normal stop, releases its lease and
-journals `lease-release` before exiting.
+is a Hartebeest `run`/`resume`/`plan`, sends SIGINT, waits, and optionally
+SIGKILLs. Hartebeest handles SIGINT and SIGTERM as a normal stop, releases its
+lease and journals `lease-release` before exiting.
 
 Both stop paths check the consequence against the writer's `state/lease.json`
 and Kudu when the run held a lease. A process that stopped with the lease still
@@ -418,21 +427,20 @@ for a stale lease.
 Start and stop actions are appended to the same `@interventions` collection as
 automatic wakes, with `source: "mcp"`.
 
-Start and stop actions are appended to the same `@interventions` collection as
-automatic wakes, with `source: "mcp"`.
-
-At startup Eland adopts running Hartebeest `run`/`resume` processes whose run
-leaf is under `--sassaby-root`. It finds the run from `--run`, or from the
-journal lock the process holds for a route-started run. Adoption records an
-`adopted` row in `@interventions` and brings the process under `list_state` and
-`stop_runs` without starting a duplicate writer. `list_state` marks an adopted
-run with `adopted: yes`.
+At startup Eland adopts running Hartebeest `run`/`resume`/`plan` processes whose
+run leaf is under `--sassaby-root`. It finds a `run`/`resume` from `--run`, or
+from the journal lock the process holds for a route-started run, and a `plan`
+from `--cwd` plus `--planning-issue`. Adoption records an `adopted` row in
+`@interventions` and brings the process under `list_state` and `stop_runs`
+without starting a duplicate writer. `list_state` marks an adopted run with
+`adopted: yes`.
 
 ## Flags
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--sassaby-root` | required | Sassaby mount root containing `_live` |
+| `--sassaby-root` | required unless `registryDirectory` is set in `registry.json` | Sassaby mount root containing `_live` |
+| `--registry-config` | `~/.config/eland/registry.json` (honors `$XDG_CONFIG_HOME`) | registry mount configuration path |
 | `--storage-root` | `~/eland` | clean absolute storage root holding `<project>/<issue>/state`; empty disables the derived path but keeps `@session.storage.stateDir` |
 | `--listen` | `127.0.0.1:18090` | MCP HTTP listener; empty disables MCP |
 | `--interval` | `30s` | scan cadence |
@@ -444,62 +452,22 @@ run with `adopted: yes`.
 | `--wake-text` | built-in prompt | literal wake text |
 | `--start-grace` | `2s` | how long `start_instance` waits before reporting the Hartebeest process started |
 | `--stop-timeout` | `30s` | how long a stop waits after SIGINT |
+| `--launch-queue` | `false` | enable the recoverable pending-launch queue |
+| `--launch-interval` | `10s` | how often the queue checks Kudu and starts an eligible entry |
+| `--launch-max-attempts` | `5` | attempts before a queued launch is marked failed |
+| `--launch-retry-backoff` | `30s` | base backoff after a failed queued launch |
 | `--lease-store-root` | `<sassaby-root>/fleet` | mounted Kudu lease store used by admission and stop verification |
 | `--once` | `false` | scan once and exit; does not serve MCP |
-| `--mcp-servers` | empty | JSON list of MCP servers Eland starts, owns, and registers |
-
-### MCP servers
-
-With `--mcp-servers PATH`, Eland starts the listed servers on loopback ports it
-allocates, waits for each readiness endpoint, and owns every process group. It
-never adopts a server: a second Eland starts its own set on its own ports.
-
-```json
-{
-  "servers": [
-    {
-      "name": "ops-console",
-      "command": ["/checkout/tools/ops-console/.build/ops-console", "--mcp"],
-      "dir": "/checkout",
-      "silo": "development"
-    },
-    {
-      "name": "infrastructure-check-blue",
-      "command": ["/checkout/tools/infrastructure-check/.build/infrastructure-check",
-                  "--silo", "development", "--partition", "blue", "--mcp"],
-      "dir": "/checkout/tools/infrastructure-check",
-      "silo": "development",
-      "partition": "blue"
-    }
-  ]
-}
-```
-
-Eland appends `--listen 127.0.0.1:<port>` to each command. For every Hartebeest
-run it starts or adopts, it writes the running set to that issue leaf's `@mcp`
-snapshot:
-
-```json
-{"version":1,"owner":"host/1234","updatedAt":"…",
- "servers":[{"name":"ops-console","url":"http://127.0.0.1:41787/mcp",
-             "transport":"http","silo":"development","health":"ready"}]}
-```
-
-The health loop refreshes the snapshot and marks a dead server `down`; on exit
-Eland stops its own process groups and removes the snapshots it wrote.
-Klipspringer reads `@mcp` when it builds an agent session and declares the
-ready development servers in the opencode config, so the tools exist from the
-agent's first turn.
 
 ## Configuration files
 
-Eland reads three files from the operator's config directory; every other input is a flag.
+Eland reads one file from the operator's config directory; every other input is a
+flag. `registry.json` may be replaced with `--registry-config`.
 
 | File | Read by | Purpose |
 |---|---|---|
-| `~/.config/eland/mcp.json` | Eland | the MCP server set: each entry carries `name`, `command[]`, and optional `dir`, `silo`, `partition`. `--mcp-servers` may name another path. |
+| `~/.config/eland/registry.json` | Eland | the Sassaby registry: `version` (must be 1), `registryDirectory`, optional `storageRoot` and `projects[]`, an optional `mount` block (`ensure`, `sassaby`, `sourceDirectory`, `controlSocket`, `maxPadding`, `maxBytes`, `waitSeconds`, `logPath`) and an optional `queue` block (`ensure`, `binary`, `storeRoot`, `concurrency`, `pidFile`, `logPath`, `waitMillis`). With `mount.ensure`, Eland starts the mount and waits for the kernel to report `fuse.sassaby`; without it, a non-mounted root is reported and Eland continues only when the operator manages the mount elsewhere. `queue.ensure` requires at least one project handler. |
 | `~/.config/eland/runtime.json` | Hartebeest, from the same operator directory | the local runtime policy: `tmpRoot` and ordered `childEnvironment` entries. Optional; absent means the built-in defaults. |
-| `~/.config/eland/registry.json` | Eland | the Sassaby registry: `registryDirectory`, and an optional `mount` block (`ensure`, `sassaby`, `sourceDirectory`, `controlSocket`, `maxPadding`, `maxBytes`, `waitSeconds`, `logPath`). With `ensure`, Eland starts the mount and waits for the kernel to report `fuse.sassaby`; without it, a non-mounted root is reported and Eland continues only when the operator manages the mount elsewhere. |
 
 `runtime.json` belongs to this host and is never committed to a repository:
 
@@ -513,7 +481,13 @@ Eland reads three files from the operator's config directory; every other input 
 }
 ```
 
-`registry.json` is the host's registry declaration; `--sassaby-root` still wins when given. `tmpRoot` names the filesystem a run's scratch directory is created on (default `/dev/shm`). `childEnvironment` is applied in order; modes are `replace`, `prepend`, `append`, `unset` and `pass`; tokens are `{{home}}`, `{{projectDirectory}}` and `{{scratchDirectory}}`. Runtime-owned names (`OPENCODE_*`, `CMA_*`, the AWS credential keys, loader hooks) are refused.
+`registry.json` is the host's registry declaration; `--sassaby-root` still wins
+when given. `runtime.json` is the host's runtime policy: `tmpRoot` names the
+filesystem a run's scratch directory is created on (default `/dev/shm`), and
+`childEnvironment` is applied in order; modes are `replace`, `prepend`, `append`,
+`unset` and `pass`; tokens are `{{home}}`, `{{projectDirectory}}` and
+`{{scratchDirectory}}`. Runtime-owned names (`OPENCODE_*`, `CMA_*`, the AWS
+credential keys, loader hooks) are refused.
 
 ## Build and check
 
@@ -537,7 +511,7 @@ make build     # bin/eland
 - Eland does not remove stale `_live` links; Blesbok owns the claim.
 - Eland does not author a route itself or invent a Klipspringer launch. An
   authoring ticket starts Hartebeest's route author; an accepted route continues
-  as a run ticket. Eland wakes or stops the processes it was told to supervise,
+  as a route ticket. Eland wakes or stops the processes it was told to supervise,
   and starts Hartebeest runs.
 - A leaf with worker and observer instances is handled by `liveKey` and
   `instance`; the newest row in a shared collection is never assumed to belong
