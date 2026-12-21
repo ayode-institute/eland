@@ -235,6 +235,22 @@ func TestAnswerQueueEntryRefusesAnUnusableEscalation(t *testing.T) {
 	}
 }
 
+// A terminal ticket is settled; it must be re-opened, not answered.
+func TestAnswerQueueEntryRefusesATerminalTicket(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	route := writeLaunchRoute(t, filepath.Join(t.TempDir(), "route.json"), "planned", []string{"delivered"}, nil)
+	entry := enqueueRouteForIssue(t, queue, route, "owner/project#1", nil)
+	if _, err := queue.Cancel(entry.Ticket, "human:test", "settled before an answer"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := queue.AnswerQueueEntry(entry.Ticket, AnswerRequest{Decision: "answer", Answer: "A"}); err == nil ||
+		!strings.Contains(err.Error(), "already terminal") {
+		t.Fatalf("answer = %v, want a terminal refusal", err)
+	}
+}
+
 // The MCP tool exposes the same transition and returns the requeued ticket.
 func TestMCPAnswerQueueEntry(t *testing.T) {
 	root, _ := newRoot(t)
