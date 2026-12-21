@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -134,11 +135,16 @@ func (s HartebeestStopper) Stop(ctx context.Context, readyFile string, force boo
 	if force {
 		arguments = append(arguments, "--force")
 	}
-	commandCtx, cancel := context.WithTimeout(ctx, timeout+5*time.Second)
+	commandCtx, cancel := context.WithTimeout(ctx, timeout+15*time.Second)
 	defer cancel()
 	output, err := exec.CommandContext(commandCtx, binary, arguments...).Output()
 	if err != nil {
-		return "error", err.Error(), nil
+		detail := err.Error()
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
+			detail = strings.TrimSpace(string(exitErr.Stderr))
+		}
+		return "error", detail, nil
 	}
 	var report stopReport
 	if err := json.Unmarshal(bytes.TrimSpace(output), &report); err != nil {
@@ -298,7 +304,6 @@ func (c *Controller) stopOne(ctx context.Context, target stopTarget, force bool)
 		case c.stopper == nil:
 			setFailure("error", "no step stopper configured")
 		default:
-			c.monitor.Suppress(target.readyFile, time.Now().Add(c.stopTimeout+5*time.Second))
 			if err := c.registry.Append(target.leaf, c.controlRow(target, "stop-issued", "issued",
 				fmt.Sprintf("Stopping the step for issue %s at %s (pid %d)", target.issue, target.step, ready.PID))); err != nil {
 				c.logger.Printf("eland: append @interventions stop for %s: %v", target.leaf, err)
@@ -307,6 +312,11 @@ func (c *Controller) stopOne(ctx context.Context, target stopTarget, force bool)
 			processOutcome, message, stopErr = c.stopper.Stop(ctx, target.readyFile, force)
 			if stopErr != nil {
 				processOutcome, message = "error", stopErr.Error()
+			}
+			// A refusal never touched the process; leaving it suppressed would
+			// hide a step Eland did not stop from the monitor for the window.
+			if processOutcome != "refused" && processOutcome != "not-found" && processOutcome != "error" {
+				c.monitor.Suppress(target.readyFile, time.Now().Add(c.stopTimeout+5*time.Second))
 			}
 		}
 	}

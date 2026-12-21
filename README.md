@@ -458,7 +458,7 @@ without starting a duplicate writer. `list_state` marks an adopted run with
 | `--stale-after` | `40s` | age after which a liveness/supervision row is unobservable |
 | `--wake-cooldown` | `10m` | minimum interval between wakes for one stuck instance |
 | `--command-timeout` | `15s` | timeout for one Hartebeest `steer` |
-| `--hartebeest` | `hartebeest` | Hartebeest executable used for plan, run and resume |
+| `--hartebeest` | `hartebeest` | Hartebeest executable used for plan, run, resume, steer and stop |
 | `--wake-text` | built-in prompt | literal wake text |
 | `--start-grace` | `2s` | how long `start_instance` waits before reporting the Hartebeest process started |
 | `--stop-timeout` | `30s` | how long a stop waits after SIGINT |

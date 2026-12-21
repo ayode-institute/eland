@@ -8,9 +8,11 @@ package eland
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -198,5 +200,50 @@ func TestHartebeestStopperReadsTheWrapperOutcome(t *testing.T) {
 	want := "stop\n--ready-file\n/state/ready.json\n--timeout\n2s\n--force\n"
 	if string(args) != want {
 		t.Fatalf("args = %q, want %q", args, want)
+	}
+}
+
+// The wrapper may spend its full --timeout, then 5s on the force path, before
+// it reports. The outer deadline must leave room for that report: killing it
+// early would turn the wrapper's outcome into a generic signal error.
+func TestHartebeestStopperKeepsTheWrapperOutcomeWhenItIsSlow(t *testing.T) {
+	script := filepath.Join(t.TempDir(), "fake-hartebeest")
+	body := "#!/bin/sh\nsleep 5.3\necho '{\"pid\":42,\"outcome\":\"timeout\",\"message\":\"pid 42 survived SIGKILL\"}'\n"
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outcome, message, err := (HartebeestStopper{Binary: script, Timeout: 100 * time.Millisecond}).
+		Stop(context.Background(), "/state/ready.json", true)
+	if err != nil || outcome != "timeout" || !strings.Contains(message, "survived SIGKILL") {
+		t.Fatalf("slow stop = %q %q %v", outcome, message, err)
+	}
+}
+
+type refusingStepStopper struct{}
+
+func (refusingStepStopper) Stop(context.Context, string, bool) (string, string, error) {
+	return "refused", "not this run", nil
+}
+
+// A refused stop never touched the process; suppressing the instance would hide
+// a step Eland did not stop from the monitor for the stop window.
+func TestRefusedStopDoesNotSuppressTheInstance(t *testing.T) {
+	root, _ := newRoot(t)
+	now := time.Date(2026, 12, 18, 18, 0, 0, 0, time.UTC)
+	controller := testController(t, root, &now, &fakeSteer{}, &fakeRegistry{}, time.Second)
+	controller.SetStepStopper(refusingStepStopper{})
+	readyFile := filepath.Join(t.TempDir(), "ready.json")
+	body, _ := json.Marshal(map[string]any{
+		"url": "http://127.0.0.1:1", "sessionID": "ses_refused", "pid": os.Getpid(),
+	})
+	if err := os.WriteFile(readyFile, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	result := controller.stopOne(context.Background(), stopTarget{readyFile: readyFile}, false)
+	if result.Outcome != "refused" {
+		t.Fatalf("result = %+v", result)
+	}
+	if controller.monitor.isSuppressed(readyFile, time.Now()) {
+		t.Fatal("a refused stop suppressed the instance")
 	}
 }
