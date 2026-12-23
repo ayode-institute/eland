@@ -4,7 +4,9 @@
   "start": "planned",
   "states": {
     "planned": {
-      "agents": ["planner"],
+      "agents": [
+        "planner"
+      ],
       "next": [
         {
           "to": "plan-reviewed",
@@ -27,7 +29,9 @@
           ]
         }
       ],
-      "exit": ["plan.accepted"],
+      "exit": [
+        "plan.accepted"
+      ],
       "evidence": {
         "plan.accepted": {
           "status": "string",
@@ -36,7 +40,9 @@
       }
     },
     "plan-reviewed": {
-      "agents": ["plan-reviewer"],
+      "agents": [
+        "plan-reviewer"
+      ],
       "next": [
         {
           "to": "implemented",
@@ -69,7 +75,9 @@
           ]
         }
       ],
-      "exit": ["plan-review.verdict"],
+      "exit": [
+        "plan-review.verdict"
+      ],
       "evidence": {
         "plan-review.verdict": {
           "routing": "string",
@@ -78,7 +86,9 @@
       }
     },
     "implemented": {
-      "agents": ["implementer"],
+      "agents": [
+        "implementer"
+      ],
       "next": [
         {
           "to": "reviewed",
@@ -111,7 +121,9 @@
           ]
         }
       ],
-      "exit": ["change.checkpointed"],
+      "exit": [
+        "change.checkpointed"
+      ],
       "evidence": {
         "change.checkpointed": {
           "status": "string",
@@ -121,7 +133,9 @@
       }
     },
     "reviewed": {
-      "agents": ["reviewer"],
+      "agents": [
+        "reviewer"
+      ],
       "next": [
         {
           "to": "merged",
@@ -154,7 +168,9 @@
           ]
         }
       ],
-      "exit": ["change-review.verdict"],
+      "exit": [
+        "change-review.verdict"
+      ],
       "evidence": {
         "change-review.verdict": {
           "verdict": "string",
@@ -163,7 +179,9 @@
       }
     },
     "merged": {
-      "agents": ["merger"],
+      "agents": [
+        "merger"
+      ],
       "next": [
         {
           "to": "closed",
@@ -186,7 +204,9 @@
           ]
         }
       ],
-      "exit": ["change.merged"],
+      "exit": [
+        "change.merged"
+      ],
       "evidence": {
         "change.merged": {
           "status": "string",
@@ -195,7 +215,9 @@
       }
     },
     "disposition": {
-      "agents": ["planner"],
+      "agents": [
+        "planner"
+      ],
       "next": [
         {
           "to": "planned",
@@ -228,7 +250,9 @@
           ]
         }
       ],
-      "exit": ["work.disposition"],
+      "exit": [
+        "work.disposition"
+      ],
       "evidence": {
         "work.disposition": {
           "outcome": "string"
@@ -236,9 +260,13 @@
       }
     },
     "closed": {
-      "agents": ["merger"],
+      "agents": [
+        "planner"
+      ],
       "next": [],
-      "exit": ["route.closed"],
+      "exit": [
+        "route.closed"
+      ],
       "evidence": {
         "route.closed": {
           "outcome": "string",
@@ -247,8 +275,12 @@
       }
     }
   },
-  "terminalStates": ["closed"],
-  "holdingStates": ["disposition"],
+  "terminalStates": [
+    "closed"
+  ],
+  "holdingStates": [
+    "disposition"
+  ],
   "maxVisits": 4,
   "onExhausted": "disposition"
 }

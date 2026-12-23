@@ -22,9 +22,9 @@ it for a decision. A route that is temporarily halted in its current state is
 `suspended`; that is an execution status, not a state.
 
 A route closes only when it has delivered, or when an authorised decision has
-accepted a non-delivery outcome. The terminal's agent persists `route.closed`
-with `outcome` and `delivered`; the writer refuses a completion that has neither
-delivery nor authority.
+accepted a non-delivery outcome. The terminal's agent persists
+`route.closed` with `outcome` and `delivered`; the writer refuses a completion
+that has neither delivery nor authority.
 
 ## The steps
 
@@ -36,7 +36,7 @@ delivery nor authority.
 | `reviewed` | work | reviewer | `change-review.verdict` | `merged`, `implemented`, `disposition` |
 | `merged` | work | merger | `change.merged` | `closed`, `disposition` |
 | `disposition` | holding | planner | `work.disposition` | `planned`, `implemented`, `closed` |
-| `closed` | terminal | merger | `route.closed` | terminal |
+| `closed` | terminal | planner | `route.closed` | terminal |
 
 A question refusal suspends the route at its current state. A larger blocker
 enters `disposition`; if the disposition cannot decide, it too is suspended.
@@ -108,9 +108,10 @@ with the repository's convention, verify that `main` contains it, and delete the
 branch.
 
 The artifact is `change.merged` with `status` `merged` or `refused` and the
-commit. A `merged` status moves the route to `closed`; a `refused` status moves
-it to `disposition`. Never force-push `main`, never merge an unapproved head,
-and never merge onto a base you did not read.
+commit. A `merged` status moves the route to `closed` with
+`outcome=delivered`; a `refused` status moves it to `disposition`. Never
+force-push `main`, never merge an unapproved head, and never merge onto a base
+you did not read.
 
 ## Definition of done
 
