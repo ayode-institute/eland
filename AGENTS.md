@@ -32,6 +32,15 @@ ticket under the same issue.
 build. A test uses no network, no paid inference and no credentials. A new
 invariant or conclusion needs a test that fails without it.
 
+## Code retrieval
+
+`.puku.json` selects the curated documentation and source paths for puku. When
+puku is available, build or refresh the index (`puku index build` or
+`puku index refresh`) and use its code-graph and search commands (`puku query
+callers|affected|symbol|references|explain`, `lexical|exact|semantic|hybrid`)
+to inspect callers and documentation. Verify cited files before relying on an
+answer; puku is a static index, not proof of behaviour.
+
 ## Workflow
 
 Every change travels the same five steps: plan, plan review, implement, review,
