@@ -271,12 +271,14 @@ The projection is deliberately separate from the leaf's `@state` history: a
 reader uses `@attempts` for the current attempt and `@state` for the last
 completed step, so a new ticket is never masked by the previous attempt's
 terminal record. It is a convenience for readers, not the durable queue:
-`_index/@pendingLeases` remains the recoverable admission log, a failed
+`_index/@pendingLeases` remains the recoverable admission log. A leaf that does
+not exist yet is skipped without a projection attempt or log line, and is
+written on a later pass once the launcher creates it; any other failed
 projection write is logged, and the next transition retries it. A restart
-re-projects every recovered ticket on its first pass. A registry that is not a
-Sassaby mount has no append selector, so the projection is disabled there rather
-than writing a literal `@attempts[_count]` file nothing would read; Eland says so
-in its log.
+re-projects every recovered ticket whose leaf exists on its first pass. A
+registry that is not a Sassaby mount has no append selector, so the projection
+is disabled there rather than writing a literal `@attempts[_count]` file nothing
+would read; Eland says so in its log.
 
 ### Per-project board handlers
 
