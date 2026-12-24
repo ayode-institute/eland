@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -189,4 +190,85 @@ func TestHartebeestAdoptRunningPlan(t *testing.T) {
 		got.Leaf != derivedRegistryLeaf(root, "owner/project#1") || got.Status != "running" {
 		t.Fatalf("adopted plan = %+v", got)
 	}
+}
+
+func TestRetireExitedManagedRun(t *testing.T) {
+	controller := func() *HartebeestController {
+		return NewHartebeestController(nil, &fakeRegistry{}, "/bin/true", "eland-host", "eland/run", time.Second, time.Second, nil)
+	}
+	exited := func(key, run string, pid int) *managedHartebeest {
+		done := make(chan struct{})
+		close(done)
+		return &managedHartebeest{key: key, mode: "resume", run: run, pid: pid, done: done}
+	}
+
+	t.Run("run-directory-key", func(t *testing.T) {
+		hb := controller()
+		run := t.TempDir()
+		hb.runs[run] = exited(run, run, 4242)
+		if !hb.RetireExited(run, 4242) {
+			t.Fatal("RetireExited returned false for the exact exited run")
+		}
+		if len(hb.runs) != 0 || len(hb.State()) != 0 {
+			t.Fatalf("retired run is still managed: %+v", hb.State())
+		}
+	})
+
+	t.Run("route-key", func(t *testing.T) {
+		hb := controller()
+		run := t.TempDir()
+		route := filepath.Join(run, "route.accepted.json")
+		hb.runs[route] = exited(route, run, 4242)
+		if !hb.RetireExited(run, 4242) {
+			t.Fatal("RetireExited did not match managed.run for a route-keyed entry")
+		}
+		if len(hb.runs) != 0 {
+			t.Fatalf("route-keyed run was not retired: %+v", hb.State())
+		}
+	})
+
+	t.Run("running-entry", func(t *testing.T) {
+		hb := controller()
+		run := t.TempDir()
+		managed := &managedHartebeest{key: run, mode: "resume", run: run, pid: os.Getpid(), done: make(chan struct{})}
+		hb.runs[run] = managed
+		if hb.RetireExited(run, os.Getpid()) {
+			t.Fatal("RetireExited retired a running entry")
+		}
+		if hb.runs[run] != managed {
+			t.Fatal("running entry was removed")
+		}
+	})
+
+	t.Run("replacement-pid", func(t *testing.T) {
+		hb := controller()
+		run := t.TempDir()
+		managed := exited(run, run, 4300)
+		hb.runs[run] = managed
+		if hb.RetireExited(run, 4242) {
+			t.Fatal("RetireExited retired a replacement with a different pid")
+		}
+		if hb.runs[run] != managed {
+			t.Fatal("replacement entry was removed")
+		}
+	})
+
+	t.Run("stop-and-list-state-after-retirement", func(t *testing.T) {
+		hb := controller()
+		run := t.TempDir()
+		hb.runs[run] = exited(run, run, 4242)
+		results, err := hb.Stop(context.Background(), HartebeestStopRequest{Runs: []string{run}})
+		if err != nil || len(results) != 1 || results[0].Outcome != "not-running" {
+			t.Fatalf("Stop before retirement = %+v err=%v, want not-running", results, err)
+		}
+		if !hb.RetireExited(run, 4242) {
+			t.Fatal("RetireExited returned false")
+		}
+		if runs := hb.State(); len(runs) != 0 {
+			t.Fatalf("State after retirement = %+v, want no retired run", runs)
+		}
+		if _, err := hb.Stop(context.Background(), HartebeestStopRequest{Runs: []string{run}}); err == nil || !strings.Contains(err.Error(), "no managed Hartebeest run") {
+			t.Fatalf("Stop after retirement error = %v, want no managed Hartebeest run", err)
+		}
+	})
 }

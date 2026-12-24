@@ -78,6 +78,35 @@ func (f *fakeLaunchStarter) called() []HartebeestStart {
 	return append([]HartebeestStart(nil), f.calls...)
 }
 
+type launchRetirement struct {
+	run string
+	pid int
+}
+
+type retiringLaunchStarter struct {
+	*fakeLaunchStarter
+	retired []launchRetirement
+}
+
+func (f *retiringLaunchStarter) RetireExited(run string, pid int) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.retired = append(f.retired, launchRetirement{run: run, pid: pid})
+	for index, candidate := range f.running {
+		if candidate.Run == run && candidate.PID == pid && candidate.Status != "running" {
+			f.running = append(f.running[:index], f.running[index+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+func (f *retiringLaunchStarter) retirements() []launchRetirement {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]launchRetirement(nil), f.retired...)
+}
+
 func launchClock(t *testing.T) (*time.Time, func() time.Time) {
 	t.Helper()
 	now := time.Date(2026, 12, 18, 18, 0, 0, 0, time.UTC)
@@ -484,5 +513,166 @@ func TestLaunchQueueAdoptsAnAlreadyRunningRun(t *testing.T) {
 	got := queue.entries[entry.Ticket]
 	if got.Status != LaunchStatusRunning || got.PID != 4242 {
 		t.Fatalf("entry = %+v, want the adopted running run", got)
+	}
+}
+
+func TestResumedTicketIsNotSettledByStaleExitedRun(t *testing.T) {
+	t.Run("decision-resume", func(t *testing.T) {
+		storage := t.TempDir()
+		clock, now := launchClock(t)
+		queue := openTestQueue(t, storage, now)
+		path := writeLaunchRoute(t, filepath.Join(t.TempDir(), "route.accepted.json"), "planned", []string{"delivered"}, nil)
+		entry := enqueueRoute(t, queue, path, nil)
+		queue.MarkSuspended(entry.Ticket, 0, "reviewed", StateKindHolding, LaunchSuspension{Reason: SuspensionDecision, Since: now().UTC().Format(time.RFC3339Nano)})
+		staleStarted := clock.Add(30 * time.Second)
+		decision := writeDecisionFile(t, t.TempDir(), `{"decision":"repair"}`)
+		*clock = clock.Add(time.Minute)
+		resumed, created, err := queue.Enqueue(LaunchRequest{Kind: LaunchKindRoute, Path: path, Issue: entry.Issue, DecisionFile: decision})
+		if err != nil || created {
+			t.Fatalf("resume = %+v created=%v err=%v", resumed, created, err)
+		}
+		boundary, boundaryOK := parseInstant(resumed.LastAttemptAt)
+		if !boundaryOK || !boundary.After(staleStarted) {
+			t.Errorf("resume LastAttemptAt = %q, want after stale start %s", resumed.LastAttemptAt, staleStarted)
+		}
+		starter := &fakeLaunchStarter{running: []HartebeestRun{{
+			Run: filepath.Dir(path), PID: 4242, Status: "exited", StartedAt: staleStarted.UTC().Format(time.RFC3339Nano),
+		}}}
+		scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, starter, now, 3, time.Second, time.Second)
+		if err := scheduler.Reconcile(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		got, _ := queue.entryByTicket(entry.Ticket)
+		if got.Status != LaunchStatusRunning || got.Suspension != nil {
+			t.Errorf("resumed entry = %+v, want the repaired route running, not settled by the stale exit", got)
+		}
+	})
+
+	t.Run("lease-acquired", func(t *testing.T) {
+		storage := t.TempDir()
+		clock, now := launchClock(t)
+		queue := openTestQueue(t, storage, now)
+		path := writeLaunchRoute(t, filepath.Join(t.TempDir(), "route.accepted.json"), "planned", []string{"delivered"}, nil)
+		entry := enqueueRoute(t, queue, path, nil)
+		queue.MarkSuspended(entry.Ticket, 0, "planned", StateKindWork, LaunchSuspension{
+			Reason: SuspensionLease, Since: now().UTC().Format(time.RFC3339Nano),
+			Lease: &LeaseSuspension{Pending: []string{"build:global"}},
+		})
+		staleStarted := clock.Add(30 * time.Second)
+		*clock = clock.Add(time.Minute)
+		moved := queue.ResumeLeaseWaits(map[string]bool{})
+		if len(moved) != 1 || moved[0] != entry.Ticket {
+			t.Fatalf("ResumeLeaseWaits = %v, want ticket %d", moved, entry.Ticket)
+		}
+		requeued, _ := queue.entryByTicket(entry.Ticket)
+		boundary, boundaryOK := parseInstant(requeued.LastAttemptAt)
+		if !boundaryOK || !boundary.After(staleStarted) {
+			t.Errorf("lease requeue LastAttemptAt = %q, want after stale start %s", requeued.LastAttemptAt, staleStarted)
+		}
+		starter := &fakeLaunchStarter{running: []HartebeestRun{{
+			Run: filepath.Dir(path), PID: 4242, Status: "exited", StartedAt: staleStarted.UTC().Format(time.RFC3339Nano),
+		}}}
+		scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, starter, now, 3, time.Second, time.Second)
+		if err := scheduler.Reconcile(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		got, _ := queue.entryByTicket(entry.Ticket)
+		if got.Status != LaunchStatusRunning || got.PID == 0 || got.Suspension != nil {
+			t.Errorf("lease-requeued entry = %+v, want claimed and started", got)
+		}
+		if calls := starter.called(); len(calls) != 1 || calls[0].Route != path {
+			t.Errorf("starter calls = %+v, want one repaired route start", calls)
+		}
+	})
+}
+
+func TestClaimNextLaunchesRepairedRouteWithDecisionFile(t *testing.T) {
+	storage := t.TempDir()
+	clock, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	path := writeLaunchRoute(t, filepath.Join(t.TempDir(), "route.accepted.json"), "planned", []string{"delivered"}, nil)
+	entry := enqueueRoute(t, queue, path, nil)
+	queue.MarkSuspended(entry.Ticket, 0, "reviewed", StateKindHolding, LaunchSuspension{Reason: SuspensionDecision, Since: now().UTC().Format(time.RFC3339Nano)})
+	staleStarted := clock.Add(30 * time.Second)
+	decision := writeDecisionFile(t, t.TempDir(), `{"decision":"repair"}`)
+	*clock = clock.Add(time.Minute)
+	if _, _, err := queue.Enqueue(LaunchRequest{Kind: LaunchKindRoute, Path: path, Issue: entry.Issue, DecisionFile: decision}); err != nil {
+		t.Fatal(err)
+	}
+	starter := &fakeLaunchStarter{running: []HartebeestRun{{
+		Run: filepath.Dir(path), PID: 4242, Status: "exited", StartedAt: staleStarted.UTC().Format(time.RFC3339Nano),
+	}}}
+	scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, starter, now, 3, time.Second, time.Second)
+	if err := scheduler.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	calls := starter.called()
+	if len(calls) != 1 || calls[0].Route != path || calls[0].DecisionFile != decision {
+		t.Fatalf("starter calls = %+v, want one call for %s with decision %s", calls, path, decision)
+	}
+}
+
+func TestOperationSuffixedSuspendedTicketResumesWithoutSuffix(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	path := writeLaunchRoute(t, filepath.Join(t.TempDir(), "route.accepted.json"), "planned", []string{"delivered"}, nil)
+	entry, created, err := queue.Enqueue(LaunchRequest{
+		Kind: LaunchKindRoute, Path: path, Issue: "owner/project#40", Operation: "repair",
+	})
+	if err != nil || !created {
+		t.Fatalf("initial enqueue = %+v created=%v err=%v", entry, created, err)
+	}
+	queue.MarkSuspended(entry.Ticket, 0, "reviewed", StateKindHolding, LaunchSuspension{Reason: SuspensionDecision, Since: now().UTC().Format(time.RFC3339Nano)})
+	decision := writeDecisionFile(t, t.TempDir(), `{"decision":"repair"}`)
+	resumed, created, err := queue.Enqueue(LaunchRequest{
+		Kind: LaunchKindRoute, Path: path, Issue: "owner/project#40", DecisionFile: decision,
+	})
+	if err != nil || created {
+		t.Fatalf("suffix-free resume = %+v created=%v err=%v", resumed, created, err)
+	}
+	if resumed.Ticket != entry.Ticket || resumed.IdempotencyKey != entry.IdempotencyKey ||
+		resumed.Status != LaunchStatusQueued || resumed.Action != "resume" || resumed.DecisionFile != decision {
+		t.Errorf("suffix-free resume = %+v, want ticket %d queued with unchanged key and decision", resumed, entry.Ticket)
+	}
+	if entries := queue.Entries(); len(entries) != 1 {
+		t.Errorf("queue entries = %+v, want the original single ticket", entries)
+	}
+}
+
+func TestRecoveredRunningTicketStillSettlesFromExitedRun(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	runDir := writeLaunchRun(t, filepath.Join(t.TempDir(), "run"), "reviewed", []string{"delivered"}, nil)
+	writeWorkflowFile(t, runDir, map[string]any{
+		"v": 2, "run": filepath.Base(runDir), "state": "reviewed", "stateKind": StateKindHolding,
+		"status":     LaunchStatusSuspended,
+		"suspension": map[string]any{"reason": SuspensionDecision, "since": "2026-12-18T18:00:30Z"},
+	})
+	writeRawQueue(t, storage, map[string]any{
+		"version": launchRecordVersion, "ticket": 1, "idempotencyKey": LaunchKindRun + ":" + runDir,
+		"kind": LaunchKindRun, "path": runDir, "runDir": runDir, "issue": "owner/project#40",
+		"requiredResources": []string{}, "status": LaunchStatusRunning, "state": "reviewed", "stateKind": StateKindHolding,
+		"requestedAt": "2026-12-18T18:00:00Z", "updatedAt": "2026-12-18T18:00:00Z",
+		"attempts": 1, "blockers": []string{}, "action": "starting",
+	})
+	queue := openTestQueue(t, storage, now)
+	starter := &retiringLaunchStarter{fakeLaunchStarter: &fakeLaunchStarter{running: []HartebeestRun{{
+		Run: runDir, PID: 4242, Status: "exited", StartedAt: "2026-12-18T18:00:30Z",
+	}}}}
+	scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, starter, now, 3, time.Second, time.Second)
+	if err := scheduler.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := queue.entryByTicket(1)
+	if got.Status != LaunchStatusSuspended || got.Suspension == nil || got.Suspension.Reason != SuspensionDecision {
+		t.Errorf("recovered entry = %+v, want settlement from its own exited run", got)
+	}
+	retired := starter.retirements()
+	if len(retired) != 1 || retired[0] != (launchRetirement{run: runDir, pid: 4242}) {
+		t.Errorf("retirements = %+v, want exact run %s pid 4242", retired, runDir)
+	}
+	if runs := starter.State(); len(runs) != 0 {
+		t.Errorf("managed runs after settlement = %+v, want the exited run retired", runs)
 	}
 }

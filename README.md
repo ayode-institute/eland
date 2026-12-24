@@ -324,18 +324,25 @@ remains authoritative and the queue is advisory: a client outside Eland can take
 a resource after the check, and Hartebeest's lease-pending retry is the backstop.
 
 An explicit new attempt admitted under a new request key supersedes the issue's
-unfinished tickets. A Hartebeest process that belonged to the superseded attempt
-shares the run directory but started before the new ticket was requested, so it
-is neither adopted as that ticket's run nor read as its result: the scheduler
-launches the new attempt. A recovered ticket still adopts or settles against its
-own run; an adopted run carries no start time, and a missing fact never excludes
-it.
+unfinished tickets. The scheduler recognizes the current attempt by the later
+of the ticket's request time and its latest claim or requeue time. A Hartebeest
+process that started before that boundary is neither adopted as the ticket's
+run nor read as its result. Claiming refreshes the boundary, as do a decision
+resume, a lease re-acquire, a dependency wake and a start-failure retry, so a
+previous exit cannot settle the requeued ticket. A recovered ticket still
+adopts or settles against its own run; an adopted run carries no start time,
+and an old row without `lastAttemptAt` keeps its request-time boundary.
 
 An authorised decision is carried by `decision_file` (absolute) on a resume. An
 `enqueue_run` request naming it (or a queued `start_instance`) resumes the
 suspended ticket in place, and the scheduler passes it to `hartebeest resume
 --decision-file`; a direct `start_instance` for a run passes it straight through.
-The queue row keeps the decision reference so a restart does not lose it.
+The caller need not repeat the original `operation` suffix: after exact-key
+matching, a decision request without an explicit new attempt resumes the newest
+suspended ticket of the same kind and path, restricted to the same issue when
+both name one. The row keeps its original idempotency key and decision reference
+so a restart loses neither. As with exact-key resume, this selection can resume
+a dependency or lease suspension as well as a decision suspension.
 
 A question suspension is answered through `answer_queue_entry`, not by hand. The
 tool reads the versioned `escalation.json` at the suspension's `decisionRef`,
@@ -495,7 +502,7 @@ and storage root.
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `list_state` | none | Full monitor state: daemon configuration including storage root, last scan, every Klipspringer `_live` instance with its state dir/source, and every Hartebeest run Eland started or adopted (`adopted: true`); includes the launch-queue status when `--launch-queue` is enabled |
+| `list_state` | none | Full monitor state: daemon configuration including storage root, last scan, every Klipspringer `_live` instance with its state dir/source, and every Hartebeest run Eland started or adopted (`adopted: true`); a managed exited run is retired only once a ticket settles from it, so a resumed ticket's stale exit remains until its next successful start replaces it; includes the launch-queue status when `--launch-queue` is enabled |
 | `list_instances` | none | Lightweight running Klipspringer list: `liveKey`, issue, step, instance, agent, `targetPid`/`supervisorPid`, verdict, leaf, `readyFile`, `stateDir`/`stateSource` |
 | `start_instance` | `run` or `route`; optional `log_path`, `queue`, `issue`, `priority`, `requiredResources`, `operation`, `dependsOn`, `wakeWhen`, `decision_file`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Starts one **Hartebeest** run (or resumes it with `decision_file`), or enqueues it when `queue` is true |
 | `list_queue` | none | Every ticket with `status` (`queued`, `running`, `suspended`, `terminal`), machine `state` and `stateKind`, nested `suspension` or `terminal`, issue, required resources, blockers, position and attempts; unfinished entries come first and terminal rows stay visible |
@@ -535,7 +542,9 @@ until the stop timeout plus five seconds.
 `stop_runs` does the same for managed Hartebeest processes: it verifies the pid
 is a Hartebeest `run`/`resume`/`plan`, sends SIGINT, waits, and optionally
 SIGKILLs. Hartebeest handles SIGINT and SIGTERM as a normal stop, releases its
-lease and journals `lease-release` before exiting.
+lease and journals `lease-release` before exiting. An exited run still answers
+`not-running` before retirement; after settlement retires it, naming that run
+reports the existing `no managed Hartebeest run` error.
 
 Both stop paths check the consequence against the writer's `state/lease.json`
 and Kudu when the run held a lease. A process that stopped with the lease still
