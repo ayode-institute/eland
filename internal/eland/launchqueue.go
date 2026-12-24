@@ -423,6 +423,7 @@ func OpenLaunchQueue(registryRoot, storageRoot string, now func() time.Time, log
 		if err := validateLaunchEntry(entry); err != nil {
 			return nil, fmt.Errorf("launch queue %s line %d: %w", queue.path, index+1, err)
 		}
+		entry.RequiredResources = normalizeResources(entry.RequiredResources)
 		queue.entries[entry.Ticket] = entry
 		if entry.Ticket >= queue.nextTicket {
 			queue.nextTicket = entry.Ticket + 1
@@ -1835,7 +1836,7 @@ func normalizeResources(resources []string) []string {
 	out := make([]string, 0, len(resources))
 	for _, resource := range resources {
 		resource = strings.TrimSpace(resource)
-		if resource == "" || seen[resource] || resource == "merge:development" {
+		if resource == "" || seen[resource] || resource == "merge:development" || strings.HasSuffix(resource, "/merge:development") {
 			continue
 		}
 		seen[resource] = true
@@ -1949,9 +1950,9 @@ func deriveLaunchResources(kind, path, issue, storageRoot string) ([]string, err
 				keys = append(keys, span.Leases...)
 			}
 		}
-		if len(keys) > 0 {
-			return normalizeResources(keys), nil
-		}
+		// A route whose entry opens no span requires no admission lease. Do not
+		// reserve future spans: Hartebeest acquires each span when the walk opens it.
+		return normalizeResources(keys), nil
 	}
 	var keys []string
 	for _, span := range document.NodeLeases {
