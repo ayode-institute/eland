@@ -531,6 +531,12 @@ func (q *LaunchQueue) projectLocked() {
 		if leaf == "" {
 			continue
 		}
+		// The launcher creates the leaf when a route starts. A ticket admitted
+		// before then, such as an authoring ticket suspended on a dependency,
+		// has nowhere to project; skip it silently and write once the leaf exists.
+		if _, err := os.Stat(leaf); os.IsNotExist(err) {
+			continue
+		}
 		if err := q.attempts.AppendAttempt(leaf, row); err != nil {
 			q.logger.Printf("eland: append current attempt for %s: %v", issue, err)
 			continue

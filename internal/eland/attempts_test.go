@@ -220,6 +220,44 @@ func TestCurrentAttemptProjectionRetriesAfterAWriteFailure(t *testing.T) {
 	}
 }
 
+// TestCurrentAttemptProjectionSkipsAMissingLeaf proves a ticket whose issue
+// leaf does not exist yet neither attempts a projection nor fails admission;
+// once the launcher creates the leaf, the next pass projects the attempt.
+func TestCurrentAttemptProjectionSkipsAMissingLeaf(t *testing.T) {
+	storage := t.TempDir()
+	clock, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	attempts := newRecordingAttempts()
+	setAttemptsForTest(queue, attempts)
+	issue := "owner/project#1"
+	leaf := derivedRegistryLeaf(storage, issue)
+
+	cwd, prompt, config, machine, stateRoot := authorFixture(t)
+	entry := authorEntry(t, queue, cwd, prompt, config, machine, stateRoot, issue)
+	if got := attempts.count(leaf); got != 0 {
+		t.Fatalf("rows for a missing leaf = %d, want 0", got)
+	}
+	if got := queue.entries[entry.Ticket].Status; got != LaunchStatusQueued {
+		t.Fatalf("queue status after a skipped projection = %s, want queued", got)
+	}
+
+	attemptLeaf(t, storage, issue)
+	queue.SetScan(*clock, nil)
+	row, ok := attempts.newest(leaf)
+	if !ok {
+		t.Fatal("the projection was not written after the leaf was created")
+	}
+	if row.Ticket != entry.Ticket || row.Status != LaunchStatusQueued {
+		t.Fatalf("projected row = %+v, want ticket %d queued", row, entry.Ticket)
+	}
+
+	queue.MarkStarted(entry.Ticket, HartebeestResult{PID: 4242, Run: cwd}, *clock)
+	row, _ = attempts.newest(leaf)
+	if row.Ticket != entry.Ticket || row.Status != LaunchStatusRunning {
+		t.Fatalf("started row = %+v, want ticket %d running", row, entry.Ticket)
+	}
+}
+
 // TestCurrentAttemptProjectionIsRepairedOnRecovery proves a restart writes the
 // recovered attempt even though the queue was recovered, not mutated.
 func TestCurrentAttemptProjectionIsRepairedOnRecovery(t *testing.T) {
