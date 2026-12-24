@@ -676,3 +676,27 @@ func TestRecoveredRunningTicketStillSettlesFromExitedRun(t *testing.T) {
 		t.Errorf("managed runs after settlement = %+v, want the exited run retired", runs)
 	}
 }
+
+func TestRouteAdmissionDoesNotReserveFutureSpansOrMerge(t *testing.T) {
+	dir := t.TempDir()
+	route := writeLaunchRoute(t, filepath.Join(dir, "route.json"), "triaged", []string{"delivered"}, []map[string]any{
+		{"atNode": "feature-reviewing", "leases": []string{"stack:development/api/blue"}},
+		{"atNode": "api-checking", "leases": []string{"partition:development/blue", "partition:development/green"}},
+		{"atNode": "merging", "leases": []string{"ayode-institute/repo/merge:development"}},
+	})
+	resources, err := deriveLaunchResources(LaunchKindRoute, route, "owner/project#1", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resources) != 0 {
+		t.Fatalf("future spans reserved at admission: %v", resources)
+	}
+	merged := normalizeResources([]string{
+		"ayode-institute/repo/merge:development",
+		"merge:development",
+		"build:global",
+	})
+	if strings.Join(merged, ",") != "build:global" {
+		t.Fatalf("merge lease reserved: %v", merged)
+	}
+}
