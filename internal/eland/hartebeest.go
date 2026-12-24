@@ -544,6 +544,21 @@ func (c *HartebeestController) State() []HartebeestRun {
 	return runs
 }
 
+// RetireExited forgets the exact exited managed run after its ticket settles.
+// A live entry or a replacement process at the same run directory is retained.
+func (c *HartebeestController) RetireExited(run string, pid int) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for key, managed := range c.runs {
+		if managed.run != run || managed.pid != pid || managed.running() {
+			continue
+		}
+		delete(c.runs, key)
+		return true
+	}
+	return false
+}
+
 func (c *HartebeestController) summary(managed *managedHartebeest) HartebeestRun {
 	status := "running"
 	exitError := ""

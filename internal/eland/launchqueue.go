@@ -283,7 +283,7 @@ type LaunchEntry struct {
 	UpdatedAt     string            `json:"updatedAt,omitempty"`
 	StartedAt     string            `json:"startedAt,omitempty"`
 	Attempts      int               `json:"attempts"`
-	LastAttemptAt string            `json:"lastAttemptAt,omitempty"`
+	LastAttemptAt string            `json:"lastAttemptAt,omitempty"` // Current attempt boundary, set at claim and refreshed at every requeue.
 	NextAttemptAt string            `json:"nextAttemptAt,omitempty"`
 	LastError     string            `json:"lastError,omitempty"`
 	Blockers      []string          `json:"blockers"`
@@ -781,6 +781,11 @@ func (q *LaunchQueue) Enqueue(request LaunchRequest) (LaunchEntry, bool, error) 
 		}
 		return existing, false, nil
 	}
+	if decisionFile != "" && !explicit {
+		if existing, ok := q.newestSuspendedForTargetLocked(kind, path, issue); ok {
+			return q.resumeSuspendedLocked(existing, decisionFile)
+		}
+	}
 	if issue != "" && !explicit {
 		if existing, ok := q.oldestUnfinishedForIssueLocked(issue); ok {
 			return existing, false, nil
@@ -852,6 +857,7 @@ func (q *LaunchQueue) resumeSuspendedLocked(entry LaunchEntry, decisionFile stri
 	entry.Blockers = []string{}
 	entry.LastError = ""
 	entry.NextAttemptAt = ""
+	entry.LastAttemptAt = now
 	entry.UpdatedAt = now
 	if err := q.appendLocked(&entry); err != nil {
 		return LaunchEntry{}, false, err
@@ -1216,6 +1222,7 @@ func (q *LaunchQueue) MarkStartFailed(ticket uint64, reason string, at time.Time
 		}
 	}
 	entry.NextAttemptAt = at.Add(delay).UTC().Format(time.RFC3339Nano)
+	entry.LastAttemptAt = at.UTC().Format(time.RFC3339Nano)
 	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
 	if err := q.appendLocked(&entry); err != nil {
 		q.logger.Printf("eland: launch queue append: %v", err)
@@ -1257,6 +1264,7 @@ func (q *LaunchQueue) ResumeLeaseWaits(held map[string]bool) []uint64 {
 		entry.Suspension = nil
 		entry.Action = "lease-acquired"
 		entry.Blockers = []string{}
+		entry.LastAttemptAt = now
 		entry.UpdatedAt = now
 		if err := q.appendLocked(&entry); err != nil {
 			q.logger.Printf("eland: launch queue append: %v", err)
@@ -1708,6 +1716,28 @@ func (q *LaunchQueue) terminalTicketLocked(issue string) (LaunchEntry, bool) {
 		return best, true
 	}
 	return settled, settledFound
+}
+
+// newestSuspendedForTargetLocked returns the newest suspended ticket for a
+// decision resume whose idempotency key omitted the original operation suffix.
+// Issues restrict the match when both the request and ticket name one.
+func (q *LaunchQueue) newestSuspendedForTargetLocked(kind, path, issue string) (LaunchEntry, bool) {
+	issue = strings.TrimSpace(issue)
+	var best LaunchEntry
+	found := false
+	for _, entry := range q.entries {
+		if entry.Status != LaunchStatusSuspended || terminalLaunchStatus(entry.Status) ||
+			entry.Kind != kind || entry.Path != path {
+			continue
+		}
+		if issue != "" && entry.Issue != "" && entry.Issue != issue {
+			continue
+		}
+		if !found || entry.Ticket > best.Ticket {
+			best, found = entry, true
+		}
+	}
+	return best, found
 }
 
 // oldestUnfinishedForIssueLocked returns the issue's oldest unfinished ticket,
@@ -2195,6 +2225,12 @@ type RouteStarter interface {
 	Start(context.Context, HartebeestStart) (HartebeestResult, error)
 }
 
+// ExitedRunRetirer is implemented by starters that can forget an exited managed
+// run after its queue ticket settles. Test starters may omit it.
+type ExitedRunRetirer interface {
+	RetireExited(run string, pid int) bool
+}
+
 // LaunchScheduler drives the queue: it reconciles running entries, refreshes
 // blockers from Kudu, and starts the oldest eligible entry.
 type LaunchScheduler struct {
@@ -2297,8 +2333,9 @@ func (s *LaunchScheduler) Reconcile(ctx context.Context) error {
 				}
 				continue
 			}
-			if run, ok := exited[runDir]; ok && settlesTicket(run, entry) {
+			if run, ok := exited[runDir]; ok && settlesTicket(run, entry) && entry.Action != "resume" {
 				s.settleExited(entry, now)
+				s.retireExitedRun(run.Run, run.PID)
 				continue
 			}
 		}
@@ -2308,6 +2345,11 @@ func (s *LaunchScheduler) Reconcile(ctx context.Context) error {
 				continue
 			}
 			s.settleExited(entry, now)
+			runDir := entry.RunDir
+			if runDir == "" {
+				runDir = launchRunDir(entry.Kind, entry.Path)
+			}
+			s.retireExitedRun(runDir, entry.PID)
 			continue
 		}
 		if entry.Status == LaunchStatusRunning && entry.PID == 0 {
@@ -2549,6 +2591,7 @@ func (q *LaunchQueue) EvaluateDependencies(resolve DependencyState) []uint64 {
 			entry.Suspension = nil
 			entry.Action = "dependency-satisfied"
 			entry.LastError = ""
+			entry.LastAttemptAt = q.now().UTC().Format(time.RFC3339Nano)
 		} else {
 			q.markSuspendedLocked(&entry, 0, entry.State, entry.StateKind, LaunchSuspension{
 				Reason:   SuspensionDecision,
@@ -2614,6 +2657,12 @@ func workflowOutcome(snapshot workflowSnapshot) string {
 	return snapshot.Terminal.Outcome
 }
 
+func (s *LaunchScheduler) retireExitedRun(run string, pid int) {
+	if retirer, ok := s.starter.(ExitedRunRetirer); ok {
+		retirer.RetireExited(run, pid)
+	}
+}
+
 // managedRuns indexes the controller's runs by run directory. A starter that
 // cannot enumerate its runs (a test fake) yields empty maps and leaves the
 // existing queue behaviour unchanged.
@@ -2637,22 +2686,25 @@ func (s *LaunchScheduler) managedRuns() (running, exited map[string]HartebeestRu
 	return running, exited
 }
 
-// settlesTicket reports whether an exited Hartebeest run may settle this queue
-// entry. A superseded attempt keeps the same run directory, so the ticket's
-// request time is the boundary: a run that started before this ticket was
-// requested belongs to the attempt it replaced and must not be read as this
-// ticket's result. An adopted run carries no start time; a missing fact never
-// excludes the run, so the recovery path is unchanged.
+// settlesTicket reports whether a Hartebeest run belongs to this queue entry's
+// current attempt. The running adoption and exited settlement branches both use
+// this boundary. A run that started before the later of the ticket's request
+// and its latest claim or requeue belongs to an earlier attempt. An adopted run
+// or an old row may omit a timestamp; a missing or unparseable required fact
+// never excludes the run, so the recovery path is unchanged.
 func settlesTicket(run HartebeestRun, entry LaunchEntry) bool {
 	started, ok := parseInstant(run.StartedAt)
 	if !ok {
 		return true
 	}
-	requested, ok := parseInstant(entry.RequestedAt)
+	boundary, ok := parseInstant(entry.RequestedAt)
 	if !ok {
 		return true
 	}
-	return !started.Before(requested)
+	if lastAttempt, ok := parseInstant(entry.LastAttemptAt); ok && lastAttempt.After(boundary) {
+		boundary = lastAttempt
+	}
+	return !started.Before(boundary)
 }
 
 // settleAuthorExited closes an authoring ticket from the plan log. Acceptance
