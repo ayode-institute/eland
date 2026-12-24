@@ -143,7 +143,7 @@ func run() int {
 	if leaseRoot == "" {
 		leaseRoot = filepath.Join(*root, "fleet")
 	}
-	leaseInspector := eland.KuduLeases{Root: leaseRoot}
+	leaseInspector := eland.KuduLeases{Root: leaseRoot, HistoryDir: eland.KuduHistoryDir(leaseRoot)}
 	controller := eland.NewController(monitor, eland.SassabyRegistry{}, host, cfg.Run, *stopTimeout, log.Default())
 	controller.SetLeaseInspector(leaseInspector)
 	controller.SetStepStopper(eland.HartebeestStopper{Binary: *hartebeest, Timeout: *stopTimeout})

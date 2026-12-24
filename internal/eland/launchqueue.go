@@ -2116,14 +2116,25 @@ type LeaseInspector interface {
 }
 
 // KuduLeases reads the live lease document from a mounted Kudu store.
-type KuduLeases struct{ Root string }
+type KuduLeases struct {
+	Root       string
+	HistoryDir string
+}
+
+func (k KuduLeases) clientOptions() kudu.Options {
+	historyDir := strings.TrimSpace(k.HistoryDir)
+	if historyDir == "" {
+		historyDir = KuduHistoryDir(k.Root)
+	}
+	return kudu.Options{Service: "eland", HistoryDir: historyDir}
+}
 
 // Held returns every resource currently held by a valid lease.
 func (k KuduLeases) Held(ctx context.Context) (map[string]bool, error) {
 	if strings.TrimSpace(k.Root) == "" {
 		return nil, fmt.Errorf("lease store root is not configured")
 	}
-	client, err := kudu.OpenSassaby(k.Root, kudu.Options{Service: "eland"})
+	client, err := kudu.OpenSassaby(k.Root, k.clientOptions())
 	if err != nil {
 		return nil, err
 	}
@@ -2153,7 +2164,7 @@ func (k KuduLeases) Lease(ctx context.Context, leaseID string) (*LeaseStatus, er
 	if strings.TrimSpace(k.Root) == "" {
 		return nil, fmt.Errorf("lease store root is not configured")
 	}
-	client, err := kudu.OpenSassaby(k.Root, kudu.Options{Service: "eland"})
+	client, err := kudu.OpenSassaby(k.Root, k.clientOptions())
 	if err != nil {
 		return nil, err
 	}
