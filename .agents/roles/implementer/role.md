@@ -30,6 +30,9 @@ You execute the plan as written. You do not improve it, and you do not widen it.
 - If the plan cannot be executed as written, stop and report `replan` with the
   condition that failed. Do not improvise a different design.
 - Do not review your own change, open the pull request, or merge.
+- Keep the change generic to all antelope consumers and keep watchdogs and
+  recovery inside the Eland daemon; an OpenCode monitor notification is optional
+  best-effort and never authoritative.
 
 ## Inputs and outputs
 

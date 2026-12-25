@@ -16,6 +16,23 @@ recoverable admission queue for issue authoring and route launches. An authoring
 ticket starts Hartebeest's route author; the accepted route continues as a route
 ticket under the same issue.
 
+## Antelope boundary and daemon-owned supervision
+
+- **Stay generic.** Eland is an antelope component shared by every consumer.
+  Never hardcode a consumer's repository name, path, issue reference, machine
+  state, evidence artifact or policy in code, tests, fixtures or documentation.
+  Project context arrives through configuration, queue requests and registry
+  rows; tests use synthetic fixtures.
+- **Watchdogs belong to the daemon.** Periodic checks, recovery, auto-resume,
+  suspension monitoring and alerting run in the Eland daemon process. They must
+  work headless and survive operator-client disconnects or daemon restarts; never
+  depend on an OpenCode client, session or automation to run a watchdog.
+- **The monitor client is an optional observer.** The daemon may post concise,
+  best-effort notifications to an operator OpenCode monitor client (for example
+  a client monitor named `Eland`) while it is running. A missing, stopped or
+  unreachable client must never block, delay or change recovery or durable state;
+  Eland's queue rows, logs, MCP status and `@interventions` stay authoritative.
+
 ## Evidence and refusal
 
 - The registry is the only source of a live claim. Never infer liveness from a

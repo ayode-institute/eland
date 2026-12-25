@@ -516,7 +516,7 @@ func mcpTools() []mcpTool {
 		},
 		{
 			Name:        "list_queue",
-			Description: "List the recoverable launch queue. Every ticket carries a status (queued, running, suspended or terminal), the machine state and stateKind (work, holding or terminal), and a nested suspension (reason, since, question, finding, decisionRef, optional lease/dependency) or terminal (outcome, delivered, authorizedBy, reason, decidedAt). A suspended ticket is active and resumable; only status=terminal ends a ticket, never a state name.",
+			Description: "List the recoverable launch queue. Every ticket carries a status (queued, running, suspended or terminal), the machine state and stateKind (work, holding or terminal), and a nested suspension (reason, since, question, finding, decisionRef, optional lease/dependency) or terminal (outcome, delivered, authorizedBy, reason, decidedAt). Automatic recovery rows carry autoResumeAttempts and autoResumeAnchor; actions auto-resume and auto-resume-exhausted record the daemon watchdog's bounded recovery of transient infrastructure stops. A suspended ticket is active and resumable; only status=terminal ends a ticket, never a state name.",
 			InputSchema: emptySchema(),
 		},
 		{
