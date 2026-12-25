@@ -192,9 +192,32 @@ A suspension is a nested object, never a state:
 The reasons are `question`, `decision`, `failure`, `lease`, `dependency` and
 `completion`. A lease suspension carries `lease.pending`, `lease.heldBy`,
 `lease.expiresAt` and `lease.retryCount`; a dependency suspension carries
-`dependency.dependsOn` and `dependency.wakeWhen`. A `question`, `decision`,
-`failure` or `completion` suspension waits for an authorised decision; a `lease`
-or `dependency` suspension is resumed by the queue when the condition clears.
+`dependency.dependsOn` and `dependency.wakeWhen`. A `question`, `decision` or
+`completion` suspension waits for an authorised decision; a `failure` suspension
+waits for an operator unless its Hartebeest stop is a transient infrastructure
+failure, which the daemon watchdog may auto-resume; a `lease` or `dependency`
+suspension is resumed by the queue when the condition clears.
+
+### Daemon-owned transient recovery
+
+The launch scheduler runs the recovery watchdog inside the Eland daemon, on its
+normal launch interval; it does not depend on an operator client or session. For
+a suspended run/route ticket with `reason: failure`, the watchdog reads the newest
+significant Hartebeest journal row for the run. When the stop classification is
+`infrastructure` and the ticket has a bounded auto-resume budget for that
+`state/step` anchor, the watchdog requeues the same ticket in place as a resume
+(no decision file) and records `action: auto-resume`, `autoResumeAttempts` and
+`autoResumeAnchor`. A work-classified stop, missing journal, authoring ticket,
+or an ordinary operator decision is never auto-resumed.
+
+The default budget is three automatic resumes per state/step with backoff base
+`--auto-resume-backoff` (default 15 s), multiplied by four per attempt (15 s,
+60 s, 240 s). When the budget is spent the ticket stays suspended and one
+`action: auto-resume-exhausted` row records the exhaustion; a manual resume
+starts a fresh budget. The queue rows and MCP status are authoritative. An
+operator monitor may observe them, and the daemon may send best-effort
+notifications to an optional monitor client when it is running, but no client
+availability is required for recovery or durable state.
 
 A terminal is a nested object too:
 
@@ -477,7 +500,7 @@ fallback and no record segments.
   `unobservable`, `start-issued`, `start-failed`, `stop-issued`,
   `stop-succeeded`, `stop-failed`, `adopted`, `lease-released`, `lease-held`,
   `lease-release-timeout`, `lease-release-bypassed`,
-  `lease-release-unverified`.
+  `lease-release-unverified`, `auto-resume-issued`, `auto-resume-exhausted`.
 - `outcome` is `issued` or `refused` for wake actions.
 - `source` names the evidence family (`@liveness+@supervision`); `list_state`
   separately reports whether the current read came from `local` files, `legacy`
@@ -588,6 +611,8 @@ without starting a duplicate writer. `list_state` marks an adopted run with
 | `--launch-interval` | `10s` | how often the queue checks Kudu and starts an eligible entry |
 | `--launch-max-attempts` | `5` | attempts before a queued launch is suspended with `reason: failure` |
 | `--launch-retry-backoff` | `30s` | base backoff after a refused queued launch |
+| `--auto-resume-attempts` | `3` | maximum automatic resumes of a transient infrastructure stop at one state/step; `0` disables the watchdog |
+| `--auto-resume-backoff` | `15s` | base backoff before an automatic resume; each attempt multiplies it by 4 |
 | `--lease-store-root` | `<sassaby-root>/fleet` | mounted Kudu lease store used by admission and stop verification |
 | `--once` | `false` | scan once and exit; does not serve MCP |
 

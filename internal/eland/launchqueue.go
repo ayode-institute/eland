@@ -294,6 +294,13 @@ type LaunchEntry struct {
 	// Such a ticket may start even while the issue leaf still records a
 	// terminal status.
 	Reopened bool `json:"reopened,omitempty"`
+	// AutoResumeAttempts counts automatic resumes the daemon watchdog has
+	// issued for transient infrastructure stops at AutoResumeAnchor. It is
+	// separate from launch Attempts, which counts process starts.
+	AutoResumeAttempts int `json:"autoResumeAttempts,omitempty"`
+	// AutoResumeAnchor identifies the stopped state/step the attempts belong
+	// to, so a fresh stop at a later step gets its own bounded budget.
+	AutoResumeAnchor string `json:"autoResumeAnchor,omitempty"`
 }
 
 // LaunchRequest asks to put one run or route in the queue.
@@ -367,6 +374,9 @@ type LaunchQueue struct {
 	// projected is the newest projection this process wrote per issue. A
 	// transition that does not change the current attempt appends no row.
 	projected map[string]AttemptRecord
+	// interventions is the issue-leaf action log. It is nil on a plain directory
+	// and for callers that have not attached a writer.
+	interventions Registry
 }
 
 // OpenLaunchQueue reads and replays _index/@pendingLeases. A malformed or
@@ -398,6 +408,9 @@ func OpenLaunchQueue(registryRoot, storageRoot string, now func() time.Time, log
 		return nil, fmt.Errorf("launch queue mount: %w", err)
 	}
 	queue.plain = mount == ""
+	if !queue.plain {
+		queue.interventions = SassabyRegistry{}
+	}
 	body, err := os.ReadFile(queue.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -466,6 +479,9 @@ func validateLaunchEntry(entry LaunchEntry) error {
 	}
 	if entry.StateKind != "" && !validStateKind(entry.StateKind) {
 		return fmt.Errorf("ticket %d stateKind %q is not work, holding or terminal", entry.Ticket, entry.StateKind)
+	}
+	if entry.AutoResumeAttempts < 0 {
+		return fmt.Errorf("ticket %d auto-resume attempts must not be negative", entry.Ticket)
 	}
 	return nil
 }
@@ -589,6 +605,15 @@ func (q *LaunchQueue) projectionLeaf(issue string) string {
 // SetTransfer enables terminal-ticket transfer through the Sassaby control
 // socket. An empty socket or storage root leaves the feature disabled; the
 // queue still appends and recovers, but terminal rows stay in the live table.
+// SetInterventions attaches the issue-leaf @interventions writer. Tests can
+// substitute a recorder; production keeps the Sassaby append writer opened with
+// the mounted queue.
+func (q *LaunchQueue) SetInterventions(writer Registry) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.interventions = writer
+}
+
 func (q *LaunchQueue) SetTransfer(socket, binary string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -865,6 +890,8 @@ func (q *LaunchQueue) resumeSuspendedLocked(entry LaunchEntry, decisionFile stri
 	entry.LastError = ""
 	entry.NextAttemptAt = ""
 	entry.LastAttemptAt = now
+	entry.AutoResumeAttempts = 0
+	entry.AutoResumeAnchor = ""
 	entry.UpdatedAt = now
 	if err := q.appendLocked(&entry); err != nil {
 		return LaunchEntry{}, false, err
@@ -2251,6 +2278,24 @@ type LaunchScheduler struct {
 	now          func() time.Time
 	processAlive func(int) bool
 	logger       *log.Logger
+	// autoResumeAttempts bounds the daemon watchdog's automatic resumes of a
+	// transient infrastructure stop at one state/step; zero disables it.
+	autoResumeAttempts int
+	autoResumeBackoff  time.Duration
+}
+
+// SetAutoResumePolicy sets the daemon watchdog's bounded recovery policy for
+// transient infrastructure stops. A zero attempt budget disables automatic
+// resumes; a non-positive backoff uses the default base.
+func (s *LaunchScheduler) SetAutoResumePolicy(maxAttempts int, backoff time.Duration) {
+	if maxAttempts < 0 {
+		maxAttempts = 0
+	}
+	if backoff <= 0 {
+		backoff = 15 * time.Second
+	}
+	s.autoResumeAttempts = maxAttempts
+	s.autoResumeBackoff = backoff
 }
 
 // NewLaunchScheduler validates and builds a scheduler. The process check is a
@@ -2281,6 +2326,7 @@ func NewLaunchScheduler(queue *LaunchQueue, leases LeaseAvailability, starter Ro
 		queue: queue, leases: leases, starter: starter, interval: interval,
 		maxAttempts: maxAttempts, retryBackoff: retryBackoff, startGrace: startGrace,
 		now: now, logger: logger, processAlive: hartebeestProcess,
+		autoResumeAttempts: 3, autoResumeBackoff: 15 * time.Second,
 	}, nil
 }
 
@@ -2364,6 +2410,12 @@ func (s *LaunchScheduler) Reconcile(ctx context.Context) error {
 				s.queue.MarkStartFailed(entry.Ticket, "start never produced a Hartebeest pid", now, s.retryBackoff, s.maxAttempts)
 			}
 		}
+	}
+	// The daemon watchdog recovers transient infrastructure stops without an
+	// operator session: the queue job stays the same and resumes with bounded
+	// backoff. A work failure, missing journal or exhausted budget is untouched.
+	if s.autoResumeAttempts > 0 {
+		s.queue.AutoResumeInfrastructure(now, s.autoResumeAttempts, s.autoResumeBackoff)
 	}
 	// A terminal transition discovered above is a dependency transition too:
 	// evaluate once more in the same pass so a parked entry does not wait for

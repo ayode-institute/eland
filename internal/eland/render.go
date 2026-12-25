@@ -322,6 +322,12 @@ func renderLaunchEntry(entry LaunchEntry) string {
 	if entry.Attempts > 0 {
 		fmt.Fprintf(&out, "\nattempts: %d", entry.Attempts)
 	}
+	if entry.AutoResumeAttempts > 0 {
+		fmt.Fprintf(&out, "\nauto-resume attempts: %d", entry.AutoResumeAttempts)
+	}
+	if entry.Action == autoResumeExhaustedAction {
+		fmt.Fprintf(&out, "\nauto-resume: exhausted")
+	}
 	if entry.LastError != "" {
 		fmt.Fprintf(&out, "\nlast error: %s", entry.LastError)
 	}

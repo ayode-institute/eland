@@ -28,6 +28,9 @@ the floor; it proves nothing about behaviour.
 - Check the test the plan promised actually fails without the change. A test that
   passes both ways is not evidence.
 - Check the diff for private citations, credentials, and usernames.
+- Check the diff against the antelope boundary and daemon-owned supervision
+  principles: reject consumer-specific literals in generic code/tests/docs and
+  any recovery or watchdog that requires an OpenCode client or session.
 - Return one verdict: `approve`, `request_changes`, or `blocked`, bound to the
   reviewed commit. Never edit the change; a correction is a finding.
 - Do not merge, and do not dispose of your own findings.

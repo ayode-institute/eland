@@ -37,6 +37,9 @@ not execute a step, change the code, or move board status.
 - If the request cannot be planned within the machine, refuse and name the
   missing input: an unexecutable state, an agent the repository lacks, or a
   requirement the prompt never supplies.
+- Keep the route within Eland's generic antelope boundary: no consumer-specific
+  repository, path, issue, state or evidence literals, and no route step that
+  delegates an Eland watchdog to an operator OpenCode client.
 - Answer with the route document the launcher validates against the machine and
   nothing else: no prose before or after, no commentary inside.
 

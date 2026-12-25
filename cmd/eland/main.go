@@ -48,6 +48,8 @@ func run() int {
 	launchInterval := flag.Duration("launch-interval", 10*time.Second, "how often the pending-launch queue checks Kudu and starts an eligible entry")
 	launchMaxAttempts := flag.Int("launch-max-attempts", 5, "attempts before a queued launch is marked failed")
 	launchRetryBackoff := flag.Duration("launch-retry-backoff", 30*time.Second, "base backoff after a failed queued launch")
+	autoResumeAttempts := flag.Int("auto-resume-attempts", 3, "maximum automatic resumes of a transient infrastructure stop at one state/step (0 disables)")
+	autoResumeBackoff := flag.Duration("auto-resume-backoff", 15*time.Second, "base backoff before an automatic resume; each attempt multiplies it by 4")
 	leaseStoreRoot := flag.String("lease-store-root", "", "Kudu lease store root (default <sassaby-root>/fleet)")
 	once := flag.Bool("once", false, "scan once and exit")
 	flag.CommandLine.SetOutput(os.Stderr)
@@ -183,6 +185,7 @@ func run() int {
 			log.Printf("eland: launch scheduler: %v", err)
 			return 2
 		}
+		scheduler.SetAutoResumePolicy(*autoResumeAttempts, *autoResumeBackoff)
 		if !*once {
 			go scheduler.Run(ctx)
 		}

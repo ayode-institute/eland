@@ -126,6 +126,11 @@ A change is done when all of the following hold:
    or a pull request: no issue number from another repository, no internal host,
    path, account, or ruling, and no credential.
 5. The commit that is merged is the commit that was reviewed.
+6. Eland stays generic to every antelope consumer: no consumer-specific
+   repository, path, issue, state or evidence literals in generic code, tests,
+   fixtures or docs. Watchdogs and recovery live in the Eland daemon; an OpenCode
+   monitor client receives only optional best-effort notifications and never
+   gates durable state or recovery.
 
 ## The review record
 

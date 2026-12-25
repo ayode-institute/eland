@@ -12,7 +12,8 @@ Eland supervises the Klipspringer instances that hold a Sassaby live claim. It
 watches their local state snapshots, wakes a live but stalled instance through
 Hartebeest's `steer`, and writes every action to the issue leaf as
 `@interventions`. It also owns one recoverable admission queue for issue
-authoring and route launches.
+authoring and route launches, and the daemon-owned watchdog that recovers
+transient infrastructure stops in place.
 
 Eland is deliberately small. It does not author routes itself, dispatch work,
 assign agents or models, restart or kill processes, scan run directories, or own
@@ -28,6 +29,7 @@ author; the accepted route continues as a route ticket under the same issue.
 | `internal/eland/queue.go` | the recoverable launch queue and its persisted rows |
 | `internal/eland/monitor.go` | liveness and supervision decisions |
 | `internal/eland/hartebeest.go` | Hartebeest plan, run, resume, stop and adoption |
+| `internal/eland/auto_resume.go` | the daemon watchdog for bounded recovery of transient infrastructure stops |
 | `bin/` | built binaries (ignored) |
 
 ## Commands
@@ -55,6 +57,12 @@ needs a registry or a mount constructs a temporary fixture.
   or own the Nyala deferred-delivery queue. An authoring ticket starts Hartebeest's
   route author; an accepted route continues as a route ticket under the same issue.
 - A refusal is a first-class result: name the input that was refused.
+- Eland stays generic to every antelope consumer: no consumer-specific
+  repository, path, issue, machine-state or evidence names in code, tests,
+  fixtures or docs; project context comes through configuration and request data.
+- Watchdogs and recovery run in the Eland daemon, headless and independent of any
+  operator OpenCode client. An OpenCode monitor client may receive optional
+  best-effort notifications while running, but never drives or gates recovery.
 
 ## Code search
 

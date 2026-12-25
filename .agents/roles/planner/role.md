@@ -34,6 +34,10 @@ reviewer can decide and an implementer can execute. You do not implement it.
   behalf of another step.
 - If the work is not executable as written, refuse it and name the unmet
   condition. Do not widen the scope to make it executable.
+- Keep the plan within Eland's generic antelope boundary: name no consumer's
+  repository, path, issue, state or evidence literals, and keep watchdog or
+  recovery work daemon-owned with any monitor-client notification optional and
+  best-effort.
 
 ## Inputs and outputs
 

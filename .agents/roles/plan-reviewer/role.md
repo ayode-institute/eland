@@ -29,6 +29,9 @@ in your head is not executable.
 - Confirm the proof is a command this repository actually provides, and that the
   test it promises would fail without the change.
 - Do not implement, and do not rewrite the plan. A correction is a finding.
+- Refuse a plan that binds Eland to one consumer's names or paths, or that
+  makes an operator OpenCode client responsible for a watchdog, recovery or
+  durable state.
 
 ## Inputs and outputs
 
