@@ -135,6 +135,31 @@ func readSupervision(leaf, instance string) (*SupervisionRow, bool) {
 	return nil, false
 }
 
+// readLatestControl selects the newest @control row for one instance. Eland
+// relies only on this Sassaby collection for current control state; the flat
+// audit file is not a status source.
+func readLatestControl(leaf, instance string) (*ControlRow, bool) {
+	lines := tailLines(filepath.Join(leaf, "@control"), recordWindow)
+	for index := len(lines) - 1; index >= 0; index-- {
+		line := lines[index]
+		var probe struct {
+			Instance string `json:"instance"`
+		}
+		if json.Unmarshal([]byte(line), &probe) != nil {
+			continue
+		}
+		if instance != "" && probe.Instance != "" && probe.Instance != instance {
+			continue
+		}
+		var row ControlRow
+		if json.Unmarshal([]byte(line), &row) != nil || row.State == "" {
+			continue
+		}
+		return &row, true
+	}
+	return nil, false
+}
+
 // readLatestIntervention finds the newest @interventions row for an instance so
 // a restarted Eland does not wake the same instance again inside its cooldown.
 func readLatestIntervention(leaf, instance string) (InterventionRow, bool) {

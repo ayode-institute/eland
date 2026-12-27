@@ -64,6 +64,8 @@ type instanceState struct {
 	targetHost      string
 	targetPID       int
 	targetSessionID string
+	controlState    string
+	controlPending  []string
 
 	lastVerdict Verdict
 	lastWake    time.Time
@@ -71,39 +73,39 @@ type instanceState struct {
 
 // InstanceState is one instance in a monitor snapshot.
 type InstanceState struct {
-	LiveKey        string                  `json:"liveKey,omitempty"`
-	Leaf           string                  `json:"leaf"`
-	Issue          string                  `json:"issue"`
-	Step           string                  `json:"step"`
-	Instance       string                  `json:"instance"`
-	Agent          string                  `json:"agent"`
-	ReadyFile      string                  `json:"readyFile,omitempty"`
-	TargetRun      string                  `json:"targetRun,omitempty"`
-	TargetHost     string                  `json:"targetHost,omitempty"`
-	TargetPID      int                     `json:"targetPid,omitempty"`
-	SupervisorPID  int                     `json:"supervisorPid,omitempty"`
-	State          string                  `json:"state,omitempty"`
-	SessionID      string                  `json:"sessionId,omitempty"`
-	Model          *ModelRef               `json:"model,omitempty"`
-	Verdict        string                  `json:"verdict"`
-	IdleMs         int64                   `json:"idleMs"`
-	LastProgress   string                  `json:"lastProgressAt,omitempty"`
-	LivenessTS     string                  `json:"livenessTs,omitempty"`
-	Supervision    string                  `json:"supervisionTs,omitempty"`
-	StateDir       string                  `json:"stateDir,omitempty"`
-	StateSource    string                  `json:"stateSource,omitempty"`
-	LastAction     string                  `json:"lastAction,omitempty"`
-	LastActionAt   string                  `json:"lastActionAt,omitempty"`
-	LastOutcome    string                  `json:"lastOutcome,omitempty"`
-	LastMessage    string                  `json:"lastMessage,omitempty"`
-	CooldownMs     int64                   `json:"cooldownRemainingMs"`
-	Paused         bool                    `json:"paused,omitempty"`
-	PauseState     string                  `json:"pauseState,omitempty"`
-	PausePendingOn []string                `json:"pausePendingOn,omitempty"`
-	RouteState     string                  `json:"routeState,omitempty"`
-	RouteOutcome   string                  `json:"routeOutcome,omitempty"`
-	Status         *ReportedInstanceStatus `json:"status,omitempty"`
-	StatusError    string                  `json:"statusError,omitempty"`
+	LiveKey          string                  `json:"liveKey,omitempty"`
+	Leaf             string                  `json:"leaf"`
+	Issue            string                  `json:"issue"`
+	Step             string                  `json:"step"`
+	Instance         string                  `json:"instance"`
+	Agent            string                  `json:"agent"`
+	ReadyFile        string                  `json:"readyFile,omitempty"`
+	TargetRun        string                  `json:"targetRun,omitempty"`
+	TargetHost       string                  `json:"targetHost,omitempty"`
+	TargetPID        int                     `json:"targetPid,omitempty"`
+	SupervisorPID    int                     `json:"supervisorPid,omitempty"`
+	State            string                  `json:"state,omitempty"`
+	SessionID        string                  `json:"sessionId,omitempty"`
+	Model            *ModelRef               `json:"model,omitempty"`
+	Verdict          string                  `json:"verdict"`
+	IdleMs           int64                   `json:"idleMs"`
+	LastProgress     string                  `json:"lastProgressAt,omitempty"`
+	LivenessTS       string                  `json:"livenessTs,omitempty"`
+	Supervision      string                  `json:"supervisionTs,omitempty"`
+	StateDir         string                  `json:"stateDir,omitempty"`
+	StateSource      string                  `json:"stateSource,omitempty"`
+	LastAction       string                  `json:"lastAction,omitempty"`
+	LastActionAt     string                  `json:"lastActionAt,omitempty"`
+	LastOutcome      string                  `json:"lastOutcome,omitempty"`
+	LastMessage      string                  `json:"lastMessage,omitempty"`
+	CooldownMs       int64                   `json:"cooldownRemainingMs"`
+	Paused           bool                    `json:"paused,omitempty"`
+	ControlState     string                  `json:"controlState,omitempty"`
+	ControlPendingOn []string                `json:"controlPendingOn,omitempty"`
+	RouteState       string                  `json:"routeState,omitempty"`
+	RouteOutcome     string                  `json:"routeOutcome,omitempty"`
+	Status           *ReportedInstanceStatus `json:"status,omitempty"`
+	StatusError      string                  `json:"statusError,omitempty"`
 }
 
 // StateSnapshot is the full monitor view returned by list_state.
@@ -246,9 +248,10 @@ func (m *Monitor) Scan(ctx context.Context) error {
 		stateDir := resolveStateDir(session, m.cfg.StorageRoot)
 		live, liveOrigin := readLivenessSnapshot(link.Leaf, stateDir, session.Instance)
 		supervision, supervisionOrigin := readSupervisionSnapshot(link.Leaf, stateDir, session.Instance)
+		control, _ := readLatestControl(link.Leaf, session.Instance)
 		verdict, reason := assess(now, live, supervision, m.cfg.StaleAfter)
 		source := combineStateSource(liveOrigin, supervisionOrigin)
-		m.handle(ctx, key, link.Leaf, stateDir, source, session, live, supervision, verdict, reason)
+		m.handle(ctx, key, link.Leaf, stateDir, source, session, live, supervision, control, verdict, reason)
 	}
 	m.finishScan(seen, now)
 	return nil
@@ -314,6 +317,7 @@ func (m *Monitor) snapshotInstance(state *instanceState, now time.Time) Instance
 		Verdict: string(state.verdict), IdleMs: state.idle.Milliseconds(),
 		LastProgress: state.lastProgressAt, LivenessTS: state.livenessTS, Supervision: state.supervisionTS,
 		StateDir: state.stateDir, StateSource: state.stateSource,
+		ControlState: state.controlState, ControlPendingOn: append([]string(nil), state.controlPending...),
 		LastAction: state.lastAction, LastActionAt: instantOrEmpty(state.actionAt),
 		LastOutcome: state.outcome, LastMessage: state.message,
 	}
@@ -327,7 +331,7 @@ func (m *Monitor) snapshotInstance(state *instanceState, now time.Time) Instance
 }
 
 // handle turns one verdict into at most one action or transition record.
-func (m *Monitor) handle(ctx context.Context, key, leaf, stateDir, stateSource string, session SessionRow, live *LivenessRow, supervision *SupervisionRow, verdict Verdict, reason string) {
+func (m *Monitor) handle(ctx context.Context, key, leaf, stateDir, stateSource string, session SessionRow, live *LivenessRow, supervision *SupervisionRow, control *ControlRow, verdict Verdict, reason string) {
 	state, created := m.stateFor(key)
 	if created {
 		m.restore(leaf, session.Instance, state)
@@ -346,7 +350,7 @@ func (m *Monitor) handle(ctx context.Context, key, leaf, stateDir, stateSource s
 	} else if supervision != nil && supervision.PID > 0 {
 		pid = supervision.PID
 	}
-	m.updateState(state, leaf, stateDir, stateSource, session, live, supervision, verdict, idle, lastProgress)
+	m.updateState(state, leaf, stateDir, stateSource, session, live, supervision, control, verdict, idle, lastProgress)
 	switch verdict {
 	case Healthy:
 		if lastVerdict == Stalled || lastVerdict == Paused || lastVerdict == Unobservable {
@@ -521,7 +525,7 @@ func (m *Monitor) verdictAndWake(state *instanceState) (Verdict, time.Time) {
 	return state.lastVerdict, state.lastWake
 }
 
-func (m *Monitor) updateState(state *instanceState, leaf, stateDir, stateSource string, session SessionRow, live *LivenessRow, supervision *SupervisionRow, verdict Verdict, idle time.Duration, lastProgress string) {
+func (m *Monitor) updateState(state *instanceState, leaf, stateDir, stateSource string, session SessionRow, live *LivenessRow, supervision *SupervisionRow, control *ControlRow, verdict Verdict, idle time.Duration, lastProgress string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	state.liveKey = session.LiveKey
@@ -539,6 +543,12 @@ func (m *Monitor) updateState(state *instanceState, leaf, stateDir, stateSource 
 	state.stateSource = stateSource
 	state.targetRun, state.targetHost, state.targetPID = session.Run, session.Host, session.PID
 	state.targetSessionID = ""
+	state.controlState = ""
+	state.controlPending = nil
+	if control != nil {
+		state.controlState = control.State
+		state.controlPending = append([]string(nil), control.PendingOn...)
+	}
 	if live != nil {
 		state.state = live.State
 		state.sessionID = live.SessionID

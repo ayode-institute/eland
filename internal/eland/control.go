@@ -187,6 +187,10 @@ func (c *Controller) State(contexts ...context.Context) StateSnapshot {
 		if ready, err := readReady(instance.ReadyFile); err == nil {
 			instance.SupervisorPID = ready.PID
 		}
+		if control, found := readLatestControl(instance.Leaf, instance.Instance); found {
+			instance.ControlState = control.State
+			instance.ControlPendingOn = append([]string(nil), control.PendingOn...)
+		}
 		if ctx == nil || c.status == nil {
 			continue
 		}
