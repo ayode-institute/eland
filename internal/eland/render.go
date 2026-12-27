@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/ayode-institute/eland/internal/assistant"
 )
 
 // renderInstances is the human-readable text an MCP client displays. The same
@@ -335,4 +337,18 @@ func renderLaunchEntry(entry LaunchEntry) string {
 		fmt.Fprintf(&out, "\nrequested: %s", entry.RequestedAt)
 	}
 	return out.String()
+}
+
+func renderAssistantStatus(status assistant.Status) string {
+	if status.Error != "" {
+		return fmt.Sprintf("assistant %s (%s): error: %s", status.SessionID, status.State, status.Error)
+	}
+	if status.Pending != "" {
+		return fmt.Sprintf("assistant %s (%s): %s", status.SessionID, status.State, status.Pending)
+	}
+	if len(status.Messages) == 0 {
+		return fmt.Sprintf("assistant %s (%s): no messages", status.SessionID, status.State)
+	}
+	last := status.Messages[len(status.Messages)-1]
+	return fmt.Sprintf("assistant %s (%s): %s: %s", status.SessionID, status.State, last.Role, last.Text)
 }
