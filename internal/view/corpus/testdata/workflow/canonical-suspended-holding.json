@@ -1,0 +1,17 @@
+{
+  "v": 2,
+  "ts": "2026-12-21T03:00:00Z",
+  "issue": "owner/project#29",
+  "run": "20261221T030000Z-0123456789abcdef",
+  "step": "disposition-1",
+  "instance": "inst-2",
+  "state": "disposition",
+  "stateKind": "holding",
+  "status": "suspended",
+  "suspension": {
+    "reason": "decision",
+    "since": "2026-12-19T12:00:00Z",
+    "question": "Continue, revise, or close the route?",
+    "finding": "The work is larger than the original issue."
+  }
+}

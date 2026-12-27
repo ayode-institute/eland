@@ -1,0 +1,17 @@
+{
+  "version": 2,
+  "ticket": 393,
+  "idempotencyKey": "route:/r",
+  "kind": "route",
+  "path": "/r",
+  "issue": "owner/project#31",
+  "requiredResources": [],
+  "status": "queued",
+  "state": "implementing",
+  "stateKind": "work",
+  "action": "auto-resume",
+  "autoResumeAnchor": "implementing/implementing-1",
+  "autoResumeAttempts": 1,
+  "requestedAt": "2026-12-25T17:47:22Z",
+  "blockers": []
+}

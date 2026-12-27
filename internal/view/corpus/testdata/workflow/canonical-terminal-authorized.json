@@ -1,0 +1,18 @@
+{
+  "v": 2,
+  "ts": "2026-12-21T03:00:00Z",
+  "issue": "owner/project#29",
+  "run": "20261221T030000Z-0123456789abcdef",
+  "step": "closed-1",
+  "instance": "inst-3",
+  "state": "closed",
+  "stateKind": "terminal",
+  "status": "terminal",
+  "terminal": {
+    "outcome": "superseded",
+    "delivered": false,
+    "authorizedBy": "human:operator",
+    "reason": "A newer route replaced this one.",
+    "decidedAt": "2026-12-21T02:30:00Z"
+  }
+}

@@ -25,10 +25,14 @@ import (
 	"time"
 
 	"github.com/ayode-institute/eland/internal/eland"
+	"github.com/ayode-institute/eland/internal/view"
 )
 
 func main() {
 	log.SetFlags(log.LstdFlags | log.LUTC)
+	if len(os.Args) > 1 && os.Args[1] == "verify" {
+		os.Exit(view.VerifyCLI(os.Args[2:], os.Stdout, os.Stderr))
+	}
 	os.Exit(run())
 }
 
