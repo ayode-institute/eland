@@ -1,0 +1,1 @@
+{"v":1,"eventId":"evt-2","ts":"2026-12-27T02:00:01Z","issue":"ayode-institute/blesbok#12","run":"corpus-host/20261227/000000s000000Z-500000-implementer","host":"corpus-host","step":"implemented-1","instance":"instance-1","agent":"implementer","event":"pause-effective","state":"pause-effective","previousState":"pause-requested","activeRequests":0,"source":"observer"}

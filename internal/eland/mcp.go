@@ -20,6 +20,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	viewpkg "github.com/ayode-institute/eland/internal/view"
 )
 
 const (
@@ -32,6 +34,7 @@ type mcpHandler struct {
 	hartebeest  *HartebeestController
 	launchQueue *LaunchQueue
 	assistant   *AssistantService
+	view        *viewpkg.Service
 }
 
 type jsonRPCRequest struct {
@@ -84,6 +87,9 @@ func NewMCPHandler(controller *Controller, hartebeest *HartebeestController, lau
 // Eland-owned assistant session service attached.
 func NewMCPHandlerWithAssistant(controller *Controller, hartebeest *HartebeestController, launchQueue *LaunchQueue, assistant *AssistantService) http.Handler {
 	server := &mcpHandler{controller: controller, hartebeest: hartebeest, launchQueue: launchQueue, assistant: assistant}
+	if controller != nil && controller.monitor != nil {
+		server.view = viewpkg.NewService(controller.monitor.cfg.Root, controller.monitor.cfg.StorageRoot)
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", server.index)
 	mux.HandleFunc("/mcp", server.mcp)
@@ -599,12 +605,15 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 		}
 		return toolResult(renderHartebeestStops(results), map[string]any{"results": results}), nil
 	default:
+		if result, handled, err := server.callViewTool(call.Name, call.Arguments); handled {
+			return result, err
+		}
 		return mcpToolResult{}, fmt.Errorf("unknown tool %q", call.Name)
 	}
 }
 
 func mcpTools() []mcpTool {
-	return []mcpTool{
+	tools := []mcpTool{
 		{
 			Name:        "list_state",
 			Description: "Return Eland's full monitor state: daemon configuration, last scan, and every active or managed instance with its verdict (including paused), route position, fresh component status from Hartebeest/Klipspringer/Blesbok, idle time, last action and wake cooldown.",
@@ -893,6 +902,7 @@ func mcpTools() []mcpTool {
 			},
 		},
 	}
+	return append(tools, viewToolDefinitions()...)
 }
 
 func emptySchema() map[string]any {

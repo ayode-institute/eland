@@ -1,0 +1,25 @@
+{
+  "version": 2,
+  "ticket": 7,
+  "idempotencyKey": "route:/r",
+  "kind": "route",
+  "path": "/r",
+  "issue": "owner/project#29",
+  "requiredResources": ["build:global"],
+  "status": "suspended",
+  "state": "pull-request",
+  "stateKind": "work",
+  "suspension": {
+    "reason": "lease",
+    "since": "2026-12-20T07:30:00Z",
+    "finding": "build:global is held.",
+    "lease": {
+      "pending": ["build:global"],
+      "heldBy": "hartebeest:owner/project#9",
+      "expiresAt": "2026-12-21T12:45:00Z",
+      "retryCount": 2
+    }
+  },
+  "requestedAt": "2026-12-20T07:00:00Z",
+  "blockers": ["build:global"]
+}

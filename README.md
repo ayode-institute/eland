@@ -697,6 +697,18 @@ from `--cwd` plus `--planning-issue`. Adoption records an `adopted` row in
 without starting a duplicate writer. `list_state` marks an adopted run with
 `adopted: yes`.
 
+## View MCP surface and `eland verify`
+
+Eland is the human-facing read API for the fleet registry and storage tree. The
+`--mcp` server exposes versioned domain read models as MCP tools returning
+JSON `structuredContent`, with `view_schemas` serving the JSON Schemas that Oribi
+validates against. The tools cover the live fleet view, one issue's full view,
+liveness checks, current and historical questions, agent/run indexes,
+interventions, per-row records/logs/history/journal/analysis/graph, and the
+suspended answer context. `remove_terminal_link` is the only registry mutation
+exposed to Oribi. Legacy verify flags are retired: `eland verify --sassaby-root
+DIR [--storage-root DIR] [--json]` is the storage-v2 verification command.
+
 ## Flags
 
 | Flag | Default | Meaning |

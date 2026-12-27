@@ -1,0 +1,21 @@
+{
+  "version": 2,
+  "ticket": 8,
+  "idempotencyKey": "route:/r2",
+  "kind": "route",
+  "path": "/r2",
+  "issue": "owner/project#30",
+  "requiredResources": [],
+  "status": "terminal",
+  "state": "closed",
+  "stateKind": "terminal",
+  "terminal": {
+    "outcome": "cancelled",
+    "delivered": false,
+    "authorizedBy": "human:operator",
+    "reason": "Cancelled before launch.",
+    "decidedAt": "2026-12-21T02:30:00Z"
+  },
+  "requestedAt": "2026-12-20T07:00:00Z",
+  "blockers": []
+}
