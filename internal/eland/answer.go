@@ -50,19 +50,20 @@ type escalationRecord struct {
 // fields Hartebeest's strict decoder knows, so the file can be passed straight
 // to `hartebeest resume --decision-file`.
 type answerDecision struct {
-	V             int    `json:"v"`
-	CorrelationID string `json:"correlationId,omitempty"`
-	Route         string `json:"route,omitempty"`
-	Issue         string `json:"issue,omitempty"`
-	Decision      string `json:"decision"`
-	Question      string `json:"question,omitempty"`
-	Answer        string `json:"answer,omitempty"`
-	Outcome       string `json:"outcome,omitempty"`
-	AuthorizedBy  string `json:"authorizedBy,omitempty"`
-	Reason        string `json:"reason,omitempty"`
-	DecidedAt     string `json:"decidedAt,omitempty"`
-	SupersededBy  string `json:"supersededBy,omitempty"`
-	IssueStatus   string `json:"issueStatus,omitempty"`
+	V             int      `json:"v"`
+	CorrelationID string   `json:"correlationId,omitempty"`
+	Route         string   `json:"route,omitempty"`
+	Issue         string   `json:"issue,omitempty"`
+	Decision      string   `json:"decision"`
+	Question      string   `json:"question,omitempty"`
+	Answer        string   `json:"answer,omitempty"`
+	Outcome       string   `json:"outcome,omitempty"`
+	AuthorizedBy  string   `json:"authorizedBy,omitempty"`
+	Reason        string   `json:"reason,omitempty"`
+	DecidedAt     string   `json:"decidedAt,omitempty"`
+	SupersededBy  string   `json:"supersededBy,omitempty"`
+	IssueStatus   string   `json:"issueStatus,omitempty"`
+	Checks        []string `json:"checks,omitempty"`
 }
 
 // AnswerQueueEntry turns a human response into the authorised decision that
@@ -209,6 +210,13 @@ func buildAnswerDecision(entry LaunchEntry, escalation escalationRecord, request
 // state. The file is private to the queue and Hartebeest; the ticket row keeps
 // its path so a restart can still pass it to the resume.
 func writeAnswerDecision(storageRoot string, entry LaunchEntry, escalation escalationRecord, decision answerDecision) (string, error) {
+	sum := sha256.Sum256([]byte(escalation.CorrelationID))
+	return writeQueueDecisionFile(storageRoot, entry, hex.EncodeToString(sum[:6]), decision)
+}
+
+// writeDecisionFile writes one authorised decision atomically under the
+// issue's private decision directory.
+func writeQueueDecisionFile(storageRoot string, entry LaunchEntry, tag string, decision answerDecision) (string, error) {
 	dir, err := answerDecisionDirectory(storageRoot, entry.Issue)
 	if err != nil {
 		return "", err
@@ -216,8 +224,7 @@ func writeAnswerDecision(storageRoot string, entry LaunchEntry, escalation escal
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", fmt.Errorf("create decision directory %s: %w", dir, err)
 	}
-	sum := sha256.Sum256([]byte(escalation.CorrelationID))
-	name := fmt.Sprintf("ticket-%d-%s.json", entry.Ticket, hex.EncodeToString(sum[:6]))
+	name := fmt.Sprintf("ticket-%d-%s.json", entry.Ticket, tag)
 	target := filepath.Join(dir, name)
 	encoded, err := json.Marshal(decision)
 	if err != nil {

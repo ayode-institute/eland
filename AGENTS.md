@@ -10,11 +10,13 @@ https://ayode.institute
 
 Read `README.md`. Eland supervises the Klipspringer instances that hold a Sassaby
 live claim. It is deliberately small: it does not author routes itself, dispatch
-work, assign agents or models, restart or kill processes, scan run directories,
-or own the Nyala deferred-delivery queue. It owns only the monitor and one
-recoverable admission queue for issue authoring and route launches. An authoring
-ticket starts Hartebeest's route author; the accepted route continues as a route
-ticket under the same issue.
+work, assign agents or models for route steps, restart or kill route processes,
+scan run directories, or own the Nyala deferred-delivery queue. It owns the
+monitor, one recoverable admission queue for issue authoring and route launches,
+and the optional assistant session API for Oribi. An authoring ticket starts
+Hartebeest's route author; the accepted route continues as a route ticket under
+the same issue. Assistant sessions are observer sessions, not route steps; Eland
+owns their configuration, credentials, process, transcript and MCP tools.
 
 ## Evidence and refusal
 
@@ -31,6 +33,15 @@ ticket under the same issue.
 `make check` must be green: gofmt, `go vet ./...`, the full test suite and the
 build. A test uses no network, no paid inference and no credentials. A new
 invariant or conclusion needs a test that fails without it.
+
+## Code retrieval
+
+`.puku.json` selects the curated documentation and source paths for puku. When
+puku is available, build or refresh the index (`puku index build` or
+`puku index refresh`) and use its code-graph and search commands (`puku query
+callers|affected|symbol|references|explain`, `lexical|exact|semantic|hybrid`)
+to inspect callers and documentation. Verify cited files before relying on an
+answer; puku is a static index, not proof of behaviour.
 
 ## Workflow
 

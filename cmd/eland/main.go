@@ -7,7 +7,8 @@
 // Command eland supervises the Klipspringer instances that currently hold a
 // Sassaby live claim. It reads only <sassaby-root>/_live and the leaves those
 // links name; it wakes a stalled instance through `hartebeest steer`, records
-// every action in <leaf>/@interventions, and serves the same state over MCP.
+// every action in <leaf>/@interventions, owns the optional assistant session
+// API for Oribi, and serves the same state over MCP.
 package main
 
 import (
@@ -42,6 +43,12 @@ func run() int {
 	startGrace := flag.Duration("start-grace", 2*time.Second, "how long start_instance waits before reporting the Hartebeest process started")
 	stopTimeout := flag.Duration("stop-timeout", 30*time.Second, "how long a stop waits after SIGINT")
 	hartebeest := flag.String("hartebeest", "hartebeest", "hartebeest executable used for plan, run, resume, steer and stop")
+	assistantDefault, assistantDefaultErr := eland.DefaultAssistantConfigPath()
+	if assistantDefaultErr != nil {
+		log.Printf("eland: assistant config path: %v", assistantDefaultErr)
+		return 2
+	}
+	assistantConfigPath := flag.String("assistant-config", assistantDefault, "assistant session configuration path; empty disables")
 	wakeText := flag.String("wake-text", "", "literal wake text; empty uses the built-in progress prompt")
 	registryConfigPath := flag.String("registry-config", eland.DefaultRegistryConfigPath(), "registry mount configuration path")
 	launchQueue := flag.Bool("launch-queue", false, "enable the recoverable pending-launch queue")
@@ -199,6 +206,27 @@ func run() int {
 		return 0
 	}
 
+	var assistantService *eland.AssistantService
+	assistantConfig, assistantErr := eland.LoadAssistantConfig(*assistantConfigPath)
+	if assistantErr != nil {
+		log.Printf("eland: %v", assistantErr)
+		return 2
+	}
+	if assistantConfig.Assistant.Enabled {
+		if *storageRoot == "" {
+			log.Printf("eland: assistant sessions need --storage-root")
+			return 2
+		}
+		assistantService, assistantErr = eland.NewAssistantService(assistantConfig, *storageRoot, queue,
+			eland.SassabyRegistry{}, monitor, *root, host, cfg.Run, log.Default())
+		if assistantErr != nil {
+			log.Printf("eland: assistant: %v", assistantErr)
+			return 2
+		}
+		defer assistantService.Close()
+		log.Printf("eland: assistant sessions enabled from %s", *assistantConfigPath)
+	}
+
 	var server *http.Server
 	serverErr := make(chan error, 1)
 	if *listen != "" {
@@ -208,7 +236,7 @@ func run() int {
 			return 2
 		}
 		server = &http.Server{
-			Handler:           eland.NewMCPHandler(controller, hartebeestController, queue),
+			Handler:           eland.NewMCPHandlerWithAssistant(controller, hartebeestController, queue, assistantService),
 			ReadHeaderTimeout: 15 * time.Second,
 		}
 		go func() {

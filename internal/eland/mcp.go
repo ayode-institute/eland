@@ -31,6 +31,7 @@ type mcpHandler struct {
 	controller  *Controller
 	hartebeest  *HartebeestController
 	launchQueue *LaunchQueue
+	assistant   *AssistantService
 }
 
 type jsonRPCRequest struct {
@@ -76,7 +77,13 @@ type mcpToolCallParams struct {
 
 // NewMCPHandler returns the index and MCP JSON-RPC endpoints.
 func NewMCPHandler(controller *Controller, hartebeest *HartebeestController, launchQueue *LaunchQueue) http.Handler {
-	server := &mcpHandler{controller: controller, hartebeest: hartebeest, launchQueue: launchQueue}
+	return NewMCPHandlerWithAssistant(controller, hartebeest, launchQueue, nil)
+}
+
+// NewMCPHandlerWithAssistant returns the MCP handler with the optional
+// Eland-owned assistant session service attached.
+func NewMCPHandlerWithAssistant(controller *Controller, hartebeest *HartebeestController, launchQueue *LaunchQueue, assistant *AssistantService) http.Handler {
+	server := &mcpHandler{controller: controller, hartebeest: hartebeest, launchQueue: launchQueue, assistant: assistant}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", server.index)
 	mux.HandleFunc("/mcp", server.mcp)
@@ -358,6 +365,31 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 			return toolResultError("answer failed: " + err.Error()), nil
 		}
 		return toolResult(renderLaunchEntry(entry), entry), nil
+	case "decide_queue_entry":
+		var arguments struct {
+			Ticket       uint64 `json:"ticket"`
+			Action       string `json:"action"`
+			AuthorizedBy string `json:"authorized_by"`
+			Reason       string `json:"reason"`
+			DecidedAt    string `json:"decided_at"`
+			Outcome      string `json:"outcome"`
+			Instructions string `json:"instructions"`
+		}
+		if err := decodeStrict(call.Arguments, &arguments); err != nil {
+			return mcpToolResult{}, err
+		}
+		if server.launchQueue == nil {
+			return toolResultError("launch queue is disabled"), nil
+		}
+		entry, err := server.launchQueue.DecideQueueEntry(arguments.Ticket, DecideRequest{
+			Action: arguments.Action, AuthorizedBy: arguments.AuthorizedBy,
+			Reason: arguments.Reason, DecidedAt: arguments.DecidedAt,
+			Outcome: arguments.Outcome, Instructions: arguments.Instructions,
+		})
+		if err != nil {
+			return toolResultError("decide failed: " + err.Error()), nil
+		}
+		return toolResult(renderLaunchEntry(entry), entry), nil
 	case "cancel_queue_entry":
 		var arguments struct {
 			Ticket uint64 `json:"ticket"`
@@ -375,6 +407,85 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 			return toolResultError("cancel failed: " + err.Error()), nil
 		}
 		return toolResult(renderLaunchEntry(entry), entry), nil
+	case "assistant_start":
+		var arguments struct {
+			Ticket        uint64 `json:"ticket"`
+			CorrelationID string `json:"correlation_id"`
+			Issue         string `json:"issue"`
+		}
+		if err := decodeStrict(call.Arguments, &arguments); err != nil {
+			return mcpToolResult{}, err
+		}
+		if server.assistant == nil {
+			return toolResultError("assistant is disabled"), nil
+		}
+		status, err := server.assistant.Start(arguments.Ticket, arguments.CorrelationID, arguments.Issue)
+		if err != nil {
+			return toolResultError("assistant_start failed: " + err.Error()), nil
+		}
+		return toolResult(renderAssistantStatus(status), status), nil
+	case "assistant_send":
+		var arguments struct {
+			SessionID string `json:"session_id"`
+			Text      string `json:"text"`
+		}
+		if err := decodeStrict(call.Arguments, &arguments); err != nil {
+			return mcpToolResult{}, err
+		}
+		if server.assistant == nil {
+			return toolResultError("assistant is disabled"), nil
+		}
+		status, err := server.assistant.Send(arguments.SessionID, arguments.Text)
+		if err != nil {
+			return toolResultError("assistant_send failed: " + err.Error()), nil
+		}
+		return toolResult(renderAssistantStatus(status), status), nil
+	case "assistant_stop":
+		var arguments struct {
+			SessionID string `json:"session_id"`
+		}
+		if err := decodeStrict(call.Arguments, &arguments); err != nil {
+			return mcpToolResult{}, err
+		}
+		if server.assistant == nil {
+			return toolResultError("assistant is disabled"), nil
+		}
+		status, err := server.assistant.Stop(arguments.SessionID)
+		if err != nil {
+			return toolResultError("assistant_stop failed: " + err.Error()), nil
+		}
+		return toolResult(renderAssistantStatus(status), status), nil
+	case "assistant_status":
+		var arguments struct {
+			SessionID string `json:"session_id"`
+		}
+		if err := decodeStrict(call.Arguments, &arguments); err != nil {
+			return mcpToolResult{}, err
+		}
+		if server.assistant == nil {
+			return toolResultError("assistant is disabled"), nil
+		}
+		status, err := server.assistant.Status(arguments.SessionID)
+		if err != nil {
+			return toolResultError("assistant_status failed: " + err.Error()), nil
+		}
+		return toolResult(renderAssistantStatus(status), status), nil
+	case "assistant_select":
+		var arguments struct {
+			SessionID string `json:"session_id"`
+			Label     string `json:"label"`
+			Answer    string `json:"answer"`
+		}
+		if err := decodeStrict(call.Arguments, &arguments); err != nil {
+			return mcpToolResult{}, err
+		}
+		if server.assistant == nil {
+			return toolResultError("assistant is disabled"), nil
+		}
+		if err := server.assistant.Select(arguments.SessionID, arguments.Label, arguments.Answer); err != nil {
+			return toolResultError("assistant_select failed: " + err.Error()), nil
+		}
+		return toolResult("selected assistant option", map[string]any{"sessionId": arguments.SessionID}), nil
 	case "list_instances":
 		if err := noArguments(call.Arguments); err != nil {
 			return mcpToolResult{}, err
@@ -626,6 +737,89 @@ func mcpTools() []mcpTool {
 					"reason": map[string]any{"type": "string", "description": "The authorized reason for cancelling the entry"},
 				},
 				"required":             []string{"ticket", "actor", "reason"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "assistant_start",
+			Description: "Start or reopen an Eland-owned assistant session for an open answerable ticket. Eland resolves the question from its own queue and escalation records, derives the requesting step's launch context, applies its configured assistant role/model/access and starts a Klipspringer observer session. Oribi supplies only the ticket identity; arbitrary paths, launch envelopes and model configuration are refused.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"ticket":         map[string]any{"type": "integer", "description": "Open answerable queue ticket"},
+					"correlation_id": map[string]any{"type": "string", "description": "Optional escalation correlation confirmation"},
+					"issue":          map[string]any{"type": "string", "description": "Optional canonical issue confirmation"},
+				},
+				"required":             []string{"ticket"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "assistant_send",
+			Description: "Send one operator message to an Eland-owned assistant session. Eland enforces its configured turn limit and timeout.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"session_id": map[string]any{"type": "string", "description": "Assistant session id returned by assistant_start"},
+					"text":       map[string]any{"type": "string", "description": "Operator message"},
+				},
+				"required":             []string{"session_id", "text"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "assistant_stop",
+			Description: "Stop one Eland-owned assistant session and its Klipspringer observer process.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"session_id": map[string]any{"type": "string", "description": "Assistant session id"},
+				},
+				"required":             []string{"session_id"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "assistant_status",
+			Description: "Return one assistant session snapshot: state, pending text, error, conversation messages and proposed options.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"session_id": map[string]any{"type": "string", "description": "Assistant session id"},
+				},
+				"required":             []string{"session_id"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "assistant_select",
+			Description: "Record the option the operator chose from an assistant session before submitting its answer through answer_queue_entry.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"session_id": map[string]any{"type": "string", "description": "Assistant session id"},
+					"label":      map[string]any{"type": "string", "description": "Selected option label"},
+					"answer":     map[string]any{"type": "string", "description": "Selected option answer text"},
+				},
+				"required":             []string{"session_id", "label", "answer"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "decide_queue_entry",
+			Description: "Act on a bare decision suspension (no escalation record). action=accept writes an authorised authorize decision waiving route-cycle-budget for the current suspension and resumes the ticket; action=abandon writes an authorised disposition decision with a non-delivery outcome and resumes it; action=cut writes a new route-authoring prompt from the current planning record, supersedes the ticket and enqueues route authoring. Every action requires authorized_by (human:<identity> or policy:<name>), reason and optional decided_at.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"ticket":        map[string]any{"type": "integer", "description": "Suspended bare decision ticket"},
+					"action":        map[string]any{"type": "string", "enum": []string{"accept", "cut", "abandon"}, "description": "Operator action"},
+					"authorized_by": map[string]any{"type": "string", "description": "Authorized actor: human:<identity> or policy:<name>"},
+					"reason":        map[string]any{"type": "string", "description": "Authorised reason for the action"},
+					"decided_at":    map[string]any{"type": "string", "description": "RFC3339 decision instant; defaults to now"},
+					"outcome":       map[string]any{"type": "string", "enum": nonDeliveryOutcomes(), "description": "Non-delivery terminal outcome for abandon"},
+					"instructions":  map[string]any{"type": "string", "description": "New route instructions for cut"},
+				},
+				"required":             []string{"ticket", "action", "authorized_by", "reason"},
 				"additionalProperties": false,
 			},
 		},

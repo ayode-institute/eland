@@ -6,12 +6,19 @@ but stalled instance through Hartebeest's established `steer` path, and
 writes its supervision actions to the issue leaf as `@interventions`.
 
 Eland is deliberately small. It does not author routes itself, dispatch work,
-assign agents or models, scan run directories for instances, or own the Nyala
-deferred-delivery queue. It stops only the steps Hartebeest runs and the Hartebeest runs
-it was told to supervise. It owns one recoverable admission queue for issue
-authoring and route launches, described below; it is Eland's own state, not a
-Nyala work queue. An authoring ticket starts Hartebeest's route author; an
-accepted route is continued as a route ticket under the same issue.
+assign agents or models for route steps, scan run directories for instances, or
+own the Nyala deferred-delivery queue. It stops only the steps Hartebeest runs
+and the Hartebeest runs it was told to supervise. It owns one recoverable
+admission queue for issue authoring and route launches, described below; it is
+Eland's own state, not a Nyala work queue. An authoring ticket starts
+Hartebeest's route author; an accepted route is continued as a route ticket under
+the same issue.
+
+Eland also owns the optional **assistant sessions** requested by Oribi. That is
+a deliberate, narrow exception to "no Klipspringer launch": an assistant is an
+observer session attached to an answerable ticket, not a route step, so Eland
+owns its configuration, credentials, process, transcript and API rather than
+letting the reader launch Klipspringer itself.
 
 ![A common eland young bull in Etosha National Park, Namibia](https://upload.wikimedia.org/wikipedia/commons/thumb/3/31/Taurotragus_oryx_-_young_bull_-_Etosha_2015.jpg/960px-Taurotragus_oryx_-_young_bull_-_Etosha_2015.jpg)
 
@@ -349,6 +356,15 @@ answerable. `answer` and `revise` need the answer, `repair` needs a reason, and
 `disposition` needs a non-delivery outcome plus `authorized_by`, `reason` and
 `decided_at`.
 
+A bare decision suspension (no `decisionRef` escalation) is acted on through
+`decide_queue_entry`, never by hand. `accept` records an `authorize` decision for
+`route-cycle-budget`; `abandon` records an authorised non-delivery `disposition`;
+`cut` writes the new route instructions into the issue's `prompts/` directory,
+derives the authoring inputs from the current run's `planning.json`, and admits
+a new authoring ticket with `newAttempt`, superseding the current ticket. All
+three require `authorized_by` (`human:<identity>` or `policy:<name>`), `reason`
+and an optional `decided_at`.
+
 ```sh
 eland --launch-queue \
   --lease-store-root "$HOME/sassaby/registry/fleet" \
@@ -475,6 +491,46 @@ fallback and no record segments.
   Sassaby rows, or `mixed`.
 - Only actions and transitions are logged; a healthy instance produces no row.
 
+## Assistant sessions
+
+When `--assistant-config` names an enabled configuration, Eland exposes an
+assistant session API for Oribi. Oribi supplies only the ticket identity; Eland
+resolves the open, answerable escalation from its own queue row and versioned
+escalation record, derives the requesting step's launch context from that step's
+`launch.json`, applies the configured role, model, access and limits, and starts
+a Klipspringer **observer** session.
+
+The configuration lives at `~/.config/eland/assistant.json` (honoring
+`$XDG_CONFIG_HOME`; `--assistant-config` overrides it). It has the same shape as
+the former Oribi assistant configuration:
+
+```json
+{
+  "version": 1,
+  "assistant": {
+    "enabled": true,
+    "role": "oribi-assistant",
+    "model": "example/assistant-model",
+    "effort": "high",
+    "agents": "/home/operator/.config/eland/assistant/agents.json",
+    "report": "/home/operator/.config/eland/assistant/model-validation-report.json",
+    "roleDocument": "/home/operator/.config/eland/assistant/role.md",
+    "access": "mirror",
+    "turnTimeout": "10m",
+    "maxTurns": 24,
+    "klipspringer": "/home/operator/projects/klipspringer/bin/klipspringer"
+  }
+}
+```
+
+The role document defaults to `assistant/role.md` beside the configuration. The
+routing document and live validation report must contain the configured role and
+resolve to the configured model and effort; Eland refuses the launch otherwise.
+`access` is `mirror` only; `read-only` is refused. The launch queue must be
+enabled so Eland can resolve the ticket. Assistant sessions are stored under
+`<storage-root>/assistant/<session-id>/` with `conversation.jsonl`, and each
+action is recorded as an `assistant-*` row in the issue's `@interventions`.
+
 ## MCP server
 
 The monitor runs in the same process as a loopback MCP server:
@@ -503,7 +559,13 @@ and storage root.
 | `enqueue_route` | `route`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation`, `dependsOn`, `wakeWhen`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Enqueues a new accepted route; a duplicate unfinished request for the issue returns the existing ticket, and an explicit new attempt supersedes it |
 | `enqueue_issue` | `issue`, `prompt_file`, `cwd`, `config`, `machine`, `state_root`; optional `context_file`, `surface_manifest`, `provider_id`, `report`, `max_duration`, `priority`, `log_path`, `operation`, `dependsOn`, `wakeWhen`, `newAttempt`, `reopen` | Admits one issue for route authoring; on an accepted route it creates the route ticket for the same issue, and on a refusal it suspends the authoring ticket with `reason: decision` |
 | `answer_queue_entry` | `ticket`, `decision` (`answer`, `revise`, `repair`, `disposition`); optional `answer`, `outcome`, `authorized_by`, `reason`, `decided_at`, `correlation_id` | Answers a suspended human escalation: reads `escalation.json` at `decisionRef`, binds the question and correlation, writes the decision Hartebeest accepts, and requeues the ticket with that decision file |
+| `decide_queue_entry` | `ticket`, `action` (`accept`, `cut`, `abandon`), `authorized_by`, `reason`; optional `decided_at`, `outcome`, `instructions` | Acts on a bare decision suspension (no escalation record): `accept` writes an `authorize` decision waiving `route-cycle-budget` for the current suspension and resumes; `abandon` writes an authorised `disposition` decision with a non-delivery outcome and resumes; `cut` writes a new route-authoring prompt from the current planning record, supersedes the ticket and enqueues route authoring |
 | `cancel_queue_entry` | `ticket`, `actor`, `reason` | Makes one entry terminal with `outcome: cancelled` and an authorized decision; a live Hartebeest process must be stopped first |
+| `assistant_start` | `ticket`; optional `correlation_id`, `issue` | Starts or reopens an Eland-owned assistant session for an open answerable ticket; Eland resolves the question, launch context and configuration |
+| `assistant_send` | `session_id`, `text` | Sends one operator message to an assistant session, enforcing the configured turn limit |
+| `assistant_status` | `session_id` | Returns the session state, pending/error text, conversation messages and proposed options |
+| `assistant_select` | `session_id`, `label`, `answer` | Records the option the operator chose before answer submission |
+| `assistant_stop` | `session_id` | Stops one assistant session and its Klipspringer observer process |
 | `stop_instances` | `live_keys`, `instances`, or `all`; optional `force` | Asks Hartebeest to stop the step, then reports whether the route's lease was released |
 | `stop_runs` | `runs` or `all`; optional `force` | Stops Hartebeest runs by SIGINT, then reports whether the lease was released |
 
@@ -515,12 +577,14 @@ and storage root.
 Route authoring is admitted through `enqueue_issue`; `start_instance` does not
 start a plan directly.
 
-Eland uses only the configured `--hartebeest` binary. It does not name
-Klipspringer or the programs Hartebeest hands to it: that selection belongs to
-Hartebeest's runtime policy (`~/.config/eland/runtime.json`). Eland does not
-construct a Klipspringer run-config, wake an instance itself, or signal one:
-Hartebeest owns the route, starts the Klipspringer step, and performs the steer
-and stop. The command's stdout/stderr go to `log_path`, or to
+Eland uses only the configured `--hartebeest` binary for route runs. It does not
+name Klipspringer or the programs Hartebeest hands to it for route steps: that
+selection belongs to Hartebeest's runtime policy (`~/.config/eland/runtime.json`).
+Eland does not construct a Klipspringer run-config, wake an instance itself, or
+signal one for route steps: Hartebeest owns the route, starts the Klipspringer
+step, and performs the steer and stop. The one exception is the Eland-owned
+assistant observer session, which Eland starts and stops through its own
+`assistant_*` tools. The command's stdout/stderr go to `log_path`, or to
 `<run>/eland-hartebeest.log` / `<route>.eland.log` by default. Eland waits a
 short startup grace, then returns the Hartebeest pid, mode, run/route, log path,
 start time, and the leaf/issue when the run record names them. The Hartebeest
@@ -570,6 +634,7 @@ without starting a duplicate writer. `list_state` marks an adopted run with
 | `--wake-cooldown` | `10m` | minimum interval between wakes for one stuck instance |
 | `--command-timeout` | `15s` | timeout for one Hartebeest `steer` |
 | `--hartebeest` | `hartebeest` | Hartebeest executable used for plan, run, resume, steer and stop |
+| `--assistant-config` | `~/.config/eland/assistant.json` | optional assistant session configuration; empty disables assistant sessions |
 | `--wake-text` | built-in prompt | literal wake text |
 | `--start-grace` | `2s` | how long `start_instance` waits before reporting the Hartebeest process started |
 | `--stop-timeout` | `30s` | how long a stop waits after SIGINT |
@@ -582,12 +647,14 @@ without starting a duplicate writer. `list_state` marks an adopted run with
 
 ## Configuration files
 
-Eland reads one file from the operator's config directory; every other input is a
-flag. `registry.json` may be replaced with `--registry-config`.
+Eland reads configuration files from the operator's config directory; every
+other input is a flag. `registry.json` may be replaced with `--registry-config`
+and the assistant configuration with `--assistant-config`.
 
 | File | Read by | Purpose |
 |---|---|---|
 | `~/.config/eland/registry.json` | Eland | the Sassaby registry: `version` (must be 1), `registryDirectory`, optional `storageRoot` and `projects[]`, an optional `mount` block (`ensure`, `sassaby`, `sourceDirectory`, `controlSocket`, `maxPadding`, `maxBytes`, `waitSeconds`, `logPath`) and an optional `queue` block (`ensure`, `binary`, `storeRoot`, `concurrency`, `pidFile`, `logPath`, `waitMillis`). With `mount.ensure`, Eland starts the mount and waits for the kernel to report `fuse.sassaby`; without it, a non-mounted root is reported and Eland continues only when the operator manages the mount elsewhere. `queue.ensure` requires at least one project handler. |
+| `~/.config/eland/assistant.json` | Eland | optional assistant sessions: `version` (must be 1) and an `assistant` object (`enabled`, `role`, `model`, `effort`, `agents`, `report`, `roleDocument`, `access`, `turnTimeout`, `maxTurns`, `klipspringer`). Disabled when absent; invalid or read-only configuration is refused. |
 | `~/.config/eland/runtime.json` | Hartebeest, from the same operator directory | the local runtime policy: `tmpRoot`, a `binaries` block (`klipspringer`, `blesbok`, `opencode`) and ordered `childEnvironment` entries. Optional; absent means the built-in defaults. |
 
 `runtime.json` belongs to this host and is never committed to a repository:
@@ -632,10 +699,10 @@ make build     # bin/eland
 - Local snapshots are read from one issue `state/` directory; a snapshot whose
   `instance` names another instance is ignored and the legacy row is used.
 - Eland does not remove stale `_live` links; Blesbok owns the claim.
-- Eland does not author a route itself or invent a Klipspringer launch. An
-  authoring ticket starts Hartebeest's route author; an accepted route continues
+- Eland does not author a route itself or invent a route-step Klipspringer launch.
+  An authoring ticket starts Hartebeest's route author; an accepted route continues
   as a route ticket. Eland wakes or stops the processes it was told to supervise,
-  and starts Hartebeest runs.
+  starts Hartebeest runs, and owns the separate assistant observer sessions.
 - A leaf with worker and observer instances is handled by `liveKey` and
   `instance`; the newest row in a shared collection is never assumed to belong
   to the instance being judged.

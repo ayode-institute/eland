@@ -55,3 +55,13 @@ needs a registry or a mount constructs a temporary fixture.
   or own the Nyala deferred-delivery queue. An authoring ticket starts Hartebeest's
   route author; an accepted route continues as a route ticket under the same issue.
 - A refusal is a first-class result: name the input that was refused.
+
+## Code search
+
+`.puku.json` configures the curated documentation and source paths used by
+puku's semantic and hybrid search. When puku is available, use
+`puku query callers|affected|symbol|references|explain` for code-graph
+questions and `puku query lexical|exact|semantic|hybrid` for text evidence; the
+index must exist (`puku index build` or `puku index refresh`). Puku is a static
+index: verify cited files and never treat an unavailable or stale index as
+coverage.
