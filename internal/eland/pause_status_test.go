@@ -173,7 +173,7 @@ func TestHartebeestPauserRunsReadyFileControl(t *testing.T) {
 func TestHartebeestStatusReporterCollectsJSON(t *testing.T) {
 	argsPath := filepath.Join(t.TempDir(), "args.txt")
 	script := filepath.Join(t.TempDir(), "hartebeest")
-	report := `{"readyFile":"/state/ready.json","stepId":"planned-1","runDir":"/run","state":"planned","agent":"agent-planning","outcome":"completed","klipspringer":{"readyFile":"/state/ready.json","pid":42,"sessionID":"ses_status","alive":true,"paused":true,"agent":{"state":"paused","verdict":"paused","alive":true,"paused":true,"idleMs":42}}}`
+	report := `{"readyFile":"/state/ready.json","stepId":"planned-1","runDir":"/run","state":"planned","agent":"agent-planning","outcome":"completed","klipspringer":{"readyFile":"/state/ready.json","pid":42,"sessionID":"ses_status","alive":true,"paused":true,"pauseState":"pending","pausePendingOn":["modelRequest","tool"],"toolsPath":"/telemetry/tools.jsonl","activeToolCalls":[{"callId":"c1","tool":"shell","phase":"start"}],"agent":{"state":"paused","verdict":"paused","alive":true,"paused":true,"activeRequests":1,"idleMs":42}}}`
 	body := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + argsPath + "\ncat <<'EOF'\n" + report + "\nEOF\n"
 	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
 		t.Fatal(err)
@@ -183,8 +183,14 @@ func TestHartebeestStatusReporterCollectsJSON(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got.State != "planned" || got.Klipspringer == nil || !got.Klipspringer.Paused ||
-		got.Klipspringer.Agent == nil || got.Klipspringer.Agent.Verdict != "paused" || got.Klipspringer.Agent.IdleMs != 42 {
+		got.Klipspringer.Agent == nil || got.Klipspringer.Agent.Verdict != "paused" || got.Klipspringer.Agent.IdleMs != 42 ||
+		got.Klipspringer.Agent.ActiveRequests != 1 {
 		t.Fatalf("status = %+v", got)
+	}
+	if got.Klipspringer.PauseState != "pending" || len(got.Klipspringer.PausePendingOn) != 2 ||
+		got.Klipspringer.ToolsPath != "/telemetry/tools.jsonl" || len(got.Klipspringer.ActiveToolCalls) != 1 ||
+		got.Klipspringer.ActiveToolCalls[0].CallID != "c1" {
+		t.Fatalf("pause classification = %+v", got.Klipspringer)
 	}
 	args, err := os.ReadFile(argsPath)
 	if err != nil {
@@ -220,8 +226,10 @@ func TestControllerStateMergesReportedStatus(t *testing.T) {
 		ReadyFile: ready, StepID: "planned-1", RunDir: "/run", State: "planned", Outcome: "completed",
 		Klipspringer: &ReportedKlipspringerStatus{
 			ReadyFile: ready, PID: 4242, SessionID: "ses_live", Alive: true, Paused: true,
+			PauseState: "pending", PausePendingOn: []string{"modelRequest"},
+			ActiveToolCalls: []ReportedActiveToolCall{{CallID: "c1", Tool: "shell", Phase: "start"}},
 			Agent: &ReportedAgentStatus{
-				State: "paused", Verdict: "paused", Alive: true, Paused: true, IdleMs: 42,
+				State: "paused", Verdict: "paused", Alive: true, Paused: true, ActiveRequests: 1, IdleMs: 42,
 				ProgressSeq: 7, LastProgressAt: now.Format(time.RFC3339Nano),
 			},
 		},
@@ -232,7 +240,8 @@ func TestControllerStateMergesReportedStatus(t *testing.T) {
 		t.Fatalf("instances = %+v", state.Instances)
 	}
 	instance := state.Instances[0]
-	if instance.Verdict != string(Paused) || !instance.Paused || instance.State != "paused" ||
+	if instance.Verdict != string(Paused) || !instance.Paused || instance.State != "paused" || instance.PauseState != "pending" ||
+		len(instance.PausePendingOn) != 1 || instance.PausePendingOn[0] != "modelRequest" ||
 		instance.RouteState != "planned" || instance.RouteOutcome != "completed" || instance.Status == nil {
 		t.Fatalf("instance = %+v", instance)
 	}
@@ -258,7 +267,9 @@ func TestMCPPauseResumeAndStatusTools(t *testing.T) {
 	controller.SetStatusReporter(&fakeStatusReporter{report: &ReportedInstanceStatus{
 		ReadyFile: ready, StepID: "planned-1", State: "planned",
 		Klipspringer: &ReportedKlipspringerStatus{PID: 4242, Alive: true, Paused: true,
-			Agent: &ReportedAgentStatus{State: "paused", Verdict: "paused", Alive: true, Paused: true}},
+			PauseState: "pending", PausePendingOn: []string{"tool"},
+			ActiveToolCalls: []ReportedActiveToolCall{{CallID: "c1", Tool: "shell", Phase: "start"}},
+			Agent:           &ReportedAgentStatus{State: "paused", Verdict: "paused", Alive: true, Paused: true}},
 	}})
 	if err := controller.monitor.Scan(context.Background()); err != nil {
 		t.Fatal(err)
@@ -310,8 +321,13 @@ func TestMCPPauseResumeAndStatusTools(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(listed.Instances) != 1 || listed.Instances[0].Verdict != string(Paused) || !listed.Instances[0].Paused ||
-		listed.Instances[0].Status == nil || listed.Instances[0].RouteState != "planned" {
+		listed.Instances[0].PauseState != "pending" || len(listed.Instances[0].PausePendingOn) != 1 ||
+		listed.Instances[0].PausePendingOn[0] != "tool" || listed.Instances[0].Status == nil ||
+		listed.Instances[0].RouteState != "planned" {
 		t.Fatalf("listed = %+v", listed.Instances)
+	}
+	if text := result.Content[0].Text; !strings.Contains(text, "pause: pending (tool)") {
+		t.Fatalf("list_instances text lacks pause classification:\n%s", text)
 	}
 
 	result = toolCall(t, server.URL, "resume_instances", map[string]any{"live_keys": []string{"project-00000001"}})
@@ -326,5 +342,32 @@ func TestMCPPauseResumeAndStatusTools(t *testing.T) {
 	}
 	if len(resumed.Results) != 1 || resumed.Results[0].Outcome != "resumed" || len(pauser.calls) != 2 || pauser.calls[1].paused {
 		t.Fatalf("resume result = %+v calls=%+v", resumed.Results, pauser.calls)
+	}
+}
+
+func TestControllerStateCarriesEffectivePauseState(t *testing.T) {
+	root, live := newRoot(t)
+	leaf := makeLeaf(t, root, "project", "01", "project-00000001")
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	ready := controlReadyFile(t, os.Getpid())
+	writeRow(t, filepath.Join(leaf, "@session"), sessionRow(leaf, "project-00000001", "instance-1", "planning-3", "owner/project#1", ready, now))
+	writeRow(t, filepath.Join(leaf, "@liveness"), livenessRow("instance-1", "working", time.Second, now))
+	writeRow(t, filepath.Join(leaf, "@supervision"), supervisionRow("instance-1", true, now))
+	link(t, live, "project-00000001", leaf)
+
+	controller := testController(t, root, &now, &fakeSteer{}, &fakeRegistry{}, time.Second)
+	if err := controller.monitor.Scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	controller.SetStatusReporter(&fakeStatusReporter{report: &ReportedInstanceStatus{
+		ReadyFile: ready, StepID: "planned-1", State: "planned",
+		Klipspringer: &ReportedKlipspringerStatus{PID: 4242, Alive: true, Paused: true,
+			PauseState: "effective",
+			Agent:      &ReportedAgentStatus{State: "paused", Verdict: "paused", Alive: true, Paused: true, ActiveRequests: 0}},
+	}})
+	state := controller.State(context.Background())
+	if len(state.Instances) != 1 || state.Instances[0].PauseState != "effective" ||
+		len(state.Instances[0].PausePendingOn) != 0 || state.Instances[0].Verdict != string(Paused) {
+		t.Fatalf("instances = %+v", state.Instances)
 	}
 }

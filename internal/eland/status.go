@@ -34,6 +34,7 @@ type ReportedAgentStatus struct {
 	Verdict        string    `json:"verdict"`
 	Alive          bool      `json:"alive"`
 	Paused         bool      `json:"paused"`
+	ActiveRequests int       `json:"activeRequests"`
 	PID            int       `json:"pid,omitempty"`
 	SessionID      string    `json:"sessionId,omitempty"`
 	ProgressSeq    uint64    `json:"progressSeq"`
@@ -43,18 +44,32 @@ type ReportedAgentStatus struct {
 	Model          *ModelRef `json:"model,omitempty"`
 }
 
+// ReportedActiveToolCall is one unclosed tool lifecycle call reported by
+// Klipspringer status.
+type ReportedActiveToolCall struct {
+	CallID string `json:"callId"`
+	Tool   string `json:"tool,omitempty"`
+	Phase  string `json:"phase"`
+	TS     string `json:"ts,omitempty"`
+}
+
 // ReportedKlipspringerStatus is what `klipspringer status --ready-file` prints.
 type ReportedKlipspringerStatus struct {
-	ReadyFile  string                     `json:"readyFile"`
-	PID        int                        `json:"pid"`
-	SessionID  string                     `json:"sessionID"`
-	RunDir     string                     `json:"runDir,omitempty"`
-	Model      string                     `json:"model,omitempty"`
-	Alive      bool                       `json:"alive"`
-	Paused     bool                       `json:"paused"`
-	Processes  map[string]ReportedProcess `json:"processes,omitempty"`
-	Agent      *ReportedAgentStatus       `json:"agent,omitempty"`
-	AgentError string                     `json:"agentError,omitempty"`
+	ReadyFile       string                     `json:"readyFile"`
+	PID             int                        `json:"pid"`
+	SessionID       string                     `json:"sessionID"`
+	RunDir          string                     `json:"runDir,omitempty"`
+	Model           string                     `json:"model,omitempty"`
+	Alive           bool                       `json:"alive"`
+	Paused          bool                       `json:"paused"`
+	PauseState      string                     `json:"pauseState,omitempty"`
+	PausePendingOn  []string                   `json:"pausePendingOn,omitempty"`
+	Processes       map[string]ReportedProcess `json:"processes,omitempty"`
+	ToolsPath       string                     `json:"toolsPath,omitempty"`
+	ToolsError      string                     `json:"toolsError,omitempty"`
+	ActiveToolCalls []ReportedActiveToolCall   `json:"activeToolCalls,omitempty"`
+	Agent           *ReportedAgentStatus       `json:"agent,omitempty"`
+	AgentError      string                     `json:"agentError,omitempty"`
 }
 
 // ReportedInstanceStatus is what `hartebeest status --ready-file --json` prints.
@@ -152,6 +167,10 @@ func mergeReportedStatus(instance *InstanceState, report *ReportedInstanceStatus
 	}
 	if klip.Paused {
 		instance.Paused = true
+	}
+	if klip.PauseState != "" {
+		instance.PauseState = klip.PauseState
+		instance.PausePendingOn = append([]string(nil), klip.PausePendingOn...)
 	}
 	if klip.AgentError != "" {
 		instance.StatusError = klip.AgentError
