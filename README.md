@@ -588,7 +588,7 @@ and storage root.
 | Tool | Arguments | Result |
 |---|---|---|
 | `list_state` | none | Full monitor state: daemon configuration including storage root, last scan, every Klipspringer `_live` instance with its state dir/source and fresh component status collected through Hartebeest, and every Hartebeest run Eland started or adopted (`adopted: true`); a managed exited run is retired only once a ticket settles from it, so a resumed ticket's stale exit remains until its next successful start replaces it; includes the launch-queue status when `--launch-queue` is enabled |
-| `list_instances` | none | Running Klipspringer list: `liveKey`, issue, step, instance, agent, `targetPid`/`supervisorPid`, verdict (including `paused`), leaf, `readyFile`, `stateDir`/`stateSource`, `paused`, `pauseState`/`pausePendingOn`, route `routeState`/`routeOutcome`, and the fresh nested `status` collected through Hartebeest from Klipspringer and Blesbok |
+| `list_instances` | none | Running Klipspringer list: `liveKey`, issue, step, instance, agent, `targetPid`/`supervisorPid`, verdict (including `paused`), leaf, `readyFile`, `stateDir`/`stateSource`, `paused`, Sassaby `controlState`/`controlPendingOn`, route `routeState`/`routeOutcome`, and the fresh nested `status` collected through Hartebeest from Klipspringer and Blesbok |
 | `start_instance` | `run` or `route`; optional `log_path`, `queue`, `issue`, `priority`, `requiredResources`, `operation`, `dependsOn`, `wakeWhen`, `decision_file`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Starts one **Hartebeest** run (or resumes it with `decision_file`), or enqueues it when `queue` is true |
 | `list_queue` | none | Every ticket with `status` (`queued`, `running`, `suspended`, `terminal`), machine `state` and `stateKind`, nested `suspension` or `terminal`, issue, required resources, blockers, position and attempts; unfinished entries come first and terminal rows stay visible |
 | `enqueue_run` | `run`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation`, `dependsOn`, `wakeWhen`, `decision_file`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Enqueues a run resume, or resumes a suspended ticket in place with `decision_file`; a duplicate unfinished request for the issue returns the existing ticket, and an explicit new attempt supersedes it |
@@ -647,15 +647,22 @@ fresh `paused`, route position, state/verdict and liveness fields update the
 instance row, while a refusal is shown as `statusError` without hiding the
 monitor's last-known snapshot.
 
-A paused instance also reports `pauseState` and `pausePendingOn`:
+The current control status comes only from the issue leaf's Sassaby `@control`
+collection written by Klipspringer; Eland never derives it from the flat audit
+file. The newest row for the instance is authoritative:
 
-- `pending` when Blesbok reports an active model request (`activeRequests > 0`)
-  and/or Klipspringer reports an unclosed tool call; `pausePendingOn` names
-  `modelRequest` and/or `tool`.
-- `effective` when paused with no active model request and no active tool call.
-- `unknown` when a required component observation is unavailable; Eland never
-  promotes an unobserved pause to effective.
-- `none` when no pause is requested.
+- `running`: no pause request is active.
+- `pause-requested`: pause accepted, still waiting on a model request/tool or
+  an unconfirmed observation; `controlPendingOn` names `modelRequest` and/or
+  `tool`.
+- `pause-effective`: pause confirmed quiescent.
+- `resume-requested`: resume accepted and waiting for the gate/liveness hold to
+  clear before the observer writes `running`.
+
+Eland reads `@control` during monitor scans and refreshes the current row when
+collecting instance status. Klipspringer's flat `control-events.jsonl` is an
+audit trail only; no fallback status path exists, and a Sassaby failure halts
+the control operation or observer rather than silently continuing.
 
 `stop_instances` resolves each target through its `@session` ready row to the
 ready file and asks Hartebeest to stop it; Hartebeest verifies the process is a

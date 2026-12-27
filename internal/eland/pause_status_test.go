@@ -18,6 +18,16 @@ import (
 	"time"
 )
 
+func writeControlRow(t *testing.T, leaf, instance, state string, pendingOn []string, at time.Time) {
+	t.Helper()
+	writeRow(t, filepath.Join(leaf, "@control"), map[string]any{
+		"v": 1, "eventId": "evt-" + state, "ts": at.UTC().Format(time.RFC3339Nano),
+		"issue": "owner/project#1", "run": "host/run", "host": "target-host",
+		"step": "planning-3", "instance": instance, "agent": "agent-planning",
+		"event": state, "state": state, "pendingOn": pendingOn, "activeRequests": 0,
+	})
+}
+
 func controlReadyFile(t *testing.T, pid int) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "ready.json")
@@ -70,6 +80,7 @@ func TestPausedInstanceIsReportedAndNotWoken(t *testing.T) {
 	paused["state"] = "paused"
 	writeRow(t, filepath.Join(leaf, "@liveness"), paused)
 	writeRow(t, filepath.Join(leaf, "@supervision"), supervisionRow("instance-1", true, now))
+	writeControlRow(t, leaf, "instance-1", "pause-effective", nil, now)
 	link(t, live, "project-00000001", leaf)
 
 	steer := &fakeSteer{}
@@ -79,7 +90,7 @@ func TestPausedInstanceIsReportedAndNotWoken(t *testing.T) {
 		t.Fatal(err)
 	}
 	instances := monitor.Instances()
-	if len(instances) != 1 || instances[0].Verdict != string(Paused) || instances[0].State != "paused" {
+	if len(instances) != 1 || instances[0].Verdict != string(Paused) || instances[0].State != "paused" || instances[0].ControlState != "pause-effective" {
 		t.Fatalf("instances = %+v", instances)
 	}
 	if len(steer.calls) != 0 || len(registry.rows) != 0 {
@@ -100,6 +111,7 @@ func TestControllerSetPausedUsesTheStepPauserAndLogs(t *testing.T) {
 	pauser := &fakePauser{}
 	registry := &fakeRegistry{}
 	controller := testController(t, root, &now, &fakeSteer{}, registry, time.Second)
+	writeControlRow(t, leaf, "instance-1", "pause-requested", []string{"tool"}, now)
 	controller.SetStepPauser(pauser)
 	if err := controller.monitor.Scan(context.Background()); err != nil {
 		t.Fatal(err)
@@ -222,6 +234,7 @@ func TestControllerStateMergesReportedStatus(t *testing.T) {
 	if err := controller.monitor.Scan(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	writeControlRow(t, leaf, "instance-1", "pause-requested", []string{"modelRequest"}, now)
 	reporter := &fakeStatusReporter{report: &ReportedInstanceStatus{
 		ReadyFile: ready, StepID: "planned-1", RunDir: "/run", State: "planned", Outcome: "completed",
 		Klipspringer: &ReportedKlipspringerStatus{
@@ -240,8 +253,8 @@ func TestControllerStateMergesReportedStatus(t *testing.T) {
 		t.Fatalf("instances = %+v", state.Instances)
 	}
 	instance := state.Instances[0]
-	if instance.Verdict != string(Paused) || !instance.Paused || instance.State != "paused" || instance.PauseState != "pending" ||
-		len(instance.PausePendingOn) != 1 || instance.PausePendingOn[0] != "modelRequest" ||
+	if instance.Verdict != string(Paused) || !instance.Paused || instance.State != "paused" ||
+		instance.ControlState != "pause-requested" || len(instance.ControlPendingOn) != 1 || instance.ControlPendingOn[0] != "modelRequest" ||
 		instance.RouteState != "planned" || instance.RouteOutcome != "completed" || instance.Status == nil {
 		t.Fatalf("instance = %+v", instance)
 	}
@@ -263,6 +276,7 @@ func TestMCPPauseResumeAndStatusTools(t *testing.T) {
 	registry := &fakeRegistry{}
 	pauser := &fakePauser{}
 	controller := testController(t, root, &now, &fakeSteer{}, registry, time.Second)
+	writeControlRow(t, leaf, "instance-1", "pause-requested", []string{"tool"}, now)
 	controller.SetStepPauser(pauser)
 	controller.SetStatusReporter(&fakeStatusReporter{report: &ReportedInstanceStatus{
 		ReadyFile: ready, StepID: "planned-1", State: "planned",
@@ -321,13 +335,13 @@ func TestMCPPauseResumeAndStatusTools(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(listed.Instances) != 1 || listed.Instances[0].Verdict != string(Paused) || !listed.Instances[0].Paused ||
-		listed.Instances[0].PauseState != "pending" || len(listed.Instances[0].PausePendingOn) != 1 ||
-		listed.Instances[0].PausePendingOn[0] != "tool" || listed.Instances[0].Status == nil ||
+		listed.Instances[0].ControlState != "pause-requested" || len(listed.Instances[0].ControlPendingOn) != 1 ||
+		listed.Instances[0].ControlPendingOn[0] != "tool" || listed.Instances[0].Status == nil ||
 		listed.Instances[0].RouteState != "planned" {
 		t.Fatalf("listed = %+v", listed.Instances)
 	}
-	if text := result.Content[0].Text; !strings.Contains(text, "pause: pending (tool)") {
-		t.Fatalf("list_instances text lacks pause classification:\n%s", text)
+	if text := result.Content[0].Text; !strings.Contains(text, "control: pause-requested (tool)") {
+		t.Fatalf("list_instances text lacks control state:\n%s", text)
 	}
 
 	result = toolCall(t, server.URL, "resume_instances", map[string]any{"live_keys": []string{"project-00000001"}})
@@ -359,6 +373,7 @@ func TestControllerStateCarriesEffectivePauseState(t *testing.T) {
 	if err := controller.monitor.Scan(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	writeControlRow(t, leaf, "instance-1", "pause-effective", nil, now)
 	controller.SetStatusReporter(&fakeStatusReporter{report: &ReportedInstanceStatus{
 		ReadyFile: ready, StepID: "planned-1", State: "planned",
 		Klipspringer: &ReportedKlipspringerStatus{PID: 4242, Alive: true, Paused: true,
@@ -366,8 +381,8 @@ func TestControllerStateCarriesEffectivePauseState(t *testing.T) {
 			Agent:      &ReportedAgentStatus{State: "paused", Verdict: "paused", Alive: true, Paused: true, ActiveRequests: 0}},
 	}})
 	state := controller.State(context.Background())
-	if len(state.Instances) != 1 || state.Instances[0].PauseState != "effective" ||
-		len(state.Instances[0].PausePendingOn) != 0 || state.Instances[0].Verdict != string(Paused) {
+	if len(state.Instances) != 1 || state.Instances[0].ControlState != "pause-effective" ||
+		len(state.Instances[0].ControlPendingOn) != 0 || state.Instances[0].Verdict != string(Paused) {
 		t.Fatalf("instances = %+v", state.Instances)
 	}
 }

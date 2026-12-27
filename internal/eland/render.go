@@ -49,10 +49,10 @@ func renderInstances(instances []InstanceState) string {
 		if instance.Paused {
 			out.WriteString("paused: true\n")
 		}
-		if instance.PauseState != "" && instance.PauseState != "none" {
-			fmt.Fprintf(&out, "pause: %s", instance.PauseState)
-			if len(instance.PausePendingOn) > 0 {
-				fmt.Fprintf(&out, " (%s)", strings.Join(instance.PausePendingOn, ", "))
+		if instance.ControlState != "" {
+			fmt.Fprintf(&out, "control: %s", instance.ControlState)
+			if len(instance.ControlPendingOn) > 0 {
+				fmt.Fprintf(&out, " (%s)", strings.Join(instance.ControlPendingOn, ", "))
 			}
 			out.WriteString("\n")
 		}

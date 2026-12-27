@@ -168,10 +168,6 @@ func mergeReportedStatus(instance *InstanceState, report *ReportedInstanceStatus
 	if klip.Paused {
 		instance.Paused = true
 	}
-	if klip.PauseState != "" {
-		instance.PauseState = klip.PauseState
-		instance.PausePendingOn = append([]string(nil), klip.PausePendingOn...)
-	}
 	if klip.AgentError != "" {
 		instance.StatusError = klip.AgentError
 	}

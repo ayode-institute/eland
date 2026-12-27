@@ -125,6 +125,29 @@ type InterventionRow struct {
 	Source          string `json:"source,omitempty"`
 }
 
+// ControlRow is one append-only Sassaby @control state transition. The newest
+// row for an instance is its authoritative control status.
+type ControlRow struct {
+	V               int                      `json:"v"`
+	EventID         string                   `json:"eventId,omitempty"`
+	TS              string                   `json:"ts"`
+	Issue           string                   `json:"issue,omitempty"`
+	Run             string                   `json:"run,omitempty"`
+	Host            string                   `json:"host,omitempty"`
+	Step            string                   `json:"step,omitempty"`
+	Instance        string                   `json:"instance,omitempty"`
+	Agent           string                   `json:"agent,omitempty"`
+	Event           string                   `json:"event"`
+	State           string                   `json:"state"`
+	PreviousState   string                   `json:"previousState,omitempty"`
+	PendingOn       []string                 `json:"pendingOn,omitempty"`
+	ActiveRequests  int                      `json:"activeRequests"`
+	ActiveToolCalls []ReportedActiveToolCall `json:"activeToolCalls,omitempty"`
+	RequestID       string                   `json:"requestId,omitempty"`
+	Source          string                   `json:"source,omitempty"`
+	Reason          string                   `json:"reason,omitempty"`
+}
+
 // Version is the Eland release reported by the MCP handshake and list_state.
 const Version = "0.5.0"
 
