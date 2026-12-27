@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "assistant": {
+    "enabled": true,
+    "role": "oribi-assistant",
+    "model": "example/assistant-model",
+    "effort": "high",
+    "agents": "/home/operator/.config/eland/assistant/agents.json",
+    "report": "/home/operator/.config/eland/assistant/model-validation-report.json",
+    "roleDocument": "/home/operator/.config/eland/assistant/role.md",
+    "access": "mirror",
+    "turnTimeout": "10m",
+    "maxTurns": 24,
+    "klipspringer": "/home/operator/projects/klipspringer/bin/klipspringer"
+  }
+}
