@@ -49,6 +49,13 @@ func renderInstances(instances []InstanceState) string {
 		if instance.Paused {
 			out.WriteString("paused: true\n")
 		}
+		if instance.PauseState != "" && instance.PauseState != "none" {
+			fmt.Fprintf(&out, "pause: %s", instance.PauseState)
+			if len(instance.PausePendingOn) > 0 {
+				fmt.Fprintf(&out, " (%s)", strings.Join(instance.PausePendingOn, ", "))
+			}
+			out.WriteString("\n")
+		}
 		if instance.RouteState != "" {
 			fmt.Fprintf(&out, "route: %s", instance.RouteState)
 			if instance.RouteOutcome != "" {
