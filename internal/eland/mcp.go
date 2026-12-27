@@ -207,7 +207,7 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 		if err := noArguments(call.Arguments); err != nil {
 			return mcpToolResult{}, err
 		}
-		state := server.controller.State()
+		state := server.controller.State(ctx)
 		state.Hartebeest = server.hartebeest.State()
 		if server.launchQueue != nil {
 			queue := server.launchQueue.Status()
@@ -490,7 +490,7 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 		if err := noArguments(call.Arguments); err != nil {
 			return mcpToolResult{}, err
 		}
-		state := server.controller.State()
+		state := server.controller.State(ctx)
 		return toolResult(
 			renderInstances(state.Instances),
 			map[string]any{"instances": state.Instances},
@@ -568,6 +568,22 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 			return mcpToolResult{}, err
 		}
 		return toolResult(renderKlipspringerStops(results), map[string]any{"results": results}), nil
+	case "pause_instances", "resume_instances":
+		var arguments struct {
+			LiveKeys  []string `json:"live_keys"`
+			Instances []string `json:"instances"`
+			All       bool     `json:"all"`
+		}
+		if err := decodeStrict(call.Arguments, &arguments); err != nil {
+			return mcpToolResult{}, err
+		}
+		results, err := server.controller.SetPaused(ctx, PauseRequest{
+			LiveKeys: arguments.LiveKeys, Instances: arguments.Instances, All: arguments.All,
+		}, call.Name == "pause_instances")
+		if err != nil {
+			return mcpToolResult{}, err
+		}
+		return toolResult(renderPauseResults(results), map[string]any{"results": results}), nil
 	case "stop_runs":
 		var arguments struct {
 			Runs  []string `json:"runs"`
@@ -591,12 +607,12 @@ func mcpTools() []mcpTool {
 	return []mcpTool{
 		{
 			Name:        "list_state",
-			Description: "Return Eland's full monitor state: daemon configuration, last scan, and every active or managed instance with its verdict, idle time, last action and wake cooldown.",
+			Description: "Return Eland's full monitor state: daemon configuration, last scan, and every active or managed instance with its verdict (including paused), route position, fresh component status from Hartebeest/Klipspringer/Blesbok, idle time, last action and wake cooldown.",
 			InputSchema: emptySchema(),
 		},
 		{
 			Name:        "list_instances",
-			Description: "List the running Klipspringer instances from the Sassaby _live claims plus children Eland started. This is not a process-table scan.",
+			Description: "List the running Klipspringer instances from the Sassaby _live claims plus children Eland started, collecting fresh status through Hartebeest for each live instance. This is not a process-table scan.",
 			InputSchema: emptySchema(),
 		},
 		{
@@ -833,6 +849,32 @@ func mcpTools() []mcpTool {
 					"instances": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Instance ids from list_instances to stop"},
 					"all":       map[string]any{"type": "boolean", "description": "Stop every running instance"},
 					"force":     map[string]any{"type": "boolean", "description": "Send SIGKILL if SIGINT does not exit within the stop timeout"},
+				},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "pause_instances",
+			Description: "Pause one or more live steps at their next response/tool boundary by live key or instance id, or all of them. Asks Hartebeest to pause the step through Klipspringer, which records the pause on the Blesbok liveness observer; processes are not frozen.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"live_keys": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Sassaby _live claim keys to pause"},
+					"instances": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Instance ids from list_instances to pause"},
+					"all":       map[string]any{"type": "boolean", "description": "Pause every running instance"},
+				},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "resume_instances",
+			Description: "Resume one or more paused live steps by live key or instance id, or all of them. Asks Hartebeest to release the Klipspringer pause gate and resume the Blesbok liveness observer.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"live_keys": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Sassaby _live claim keys to resume"},
+					"instances": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Instance ids from list_instances to resume"},
+					"all":       map[string]any{"type": "boolean", "description": "Resume every paused instance"},
 				},
 				"additionalProperties": false,
 			},

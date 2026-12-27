@@ -39,10 +39,10 @@ func run() int {
 	interval := flag.Duration("interval", 30*time.Second, "how often to scan _live")
 	staleAfter := flag.Duration("stale-after", 40*time.Second, "age after which a liveness or supervision row is unobservable")
 	cooldown := flag.Duration("wake-cooldown", 10*time.Minute, "minimum interval between wakes for one stuck instance")
-	commandTimeout := flag.Duration("command-timeout", 15*time.Second, "timeout for one Hartebeest steer")
+	commandTimeout := flag.Duration("command-timeout", 15*time.Second, "timeout for one Hartebeest steer or pause/resume command")
 	startGrace := flag.Duration("start-grace", 2*time.Second, "how long start_instance waits before reporting the Hartebeest process started")
 	stopTimeout := flag.Duration("stop-timeout", 30*time.Second, "how long a stop waits after SIGINT")
-	hartebeest := flag.String("hartebeest", "hartebeest", "hartebeest executable used for plan, run, resume, steer and stop")
+	hartebeest := flag.String("hartebeest", "hartebeest", "hartebeest executable used for plan, run, resume, steer, pause, resume, status and stop")
 	assistantDefault, assistantDefaultErr := eland.DefaultAssistantConfigPath()
 	if assistantDefaultErr != nil {
 		log.Printf("eland: assistant config path: %v", assistantDefaultErr)
@@ -156,6 +156,8 @@ func run() int {
 	controller := eland.NewController(monitor, eland.SassabyRegistry{}, host, cfg.Run, *stopTimeout, log.Default())
 	controller.SetLeaseInspector(leaseInspector)
 	controller.SetStepStopper(eland.HartebeestStopper{Binary: *hartebeest, Timeout: *stopTimeout})
+	controller.SetStepPauser(eland.HartebeestPauser{Binary: *hartebeest, Timeout: *commandTimeout})
+	controller.SetStatusReporter(eland.HartebeestStatusReporter{Binary: *hartebeest, Timeout: *commandTimeout})
 	hartebeestController := eland.NewHartebeestController(monitor, eland.SassabyRegistry{},
 		*hartebeest, host, cfg.Run, *startGrace, *stopTimeout, log.Default())
 	hartebeestController.SetLeaseInspector(*storageRoot, leaseInspector)
