@@ -318,10 +318,15 @@ would read; Eland says so in its log.
 `.agents/board/` the host may run. When `queue.ensure` is true, Eland composes
 each root's enabled `transition-handlers.json` into
 `<storageRoot>/.build/queue-handlers.json` and starts Nyala with that one
-registry. A project whose `transition-map.json` sets `enabled: false` is skipped;
-duplicate kinds are refused; a relative handler `program` resolves against the
-project root. The project's `enqueue-transition.sh` is the per-route hook; the
-route's frozen announcement selects it.
+registry. The worker is also given the Sassaby control socket resolved by
+`RegistryControlSocket` (`mount.controlSocket`, or
+`<storageRoot>/.sassaby/control.sock` when `mount.ensure` is true) through
+`--sassaby-socket`, because Nyala's transactional queue writes require it; a
+`queue.ensure` configuration with no resolvable socket is refused. A project
+whose `transition-map.json` sets `enabled: false` is skipped; duplicate kinds
+are refused; a relative handler `program` resolves against the project root.
+The project's `enqueue-transition.sh` is the per-route hook; the route's frozen
+announcement selects it.
 
 An entry admitted with `dependsOn` is suspended with `reason: dependency` and is
 not started. It carries the dependency reference and the terminal condition that
@@ -743,7 +748,7 @@ and the assistant configuration with `--assistant-config`.
 
 | File | Read by | Purpose |
 |---|---|---|
-| `~/.config/eland/registry.json` | Eland | the Sassaby registry: `version` (must be 1), `registryDirectory`, optional `storageRoot` and `projects[]`, an optional `mount` block (`ensure`, `sassaby`, `sourceDirectory`, `controlSocket`, `maxPadding`, `maxBytes`, `waitSeconds`, `logPath`) and an optional `queue` block (`ensure`, `binary`, `storeRoot`, `concurrency`, `pidFile`, `logPath`, `waitMillis`). With `mount.ensure`, Eland starts the mount and waits for the kernel to report `fuse.sassaby`; without it, a non-mounted root is reported and Eland continues only when the operator manages the mount elsewhere. `queue.ensure` requires at least one project handler. |
+| `~/.config/eland/registry.json` | Eland | the Sassaby registry: `version` (must be 1), `registryDirectory`, optional `storageRoot` and `projects[]`, an optional `mount` block (`ensure`, `sassaby`, `sourceDirectory`, `controlSocket`, `maxPadding`, `maxBytes`, `waitSeconds`, `logPath`) and an optional `queue` block (`ensure`, `binary`, `storeRoot`, `concurrency`, `pidFile`, `logPath`, `waitMillis`). With `mount.ensure`, Eland starts the mount and waits for the kernel to report `fuse.sassaby`; without it, a non-mounted root is reported and Eland continues only when the operator manages the mount elsewhere. `queue.ensure` requires at least one project handler and a Sassaby control socket (`mount.controlSocket`, or derived when `mount.ensure` is true), which Eland passes to the Nyala worker as `--sassaby-socket`. |
 | `~/.config/eland/assistant.json` | Eland | optional assistant sessions: `version` (must be 1) and an `assistant` object (`enabled`, `role`, `model`, `effort`, `agents`, `report`, `roleDocument`, `access`, `turnTimeout`, `maxTurns`, `klipspringer`). Disabled when absent; invalid or read-only configuration is refused. |
 | `~/.config/eland/runtime.json` | Hartebeest, from the same operator directory | the local runtime policy: `tmpRoot`, a `binaries` block (`klipspringer`, `blesbok`, `opencode`) and ordered `childEnvironment` entries. Optional; absent means the built-in defaults. |
 

@@ -9,12 +9,14 @@ package eland
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -31,6 +33,48 @@ func fakeWorker(t *testing.T, dir string) string {
 	return path
 }
 
+// fakeWorkerRecordingArgs writes the arguments it was launched with beside the
+// script, so a test can assert the exact Nyala command Eland built.
+func fakeWorkerRecordingArgs(t *testing.T, dir string) string {
+	t.Helper()
+	path := filepath.Join(dir, "nyala-recording")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\nwhile true; do sleep 1; done\n"
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func workerArgs(t *testing.T, binary string) []string {
+	t.Helper()
+	raw, err := os.ReadFile(binary + ".args")
+	if err != nil {
+		t.Fatalf("worker arguments: %v", err)
+	}
+	return strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
+}
+
+func killWorker(t *testing.T, config RegistryConfig) {
+	t.Helper()
+	raw, err := os.ReadFile(queuePIDFile(config))
+	if err != nil {
+		return
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil {
+		return
+	}
+	if process, err := os.FindProcess(pid); err == nil {
+		_ = process.Kill()
+		for i := 0; i < 50; i++ {
+			if err := process.Signal(syscall.Signal(0)); err != nil {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+}
+
 // TestEnsureQueueWorkerRefusesWithoutProjects pins the configuration rule: a
 // worker with no project handlers would refuse every job it claimed.
 func TestEnsureQueueWorkerRefusesWithoutProjects(t *testing.T) {
@@ -40,6 +84,7 @@ func TestEnsureQueueWorkerRefusesWithoutProjects(t *testing.T) {
 	t.Cleanup(func() { queueMountCheck = previousCheck })
 	err := EnsureQueueWorker(RegistryConfig{
 		RegistryDirectory: t.TempDir(),
+		Mount:             MountConfig{ControlSocket: "/run/sassaby.sock"},
 		Queue:             QueueConfig{Ensure: true},
 	}, logger)
 	if err == nil || !strings.Contains(err.Error(), "project") {
@@ -107,6 +152,7 @@ func TestEnsureQueueWorkerLaunchesOnceAndAttaches(t *testing.T) {
 		RegistryDirectory: dir,
 		StorageRoot:       filepath.Join(dir, "state"),
 		Projects:          []string{project},
+		Mount:             MountConfig{ControlSocket: filepath.Join(dir, "sassaby.sock")},
 		Queue: QueueConfig{
 			Ensure:     true,
 			Binary:     fakeWorker(t, dir),
@@ -304,5 +350,100 @@ func TestComposeQueueHandlersRefusesDuplicateKind(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "already declared") {
 		t.Fatalf("duplicate kind error = %v", err)
+	}
+}
+
+// TestEnsureQueueWorkerPassesSassabySocket is the worker-start contract: Nyala's
+// transactional queue requires the Sassaby control socket, and Eland passes the
+// resolved socket explicitly whether configured or derived from mount.ensure.
+func TestEnsureQueueWorkerPassesSassabySocket(t *testing.T) {
+	previousCheck := queueMountCheck
+	queueMountCheck = func(string) (string, error) { return "/mount", nil }
+	t.Cleanup(func() { queueMountCheck = previousCheck })
+
+	dir := t.TempDir()
+	project := filepath.Join(dir, "oribi")
+	writeProjectBoard(t, project, true, "board-transition-oribi")
+	cases := []struct {
+		name          string
+		controlSocket string
+		derive        bool
+	}{
+		{name: "explicit control socket", controlSocket: filepath.Join(dir, "configured.sock")},
+		{name: "derived from mount ensure", derive: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			workdir := t.TempDir()
+			storageRoot := filepath.Join(workdir, "state")
+			binary := fakeWorkerRecordingArgs(t, workdir)
+			mount := MountConfig{ControlSocket: tc.controlSocket}
+			want := tc.controlSocket
+			if tc.derive {
+				mount = MountConfig{Ensure: true}
+				want = filepath.Join(storageRoot, ".sassaby", "control.sock")
+			}
+			config := RegistryConfig{
+				RegistryDirectory: dir,
+				StorageRoot:       storageRoot,
+				Projects:          []string{project},
+				Mount:             mount,
+				Queue: QueueConfig{
+					Ensure:     true,
+					Binary:     binary,
+					StoreRoot:  dir,
+					WaitMillis: 200,
+				},
+			}
+			if err := EnsureQueueWorker(config, log.New(io.Discard, "", 0)); err != nil {
+				t.Fatalf("EnsureQueueWorker() error = %v", err)
+			}
+			t.Cleanup(func() { killWorker(t, config) })
+			args := workerArgs(t, binary)
+			found := false
+			for i, arg := range args {
+				if arg == "--sassaby-socket" {
+					found = true
+					if i+1 >= len(args) || args[i+1] != want {
+						t.Fatalf("--sassaby-socket value = %q, want %q (args %v)", args[i+1:], want, args)
+					}
+				}
+			}
+			if !found {
+				t.Fatalf("worker args %v do not pass --sassaby-socket %s", args, want)
+			}
+		})
+	}
+}
+
+// TestEnsureQueueWorkerRefusesWithoutControlSocket pins the refusal: a
+// transactional Nyala worker cannot run without a control socket, so Eland
+// names the missing configuration instead of launching a worker that exits.
+func TestEnsureQueueWorkerRefusesWithoutControlSocket(t *testing.T) {
+	previousCheck := queueMountCheck
+	queueMountCheck = func(string) (string, error) { return "/mount", nil }
+	t.Cleanup(func() { queueMountCheck = previousCheck })
+
+	dir := t.TempDir()
+	project := filepath.Join(dir, "oribi")
+	writeProjectBoard(t, project, true, "board-transition-oribi")
+	binary := fakeWorkerRecordingArgs(t, dir)
+	config := RegistryConfig{
+		RegistryDirectory: dir,
+		StorageRoot:       filepath.Join(dir, "state"),
+		Projects:          []string{project},
+		Queue: QueueConfig{
+			Ensure:     true,
+			Binary:     binary,
+			StoreRoot:  dir,
+			WaitMillis: 200,
+		},
+	}
+	err := EnsureQueueWorker(config, log.New(io.Discard, "", 0))
+	if !errors.Is(err, ErrRegistryConfig) || !strings.Contains(err.Error(), "control socket") {
+		t.Fatalf("EnsureQueueWorker() error = %v, want ErrRegistryConfig naming the control socket", err)
+	}
+	if _, statErr := os.Stat(binary + ".args"); !os.IsNotExist(statErr) {
+		t.Fatalf("worker was launched without a control socket (stat error %v)", statErr)
 	}
 }
