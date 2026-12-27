@@ -13,6 +13,7 @@ package view
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -566,14 +567,80 @@ func (s *Service) RemoveTerminalLink(bucket, key string) error {
 	if err != nil {
 		return err
 	}
+	var remove func(string) error
 	switch bucket {
 	case registry.SucceededDirectory, "succeeded":
-		return root.RemoveSucceeded(key)
+		remove = root.RemoveSucceeded
 	case registry.ClosedDirectory, "closed":
-		return root.RemoveClosed(key)
+		remove = root.RemoveClosed
 	default:
 		return fmt.Errorf("remove: unknown terminal index %q", bucket)
 	}
+	err = remove(key)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	// A queue cancellation can mark the current attempt terminal while the
+	// run writer's link still sits in a suspended index. That link is stale,
+	// and the completed row cannot leave the board until it is acknowledged.
+	// Clear it only when the leaf's current writer record is terminal.
+	leaf, findErr := linkedSuspendedLeaf(root, key)
+	if findErr != nil {
+		return findErr
+	}
+	if leaf == nil {
+		return err
+	}
+	terminal, terminalErr := terminalLeaf(leaf)
+	if terminalErr != nil || !terminal {
+		return err
+	}
+	removed, removeErr := root.RemoveStaleSuspendedLink(key)
+	if removeErr != nil {
+		return removeErr
+	}
+	if removed == "" {
+		return err
+	}
+	return nil
+}
+
+// linkedSuspendedLeaf returns the leaf named by key in _attention or _waiting,
+// or nil when neither index carries a readable link for it.
+func linkedSuspendedLeaf(root *registry.Root, key string) (*registry.Leaf, error) {
+	for _, links := range []func() ([]registry.Live, error){root.AttentionLinks, root.WaitingLinks} {
+		entries, err := links()
+		if err != nil {
+			return nil, err
+		}
+		for _, link := range entries {
+			if link.Key == key && link.Err == nil && link.Leaf != nil {
+				return link.Leaf, nil
+			}
+		}
+	}
+	return nil, nil
+}
+
+// terminalLeaf reports whether the leaf's current writer record is a terminal
+// workflow, preferring the newer @attempts projection over a stale snapshot.
+func terminalLeaf(leaf *registry.Leaf) (bool, error) {
+	current, err := leaf.Current()
+	if err != nil {
+		return false, err
+	}
+	workflow := current.Workflow
+	attempt, err := leaf.CurrentAttempt()
+	if err != nil {
+		return false, err
+	}
+	if attempt != nil && attemptOutranksWorkflow(workflow, *attempt) {
+		workflow = workflowFromAttempt(*attempt)
+	}
+	return workflow != nil && workflow.Status == records.StatusTerminal && workflow.Terminal != nil, nil
 }
 
 type VerifyResult struct {

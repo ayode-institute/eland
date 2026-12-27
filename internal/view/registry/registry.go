@@ -1295,6 +1295,23 @@ func (r *Root) RemoveClosed(key string) error {
 	return r.removeIndexLink(closedDirectory, key)
 }
 
+// RemoveStaleSuspendedLink unlinks key from _attention or _waiting and returns
+// the index directory it was removed from. It is the cleanup path for a stale
+// suspended link whose leaf's current writer record is terminal; the caller
+// establishes terminality first. An absent link in both indexes returns "".
+func (r *Root) RemoveStaleSuspendedLink(key string) (string, error) {
+	for _, directory := range []string{attentionDirectory, waitingDirectory} {
+		err := r.removeIndexLink(directory, key)
+		if err == nil {
+			return directory, nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return "", err
+		}
+	}
+	return "", nil
+}
+
 func (r *Root) removeIndexLink(directory, key string) error {
 	if strings.TrimSpace(key) == "" || key != filepath.Base(key) || key == "." || key == ".." {
 		return fmt.Errorf("%w: %q is not a %s key", ErrRoot, key, directory)

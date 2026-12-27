@@ -711,8 +711,11 @@ validates against. The tools cover the live fleet view, one issue's full view,
 liveness checks, current and historical questions, agent/run indexes,
 interventions, per-row records/logs/history/journal/analysis/graph, and the
 suspended answer context. `remove_terminal_link` is the only registry mutation
-exposed to Oribi. Legacy verify flags are retired: `eland verify --sassaby-root
-DIR [--storage-root DIR] [--json]` is the storage-v2 verification command.
+exposed to Oribi; it removes a terminal acknowledgement link (`_succeeded` or
+`_closed`) and, when that link is absent for a terminal leaf, clears the leaf's
+stale `_attention` or `_waiting` link. Legacy verify flags are retired: `eland
+verify --sassaby-root DIR [--storage-root DIR] [--json]` is the storage-v2
+verification command.
 
 ## Flags
 
