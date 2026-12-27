@@ -2,8 +2,10 @@
 
 Eland supervises the Klipspringer instances that currently hold a Sassaby live
 claim. It watches their local state snapshots on a repeating timer, wakes a live
-but stalled instance through Hartebeest's established `steer` path, and
-writes its supervision actions to the issue leaf as `@interventions`.
+but stalled instance through Hartebeest's established `steer` path, pauses or
+resumes live steps through Hartebeest, collects each live instance's component
+status through Hartebeest, Klipspringer and Blesbok, and writes its supervision
+actions to the issue leaf as `@interventions`.
 
 Eland is deliberately small. It does not author routes itself, dispatch work,
 assign agents or models for route steps, scan run directories for instances, or
@@ -65,7 +67,7 @@ For each entry in `_live`, Eland:
    `<storage-root>/<project>/<issue>/state`;
 4. reads `liveness.json` and `supervision.json` into the existing liveness and
    supervision row shapes;
-5. decides whether the instance is healthy, stalled, dead, or unobservable;
+5. decides whether the instance is healthy, paused, stalled, dead, or unobservable;
 6. for a `stalled` instance that is not freshly reported dead, runs:
 
    ```sh
@@ -445,6 +447,8 @@ Eland trusts the established records rather than inventing a second timeout:
 
 - `liveness.json.verdict` (or legacy `@liveness.verdict`) `== "working"` →
   **healthy**.
+- `liveness.json.verdict == "paused"` → **paused**; a deliberate pause holds the
+  instance and never triggers a wake.
 - `liveness.json.verdict == "stalled"` → **stalled**.
 - `liveness.json.verdict == "dead"` → **dead**.
 - A fresh `supervision.json.alive == false` → **dead**, even if the liveness
@@ -583,8 +587,8 @@ and storage root.
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `list_state` | none | Full monitor state: daemon configuration including storage root, last scan, every Klipspringer `_live` instance with its state dir/source, and every Hartebeest run Eland started or adopted (`adopted: true`); a managed exited run is retired only once a ticket settles from it, so a resumed ticket's stale exit remains until its next successful start replaces it; includes the launch-queue status when `--launch-queue` is enabled |
-| `list_instances` | none | Lightweight running Klipspringer list: `liveKey`, issue, step, instance, agent, `targetPid`/`supervisorPid`, verdict, leaf, `readyFile`, `stateDir`/`stateSource` |
+| `list_state` | none | Full monitor state: daemon configuration including storage root, last scan, every Klipspringer `_live` instance with its state dir/source and fresh component status collected through Hartebeest, and every Hartebeest run Eland started or adopted (`adopted: true`); a managed exited run is retired only once a ticket settles from it, so a resumed ticket's stale exit remains until its next successful start replaces it; includes the launch-queue status when `--launch-queue` is enabled |
+| `list_instances` | none | Running Klipspringer list: `liveKey`, issue, step, instance, agent, `targetPid`/`supervisorPid`, verdict (including `paused`), leaf, `readyFile`, `stateDir`/`stateSource`, `paused`, route `routeState`/`routeOutcome`, and the fresh nested `status` collected through Hartebeest from Klipspringer and Blesbok |
 | `start_instance` | `run` or `route`; optional `log_path`, `queue`, `issue`, `priority`, `requiredResources`, `operation`, `dependsOn`, `wakeWhen`, `decision_file`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Starts one **Hartebeest** run (or resumes it with `decision_file`), or enqueues it when `queue` is true |
 | `list_queue` | none | Every ticket with `status` (`queued`, `running`, `suspended`, `terminal`), machine `state` and `stateKind`, nested `suspension` or `terminal`, issue, required resources, blockers, position and attempts; unfinished entries come first and terminal rows stay visible |
 | `enqueue_run` | `run`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation`, `dependsOn`, `wakeWhen`, `decision_file`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Enqueues a run resume, or resumes a suspended ticket in place with `decision_file`; a duplicate unfinished request for the issue returns the existing ticket, and an explicit new attempt supersedes it |
@@ -598,6 +602,8 @@ and storage root.
 | `assistant_status` | `session_id` | Returns the session state, pending/error text, conversation messages and proposed options |
 | `assistant_select` | `session_id`, `label`, `answer` | Records the option the operator chose before answer submission |
 | `assistant_stop` | `session_id` | Stops one assistant session and its Klipspringer observer process |
+| `pause_instances` | `live_keys`, `instances`, or `all` | Asks Hartebeest to pause the step at its next response/tool boundary; processes are not frozen |
+| `resume_instances` | `live_keys`, `instances`, or `all` | Asks Hartebeest to release the step's pause gate and resume liveness |
 | `stop_instances` | `live_keys`, `instances`, or `all`; optional `force` | Asks Hartebeest to stop the step, then reports whether the route's lease was released |
 | `stop_runs` | `runs` or `all`; optional `force` | Stops Hartebeest runs by SIGINT, then reports whether the lease was released |
 
@@ -622,6 +628,24 @@ short startup grace, then returns the Hartebeest pid, mode, run/route, log path,
 start time, and the leaf/issue when the run record names them. The Hartebeest
 process survives an Eland exit.
 
+`pause_instances` and `resume_instances` resolve targets through the same
+`_live` view and ready-file path as `stop_instances`, then run
+`hartebeest pause --ready-file <path>` or `hartebeest resume --ready-file
+<path>`. Hartebeest reaches Klipspringer, which posts the launcher-authenticated
+Blesbok liveness control and publishes or clears the boundary gate. Eland logs
+`pause-issued`/`resume-issued` and the matching `-succeeded`/`-failed` row; a
+`refused` outcome never suppresses the instance. Pausing is cooperative and
+does not freeze a process.
+
+`list_state` and `list_instances` collect fresh status for each live instance by
+running `hartebeest status --ready-file <path> --json`. Hartebeest combines its
+route journal position with `klipspringer status --ready-file <path>`, which
+reports process liveness, the pause gate, and Blesbok's authenticated
+`GET /v1/agent/status` snapshot. The nested `status` field carries that report;
+fresh `paused`, route position, state/verdict and liveness fields update the
+instance row, while a refusal is shown as `statusError` without hiding the
+monitor's last-known snapshot.
+
 `stop_instances` resolves each target through its `@session` ready row to the
 ready file and asks Hartebeest to stop it; Hartebeest verifies the process is a
 Klipspringer `run` and signals it. Eland logs `stop-issued` and
@@ -644,8 +668,8 @@ The structured result carries the lease id, resources, expiry and error, and the
 intervention log records the same outcome. A plain `stopped` is never returned
 for a stale lease.
 
-Start and stop actions are appended to the same `@interventions` collection as
-automatic wakes, with `source: "mcp"`.
+Start, pause/resume and stop actions are appended to the same `@interventions`
+collection as automatic wakes, with `source: "mcp"`.
 
 At startup Eland adopts running Hartebeest `run`/`resume`/`plan` processes whose
 run leaf is under `--sassaby-root`. It finds a `run`/`resume` from `--run`, or
@@ -666,8 +690,8 @@ without starting a duplicate writer. `list_state` marks an adopted run with
 | `--interval` | `30s` | scan cadence |
 | `--stale-after` | `40s` | age after which a liveness/supervision row is unobservable |
 | `--wake-cooldown` | `10m` | minimum interval between wakes for one stuck instance |
-| `--command-timeout` | `15s` | timeout for one Hartebeest `steer` |
-| `--hartebeest` | `hartebeest` | Hartebeest executable used for plan, run, resume, steer and stop |
+| `--command-timeout` | `15s` | timeout for one Hartebeest `steer`, pause/resume or status command |
+| `--hartebeest` | `hartebeest` | Hartebeest executable used for plan, run, resume, steer, pause/resume, status and stop |
 | `--assistant-config` | `~/.config/eland/assistant.json` | optional assistant session configuration; empty disables assistant sessions |
 | `--wake-text` | built-in prompt | literal wake text |
 | `--start-grace` | `2s` | how long `start_instance` waits before reporting the Hartebeest process started |

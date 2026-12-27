@@ -15,6 +15,7 @@ type Verdict string
 
 const (
 	Healthy      Verdict = "healthy"
+	Paused       Verdict = "paused"
 	Stalled      Verdict = "stalled"
 	Dead         Verdict = "dead"
 	Unobservable Verdict = "unobservable"

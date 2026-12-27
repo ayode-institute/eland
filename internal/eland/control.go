@@ -71,6 +71,8 @@ type Controller struct {
 	run         string
 	leases      LeaseInspector
 	stopper     StepStopper
+	pauser      StepPauser
+	status      InstanceStatusReporter
 }
 
 // NewController returns the Klipspringer view for one monitor and registry.
@@ -93,6 +95,17 @@ func (c *Controller) SetLeaseInspector(inspector LeaseInspector) {
 // SetStepStopper attaches the operation that stops a Klipspringer step.
 func (c *Controller) SetStepStopper(stopper StepStopper) {
 	c.stopper = stopper
+}
+
+// SetStepPauser attaches the operation that pauses or resumes a Klipspringer step.
+func (c *Controller) SetStepPauser(pauser StepPauser) {
+	c.pauser = pauser
+}
+
+// SetStatusReporter attaches the collector that reads component status through
+// Hartebeest for each live instance.
+func (c *Controller) SetStatusReporter(reporter InstanceStatusReporter) {
+	c.status = reporter
 }
 
 // StepStopper stops the Klipspringer step a ready file names. The production
@@ -157,9 +170,15 @@ func (s HartebeestStopper) Stop(ctx context.Context, readyFile string, force boo
 }
 
 // State enriches the monitor's instances with the supervisor pid from each ready
-// file. The agent pid and the Klipspringer supervisor pid are different facts.
-func (c *Controller) State() StateSnapshot {
+// file and, when a status reporter is attached and a context is supplied, the
+// live Hartebeest/Klipspringer/Blesbok status. The agent pid and the Klipspringer
+// supervisor pid are different facts.
+func (c *Controller) State(contexts ...context.Context) StateSnapshot {
 	snapshot := c.monitor.Snapshot()
+	var ctx context.Context
+	if len(contexts) > 0 {
+		ctx = contexts[0]
+	}
 	for index := range snapshot.Instances {
 		instance := &snapshot.Instances[index]
 		if instance.ReadyFile == "" {
@@ -168,6 +187,15 @@ func (c *Controller) State() StateSnapshot {
 		if ready, err := readReady(instance.ReadyFile); err == nil {
 			instance.SupervisorPID = ready.PID
 		}
+		if ctx == nil || c.status == nil {
+			continue
+		}
+		report, err := c.status.Status(ctx, instance.ReadyFile)
+		if err != nil {
+			instance.StatusError = bounded(err.Error(), commandDetail)
+			continue
+		}
+		mergeReportedStatus(instance, report)
 	}
 	return snapshot
 }

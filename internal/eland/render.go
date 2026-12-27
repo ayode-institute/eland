@@ -46,6 +46,19 @@ func renderInstances(instances []InstanceState) string {
 		}
 		out.WriteString("\n")
 		fmt.Fprintf(&out, "idle: %s\n", durationText(time.Duration(instance.IdleMs)*time.Millisecond))
+		if instance.Paused {
+			out.WriteString("paused: true\n")
+		}
+		if instance.RouteState != "" {
+			fmt.Fprintf(&out, "route: %s", instance.RouteState)
+			if instance.RouteOutcome != "" {
+				fmt.Fprintf(&out, " (%s)", instance.RouteOutcome)
+			}
+			out.WriteString("\n")
+		}
+		if instance.StatusError != "" {
+			fmt.Fprintf(&out, "status error: %s\n", instance.StatusError)
+		}
 		if instance.StateSource != "" || instance.StateDir != "" {
 			source := valueOr(instance.StateSource, "unknown")
 			if instance.StateDir != "" {
@@ -170,6 +183,21 @@ func renderStart(result HartebeestResult) string {
 func renderKlipspringerStops(results []StopResult) string {
 	if len(results) == 0 {
 		return "No Klipspringer stop results."
+	}
+	var out strings.Builder
+	for _, result := range results {
+		fmt.Fprintf(&out, "klipspringer %s pid %d: %s", valueOr(result.Instance, valueOr(result.LiveKey, "unknown")), result.PID, result.Outcome)
+		if result.Message != "" {
+			fmt.Fprintf(&out, " — %s", result.Message)
+		}
+		out.WriteString("\n")
+	}
+	return strings.TrimRight(out.String(), "\n")
+}
+
+func renderPauseResults(results []PauseResult) string {
+	if len(results) == 0 {
+		return "No Klipspringer pause/resume results."
 	}
 	var out strings.Builder
 	for _, result := range results {

@@ -71,32 +71,37 @@ type instanceState struct {
 
 // InstanceState is one instance in a monitor snapshot.
 type InstanceState struct {
-	LiveKey       string    `json:"liveKey,omitempty"`
-	Leaf          string    `json:"leaf"`
-	Issue         string    `json:"issue"`
-	Step          string    `json:"step"`
-	Instance      string    `json:"instance"`
-	Agent         string    `json:"agent"`
-	ReadyFile     string    `json:"readyFile,omitempty"`
-	TargetRun     string    `json:"targetRun,omitempty"`
-	TargetHost    string    `json:"targetHost,omitempty"`
-	TargetPID     int       `json:"targetPid,omitempty"`
-	SupervisorPID int       `json:"supervisorPid,omitempty"`
-	State         string    `json:"state,omitempty"`
-	SessionID     string    `json:"sessionId,omitempty"`
-	Model         *ModelRef `json:"model,omitempty"`
-	Verdict       string    `json:"verdict"`
-	IdleMs        int64     `json:"idleMs"`
-	LastProgress  string    `json:"lastProgressAt,omitempty"`
-	LivenessTS    string    `json:"livenessTs,omitempty"`
-	Supervision   string    `json:"supervisionTs,omitempty"`
-	StateDir      string    `json:"stateDir,omitempty"`
-	StateSource   string    `json:"stateSource,omitempty"`
-	LastAction    string    `json:"lastAction,omitempty"`
-	LastActionAt  string    `json:"lastActionAt,omitempty"`
-	LastOutcome   string    `json:"lastOutcome,omitempty"`
-	LastMessage   string    `json:"lastMessage,omitempty"`
-	CooldownMs    int64     `json:"cooldownRemainingMs"`
+	LiveKey       string                  `json:"liveKey,omitempty"`
+	Leaf          string                  `json:"leaf"`
+	Issue         string                  `json:"issue"`
+	Step          string                  `json:"step"`
+	Instance      string                  `json:"instance"`
+	Agent         string                  `json:"agent"`
+	ReadyFile     string                  `json:"readyFile,omitempty"`
+	TargetRun     string                  `json:"targetRun,omitempty"`
+	TargetHost    string                  `json:"targetHost,omitempty"`
+	TargetPID     int                     `json:"targetPid,omitempty"`
+	SupervisorPID int                     `json:"supervisorPid,omitempty"`
+	State         string                  `json:"state,omitempty"`
+	SessionID     string                  `json:"sessionId,omitempty"`
+	Model         *ModelRef               `json:"model,omitempty"`
+	Verdict       string                  `json:"verdict"`
+	IdleMs        int64                   `json:"idleMs"`
+	LastProgress  string                  `json:"lastProgressAt,omitempty"`
+	LivenessTS    string                  `json:"livenessTs,omitempty"`
+	Supervision   string                  `json:"supervisionTs,omitempty"`
+	StateDir      string                  `json:"stateDir,omitempty"`
+	StateSource   string                  `json:"stateSource,omitempty"`
+	LastAction    string                  `json:"lastAction,omitempty"`
+	LastActionAt  string                  `json:"lastActionAt,omitempty"`
+	LastOutcome   string                  `json:"lastOutcome,omitempty"`
+	LastMessage   string                  `json:"lastMessage,omitempty"`
+	CooldownMs    int64                   `json:"cooldownRemainingMs"`
+	Paused        bool                    `json:"paused,omitempty"`
+	RouteState    string                  `json:"routeState,omitempty"`
+	RouteOutcome  string                  `json:"routeOutcome,omitempty"`
+	Status        *ReportedInstanceStatus `json:"status,omitempty"`
+	StatusError   string                  `json:"statusError,omitempty"`
 }
 
 // StateSnapshot is the full monitor view returned by list_state.
@@ -342,7 +347,7 @@ func (m *Monitor) handle(ctx context.Context, key, leaf, stateDir, stateSource s
 	m.updateState(state, leaf, stateDir, stateSource, session, live, supervision, verdict, idle, lastProgress)
 	switch verdict {
 	case Healthy:
-		if lastVerdict == Stalled || lastVerdict == Unobservable {
+		if lastVerdict == Stalled || lastVerdict == Paused || lastVerdict == Unobservable {
 			message := fmt.Sprintf("Klipspringer for issue %s recovered at %s", session.Issue, session.Step)
 			m.record(leaf, recordInput{
 				session: session, live: live, supervision: supervision, pid: pid,
@@ -351,6 +356,8 @@ func (m *Monitor) handle(ctx context.Context, key, leaf, stateDir, stateSource s
 			})
 			m.remember(state, "recovered", now, "", message)
 		}
+		m.setWake(state, time.Time{})
+	case Paused:
 		m.setWake(state, time.Time{})
 	case Stalled:
 		if now.Sub(lastWake) >= m.cfg.Cooldown {
@@ -645,6 +652,8 @@ func assess(now time.Time, live *LivenessRow, supervision *SupervisionRow, stale
 	switch live.Verdict {
 	case "working":
 		return Healthy, ""
+	case "paused":
+		return Paused, ""
 	case "stalled":
 		return Stalled, ""
 	case "dead":
