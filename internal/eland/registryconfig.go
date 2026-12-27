@@ -35,9 +35,10 @@ type RegistryConfig struct {
 }
 
 // QueueConfig declares the Nyala worker Eland ensures. Ensure is opt-in, and it
-// requires at least one project handler: a worker with no declared handlers
-// would refuse every job it claimed, which is a configuration defect rather
-// than a worker.
+// requires at least one project handler and a Sassaby control socket: a worker
+// with no declared handlers would refuse every job it claimed, and Nyala's
+// transactional queue writes require the socket resolved by
+// RegistryControlSocket.
 type QueueConfig struct {
 	Ensure      bool   `json:"ensure"`
 	Binary      string `json:"binary,omitempty"`

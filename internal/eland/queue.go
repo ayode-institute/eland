@@ -154,6 +154,10 @@ func EnsureQueueWorker(config RegistryConfig, logger *log.Logger) error {
 		// turn a claim into an overwrite, so this is refused rather than degraded.
 		return fmt.Errorf("%w: queue.storeRoot %s is not on a Sassaby mount", ErrRegistryConfig, storeRoot)
 	}
+	socket := RegistryControlSocket(config)
+	if socket == "" {
+		return fmt.Errorf("%w: queue.ensure needs a Sassaby control socket (mount.controlSocket or mount.ensure with storageRoot)", ErrRegistryConfig)
+	}
 	pidFile := queuePIDFile(config)
 	if pid, running := workerRunning(pidFile, storeRoot); running {
 		logger.Printf("eland: nyala worker already draining %s (pid %d)", storeRoot, pid)
@@ -170,7 +174,7 @@ func EnsureQueueWorker(config RegistryConfig, logger *log.Logger) error {
 	if binary == "" {
 		binary = "nyala"
 	}
-	args := []string{"work", "--store-root", storeRoot, "--handlers", handlers}
+	args := []string{"work", "--store-root", storeRoot, "--handlers", handlers, "--sassaby-socket", socket}
 	if queue.Concurrency > 0 {
 		args = append(args, "--concurrency", strconv.Itoa(queue.Concurrency))
 	}
