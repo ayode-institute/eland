@@ -8,6 +8,7 @@ package view
 
 import (
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -229,5 +230,69 @@ func TestModelsIncludesIssuesAndAlternatives(t *testing.T) {
 	if selectionReasonText(map[string]bool{"random": true}) != "random" ||
 		selectionReasonText(map[string]bool{"preferred": true}) != "preferred" {
 		t.Fatal("selection reason vocabulary is wrong")
+	}
+}
+
+func TestModelsUsesSelectionAuditFromRawJournal(t *testing.T) {
+	oldCatalog := catalogModelFor
+	defer func() { catalogModelFor = oldCatalog }()
+	catalogModelFor = func(provider, model string) (registry.CatalogModel, bool) {
+		if model != "deepseek/deepseek-v4.1-flash-1214" {
+			return registry.CatalogModel{}, false
+		}
+		return registry.CatalogModel{
+			Name: "DeepSeek V4.1 Flash 1214", Creator: "deepseek",
+			InputCost: 0.000000009, CachedCost: 0.000000005, OutputCost: 0.00000009,
+		}, true
+	}
+	leaf := writeModelTestJournalLeaf(t, "inst-delivery", "agent-delivery", "", 10, 2, 1, 1, "0.01")
+	session, err := leaf.ReadySession()
+	if err != nil || session == nil || session.Storage == nil {
+		t.Fatalf("ready session = %+v err=%v", session, err)
+	}
+	runDir := session.Storage.RunDir
+	selection := `{"data":{"line":{"collection":"selection","data":{` +
+		`"role":"agent-delivery","selection":"price","source":"gateway","request_id":"req-1",` +
+		`"chosen":"openrouter/deepseek-flash-high","chosen_provider":"openrouter",` +
+		`"chosen_model":"deepseek/deepseek-v4.1-flash-1214","chosen_effort":"high",` +
+		`"reason":"lowest current input price per million",` +
+		`"ranking_criteria":["input_per_million","output_per_million","configured_order"],` +
+		`"price_lookup":"performed","choices":[` +
+		`{"provider":"vercel","profile":"deepseek-flash-high","model":"deepseek/deepseek-v4.1-flash-1214","effort":"high","configured_position":1,"eligible":true,"rank":2,"selected":false,"price":{"input_per_million":0.25,"output_per_million":1}},` +
+		`{"provider":"openrouter","profile":"deepseek-flash-high","model":"deepseek/deepseek-v4.1-flash-1214","effort":"high","configured_position":2,"eligible":true,"rank":1,"selected":true,"price":{"input_per_million":0.02,"output_per_million":0.1}}` +
+		`]}},"router":"agent-delivery"}}`
+	selectionPath := filepath.Join(runDir, "steps", "fixing-1", "klipspringer", "raw", "host", "20261208", "inst-delivery", "journal", "s001.jsonl")
+	if err := os.WriteFile(selectionPath, []byte(selection+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	state := liveState{
+		document: render.Live{Instances: []render.Instance{{
+			Key: "issue-1", Issue: "o/proj#1", Agent: "agent-delivery", Step: "fixing-1", Verdict: "working",
+			Instance: "inst-delivery", Model: "openrouter/deepseek/deepseek-v4.1-flash-1214 effort=high",
+		}}},
+		leaves: map[string]*registry.Leaf{"issue-1": leaf},
+	}
+	rows := state.modelsOf()
+	if len(rows) != 1 {
+		t.Fatalf("models = %+v, want one", rows)
+	}
+	row := rows[0]
+	if row.SelectionReason != "cost" || len(row.Alternatives) != 2 {
+		t.Fatalf("row = %+v", row)
+	}
+	near := func(value *float64, want float64) bool {
+		return value != nil && math.Abs(*value-want) < 1e-12
+	}
+	selected, other := row.Alternatives[0], row.Alternatives[1]
+	if !selected.Selected || selected.Provider != "OpenRouter" || selected.Reason != "cost" ||
+		!near(selected.InputCostPerToken, 0.00000002) ||
+		!near(selected.OutputCostPerToken, 0.0000001) ||
+		!near(selected.CachedCostPerToken, 0.000000005) {
+		t.Fatalf("selected from selection audit = %+v", selected)
+	}
+	if other.Selected || other.Provider != "Vercel" || other.Reason != "not selected" ||
+		!near(other.InputCostPerToken, 0.00000025) ||
+		!near(other.OutputCostPerToken, 0.000001) {
+		t.Fatalf("other from selection audit = %+v", other)
 	}
 }
