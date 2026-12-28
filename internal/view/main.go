@@ -1085,6 +1085,7 @@ func instanceSuspensionReason(instance render.Instance) string {
 func (s liveState) rowsOf() []tui.Row {
 	rows := make([]tui.Row, 0, len(s.document.Instances))
 	for _, instance := range s.document.Instances {
+		leaf := s.leaves[instance.Key]
 		row := tui.Row{
 			Key: instance.Key, Issue: instance.Issue,
 			Title: instance.Title, Description: instance.Description,
@@ -1098,7 +1099,8 @@ func (s liveState) rowsOf() []tui.Row {
 			QueueStatus:      queueStatusOf(instance),
 			Outcome:          outcomeOf(instance),
 			Idle:             instance.Idle, Step: stepOf(instance),
-			Instance: instance.Instance,
+			Instance:      instance.Instance,
+			RouteProgress: routeProgress(leaf, instance),
 		}
 		if instance.Queue != nil && instance.Queue.Ticket > 0 {
 			if escalation, reference, escalationErr := escalationFor(workflowFromPendingLease(*instance.Queue)); escalationErr == nil && escalation != nil {
@@ -1109,7 +1111,7 @@ func (s liveState) rowsOf() []tui.Row {
 				}
 			}
 		}
-		if leaf := s.leaves[instance.Key]; leaf != nil {
+		if leaf != nil {
 			if measured, err := leaf.UsageStat(); err == nil {
 				running := measured.Running && (instance.Verdict == "working" || instance.Verdict == "stalled")
 				row.Usage = &tui.JobUsage{
