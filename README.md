@@ -55,7 +55,8 @@ action log:
                               ├── @liveness      legacy liveness rows (old leaves only)
                               ├── @supervision   legacy process rows (old leaves only)
                               ├── @interventions Eland's action log
-                              └── @attempts      Eland's current-attempt projection
+                              ├── @attempts      Eland's current-attempt projection
+                              └── @issue         Eland's issue title and description metadata
 ```
 
 For each entry in `_live`, Eland:
@@ -171,8 +172,8 @@ The scheduler launches `hartebeest plan` for this ticket and marks it
 transition, so the ordinary route path continues without a second admission
 request. A refused route suspends the ticket with `reason: decision` and creates
 no route ticket. The optional issue `title` and `description` are carried on the
-authoring ticket, copied to the accepted route ticket, and included in the
-current-attempt projection for readers.
+authoring ticket, copied to the accepted route ticket, and written once to the
+issue leaf's `@issue` collection for readers.
 
 ### Status, state and terminality
 
@@ -269,7 +270,24 @@ The admission log answers "what is the queue doing?" across every issue. A
 reader that holds one issue's leaf — Oribi, or `oribi show` — also needs to know
 which ticket is that issue's *current attempt*, and that is a different question
 from "what was the last step the issue completed". Eland publishes the answer as
-an append-only projection on the leaf:
+
+```text
+<sassaby-root>/<project>/<dd>/<dd>/<dd>/<dd>/<project>-<8 digits>/@attempts
+```
+
+Issue `title` and `description` are issue-level metadata rather than attempt
+state, so Eland keeps them in a separate leaf collection:
+
+```text
+<sassaby-root>/<project>/<dd>/<dd>/<dd>/<dd>/<project>-<8 digits>/@issue
+```
+
+Each `@issue` row carries `version`, `issue`, optional `title` and
+`description`, and `ts`; the newest row wins. Eland writes it when supplied
+metadata changes and the leaf exists, including after an authoring ticket is
+accepted as a route.
+
+The attempt projection is an append-only collection on the leaf:
 
 ```text
 <sassaby-root>/<project>/<dd>/<dd>/<dd>/<dd>/<project>-<8 digits>/@attempts
@@ -312,9 +330,10 @@ not exist yet is skipped without a projection attempt or log line, and is
 written on a later pass once the launcher creates it; any other failed
 projection write is logged, and the next transition retries it. A restart
 re-projects every recovered ticket whose leaf exists on its first pass. A
-registry that is not a Sassaby mount has no append selector, so the projection
-is disabled there rather than writing a literal `@attempts[_count]` file nothing
-would read; Eland says so in its log.
+registry that is not a Sassaby mount has no append selector, so the `@attempts`
+and `@issue` projections are disabled there rather than writing literal
+`@attempts[_count]` or `@issue[_count]` files nothing would read; Eland says so
+in its log.
 
 ### Per-project board handlers
 

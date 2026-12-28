@@ -457,47 +457,29 @@ func scanLive(root *registry.Root) (render.Live, map[string]*registry.Leaf, erro
 		matched[entry.Issue] = true
 	}
 	attachCurrentAttempts(document.Instances, leaves)
-	attachIssueMetadata(document.Instances)
+	attachIssueMetadata(document.Instances, leaves)
 	attachControls(document.Instances, leaves)
 	return document, leaves, nil
 }
 
 // attachIssueMetadata fills each row's issue title and description from the
-// writer records: the active queue row first, then the current-attempt
-// projection. Older authoring rows may carry the metadata only inside the
-// serialized author request, so that object is read as a fallback.
-func attachIssueMetadata(instances []render.Instance) {
+// leaf's `@issue` metadata collection. An unreadable row is reported on the
+// instance and leaves the metadata empty.
+func attachIssueMetadata(instances []render.Instance, leaves map[string]*registry.Leaf) {
 	for index := range instances {
 		instance := &instances[index]
-		if instance.Queue != nil {
-			if instance.Title == "" {
-				instance.Title = instance.Queue.Title
-			}
-			if instance.Description == "" {
-				instance.Description = instance.Queue.Description
-			}
-			if (instance.Title == "" || instance.Description == "") && len(instance.Queue.Author) > 0 {
-				var author struct {
-					Title       string `json:"title"`
-					Description string `json:"description"`
-				}
-				if json.Unmarshal(instance.Queue.Author, &author) == nil {
-					if instance.Title == "" {
-						instance.Title = author.Title
-					}
-					if instance.Description == "" {
-						instance.Description = author.Description
-					}
-				}
-			}
+		leaf := leaves[instance.Key]
+		if leaf == nil {
+			continue
 		}
-		if instance.Attempt != nil {
-			if instance.Title == "" {
-				instance.Title = instance.Attempt.Title
-			}
-			if instance.Description == "" {
-				instance.Description = instance.Attempt.Description
-			}
+		issue, err := leaf.CurrentIssue()
+		if err != nil {
+			instance.IssueError = err.Error()
+			continue
+		}
+		if issue != nil {
+			instance.Title = issue.Title
+			instance.Description = issue.Description
 		}
 	}
 }
@@ -1559,6 +1541,9 @@ func hartebeestRecord(leaf *registry.Leaf, instance render.Instance) []string {
 	}
 	if instance.Queue != nil {
 		lines = append(lines, "queue     "+render.QueueSummary(instance.Queue, time.Now()))
+	}
+	if instance.IssueError != "" {
+		lines = append(lines, "issue     metadata refused: "+instance.IssueError)
 	}
 	if instance.AttemptError != "" {
 		lines = append(lines, "attempt   refused: "+instance.AttemptError)

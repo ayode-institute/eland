@@ -484,10 +484,12 @@ func TestSchedulerStartsAnAuthoringTicketWithThePlanRequest(t *testing.T) {
 	}
 }
 
-func TestIssueMetadataFollowsAuthoringToRouteAndAttempt(t *testing.T) {
+func TestIssueMetadataFollowsAuthoringToRouteAndIssueCollection(t *testing.T) {
 	storage := t.TempDir()
 	clock, now := launchClock(t)
 	queue := openTestQueue(t, storage, now)
+	issues := newRecordingIssues()
+	setIssuesForTest(queue, issues)
 	attempts := newRecordingAttempts()
 	setAttemptsForTest(queue, attempts)
 	issue := "owner/project#9"
@@ -507,9 +509,12 @@ func TestIssueMetadataFollowsAuthoringToRouteAndAttempt(t *testing.T) {
 		entry.Author == nil || entry.Author.Title != "Route title" || entry.Author.Description != "Route description" {
 		t.Fatalf("authoring metadata = %+v", entry)
 	}
-	row, ok := attempts.newest(leaf)
-	if !ok || row.Title != "Route title" || row.Description != "Route description" {
-		t.Fatalf("authoring attempt row = %+v, ok=%v", row, ok)
+	row, ok := issues.newest(leaf)
+	if !ok || row.Issue != issue || row.Title != "Route title" || row.Description != "Route description" {
+		t.Fatalf("authoring issue metadata = %+v, ok=%v", row, ok)
+	}
+	if attempt, ok := attempts.newest(leaf); !ok || attempt.Issue != issue {
+		t.Fatalf("authoring attempt row = %+v, ok=%v", attempt, ok)
 	}
 
 	route := writeLaunchRoute(t, filepath.Join(cwd, "route.accepted.json"), "triaged", []string{"delivered"}, nil)
@@ -520,8 +525,11 @@ func TestIssueMetadataFollowsAuthoringToRouteAndAttempt(t *testing.T) {
 	if routeEntry.Title != "Route title" || routeEntry.Description != "Route description" {
 		t.Fatalf("route ticket metadata = %+v", routeEntry)
 	}
-	row, ok = attempts.newest(leaf)
+	if got := issues.count(leaf); got != 1 {
+		t.Fatalf("unchanged issue metadata appended %d row(s), want 1 total", got)
+	}
+	row, ok = issues.newest(leaf)
 	if !ok || row.Title != "Route title" || row.Description != "Route description" {
-		t.Fatalf("route attempt row = %+v, ok=%v", row, ok)
+		t.Fatalf("route issue metadata = %+v, ok=%v", row, ok)
 	}
 }

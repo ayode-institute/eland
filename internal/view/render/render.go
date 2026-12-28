@@ -31,6 +31,7 @@ type Instance struct {
 	Issue        string              `json:"issue,omitempty"`
 	Title        string              `json:"title,omitempty"`
 	Description  string              `json:"description,omitempty"`
+	IssueError   string              `json:"issueError,omitempty"`
 	Agent        string              `json:"agent,omitempty"`
 	Step         string              `json:"step,omitempty"`
 	Instance     string              `json:"instance,omitempty"`
