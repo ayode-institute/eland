@@ -381,6 +381,12 @@ type LaunchQueue struct {
 	// projected is the newest projection this process wrote per issue. A
 	// transition that does not change the current attempt appends no row.
 	projected map[string]AttemptRecord
+	// issues writes the per-issue title/description metadata collection. It is
+	// nil until a writer is configured.
+	issues IssueWriter
+	// issueProjected is the newest metadata this process wrote per issue, so a
+	// repeated reconciliation appends no row.
+	issueProjected map[string]IssueRecord
 	// interventions is the issue-leaf action log. It is nil on a plain directory
 	// and for callers that have not attached a writer.
 	interventions Registry
@@ -406,6 +412,7 @@ func OpenLaunchQueue(registryRoot, storageRoot string, now func() time.Time, log
 		registryRoot: registryRoot,
 		now:          now, logger: logger, nextTicket: 1, entries: map[uint64]LaunchEntry{},
 		transferred: map[uint64]bool{}, projected: map[string]AttemptRecord{},
+		issueProjected: map[string]IssueRecord{},
 	}
 	// A Sassaby mount provides the atomic [_count] append selector. A plain
 	// directory does not; it appends directly to the collection file, which keeps
@@ -516,11 +523,25 @@ func (q *LaunchQueue) SetAttempts(writer AttemptWriter) {
 	q.attempts = writer
 }
 
-// projectLocked writes the current-attempt projection for every issue whose
-// attempt changed. It is called with the queue lock held, after a transition, so
-// the row it writes is the attempt the queue has already accepted.
+// SetIssue enables the per-issue metadata collection. Like the attempt
+// projection, it is written through the mount's append selector and refused on
+// a plain directory.
+func (q *LaunchQueue) SetIssue(writer IssueWriter) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.plain {
+		q.logger.Printf("eland: issue metadata projection disabled: %s is not a Sassaby mount", q.registryRoot)
+		return
+	}
+	q.issues = writer
+}
+
+// projectLocked writes the current-attempt projection and issue metadata for
+// every issue whose records changed. It is called with the queue lock held,
+// after a transition, so the rows it writes describe the queue it has already
+// accepted.
 func (q *LaunchQueue) projectLocked() {
-	if q.attempts == nil || q.registryRoot == "" {
+	if q.registryRoot == "" || (q.attempts == nil && q.issues == nil) {
 		return
 	}
 	current := map[string]LaunchEntry{}
@@ -534,39 +555,71 @@ func (q *LaunchQueue) projectLocked() {
 			current[issue] = entry
 		}
 	}
-	for issue, entry := range current {
-		row := AttemptRecord{
-			Version: attemptRecordVersion, Issue: issue, Ticket: entry.Ticket,
-			Kind: entry.Kind, Status: entry.Status, State: entry.State, StateKind: entry.StateKind,
-			Title: entry.Title, Description: entry.Description,
-			RequestedAt: entry.RequestedAt, TS: entry.UpdatedAt,
+	if q.attempts != nil {
+		for issue, entry := range current {
+			row := AttemptRecord{
+				Version: attemptRecordVersion, Issue: issue, Ticket: entry.Ticket,
+				Kind: entry.Kind, Status: entry.Status, State: entry.State, StateKind: entry.StateKind,
+				RequestedAt: entry.RequestedAt, TS: entry.UpdatedAt,
+			}
+			if entry.Suspension != nil {
+				suspension := *entry.Suspension
+				row.Suspension = &suspension
+			}
+			if entry.Terminal != nil {
+				terminal := *entry.Terminal
+				row.Terminal = &terminal
+			}
+			if last, ok := q.projected[issue]; ok && sameAttemptProjection(last, row) {
+				continue
+			}
+			leaf := q.projectionLeaf(issue)
+			if leaf == "" {
+				continue
+			}
+			// The launcher creates the leaf when a route starts. A ticket admitted
+			// before then, such as an authoring ticket suspended on a dependency,
+			// has nowhere to project; skip it silently and write once the leaf exists.
+			if _, err := os.Stat(leaf); os.IsNotExist(err) {
+				continue
+			}
+			if err := q.attempts.AppendAttempt(leaf, row); err != nil {
+				q.logger.Printf("eland: append current attempt for %s: %v", issue, err)
+				continue
+			}
+			q.projected[issue] = row
 		}
-		if entry.Suspension != nil {
-			suspension := *entry.Suspension
-			row.Suspension = &suspension
+	}
+	if q.issues != nil {
+		for issue, entry := range current {
+			title, description := entry.Title, entry.Description
+			if title == "" && description == "" && entry.Author != nil {
+				title, description = entry.Author.Title, entry.Author.Description
+			}
+			if title == "" && description == "" {
+				continue
+			}
+			row := IssueRecord{
+				Version: issueRecordVersion, Issue: issue,
+				Title: title, Description: description,
+				TS: q.now().UTC().Format(time.RFC3339Nano),
+			}
+			if last, ok := q.issueProjected[issue]; ok && sameIssueRecord(last, row) {
+				continue
+			}
+			leaf := q.projectionLeaf(issue)
+			if leaf == "" {
+				continue
+			}
+			if _, err := os.Stat(leaf); os.IsNotExist(err) {
+				continue
+			}
+			if err := q.issues.AppendIssue(leaf, row); err != nil {
+				q.logger.Printf("eland: append issue metadata for %s: %v", issue, err)
+				continue
+			}
+			q.issueProjected[issue] = row
 		}
-		if entry.Terminal != nil {
-			terminal := *entry.Terminal
-			row.Terminal = &terminal
-		}
-		if last, ok := q.projected[issue]; ok && sameAttemptProjection(last, row) {
-			continue
-		}
-		leaf := q.projectionLeaf(issue)
-		if leaf == "" {
-			continue
-		}
-		// The launcher creates the leaf when a route starts. A ticket admitted
-		// before then, such as an authoring ticket suspended on a dependency,
-		// has nowhere to project; skip it silently and write once the leaf exists.
-		if _, err := os.Stat(leaf); os.IsNotExist(err) {
-			continue
-		}
-		if err := q.attempts.AppendAttempt(leaf, row); err != nil {
-			q.logger.Printf("eland: append current attempt for %s: %v", issue, err)
-			continue
-		}
-		q.projected[issue] = row
 	}
 }
 

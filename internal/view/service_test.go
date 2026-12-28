@@ -7,14 +7,13 @@
 package view
 
 import (
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/ayode-institute/eland/internal/view/records"
+	"github.com/ayode-institute/eland/internal/view/registry"
 	"github.com/ayode-institute/eland/internal/view/render"
 )
 
@@ -131,24 +130,25 @@ func TestRemoveTerminalLinkRemovesTheNamedTerminalLinkFirst(t *testing.T) {
 	}
 }
 
-func TestAttachIssueMetadataReadsQueueAuthorAndAttempt(t *testing.T) {
+func TestAttachIssueMetadataReadsIssueCollection(t *testing.T) {
+	leafDir := t.TempDir()
+	writeCollection(t, filepath.Join(leafDir, "@issue"),
+		`{"version":1,"issue":"o/proj#1","title":"Stored title","description":"Stored description","ts":"2026-12-28T01:00:00Z"}`)
+	brokenDir := t.TempDir()
+	writeCollection(t, filepath.Join(brokenDir, "@issue"), `{"version":2,"issue":"o/proj#2","ts":"2026-12-28T01:00:00Z"}`)
 	instances := []render.Instance{
-		{
-			Key: "queue-author", Issue: "o/proj#1", Verdict: "working",
-			Queue: &records.PendingLease{Author: json.RawMessage(`{"title":"Queue title","description":"Queue description"}`)},
-		},
-		{
-			Key: "attempt", Issue: "o/proj#2", Verdict: "working",
-			Queue:   &records.PendingLease{Title: "Queue title"},
-			Attempt: &records.Attempt{Title: "Attempt title", Description: "Attempt description"},
-		},
+		{Key: "with-issue", Issue: "o/proj#1", Verdict: "working"},
+		{Key: "broken-issue", Issue: "o/proj#2", Verdict: "working"},
 	}
-	attachIssueMetadata(instances)
-	if instances[0].Title != "Queue title" || instances[0].Description != "Queue description" {
-		t.Fatalf("queue author metadata = %+v", instances[0])
+	attachIssueMetadata(instances, map[string]*registry.Leaf{
+		"with-issue":   {Path: leafDir},
+		"broken-issue": {Path: brokenDir},
+	})
+	if instances[0].Title != "Stored title" || instances[0].Description != "Stored description" || instances[0].IssueError != "" {
+		t.Fatalf("issue metadata = %+v", instances[0])
 	}
-	if instances[1].Title != "Queue title" || instances[1].Description != "Attempt description" {
-		t.Fatalf("attempt metadata = %+v", instances[1])
+	if instances[1].Title != "" || instances[1].IssueError == "" {
+		t.Fatalf("broken issue metadata = %+v", instances[1])
 	}
 	state := liveState{document: render.Live{Instances: instances}}
 	rows := state.rowsOf()
@@ -156,11 +156,8 @@ func TestAttachIssueMetadataReadsQueueAuthorAndAttempt(t *testing.T) {
 		t.Fatalf("rows = %+v", rows)
 	}
 	for _, row := range rows {
-		if row.Key == "queue-author" && (row.Title != "Queue title" || row.Description != "Queue description") {
-			t.Fatalf("queue author row = %+v", row)
-		}
-		if row.Key == "attempt" && (row.Title != "Queue title" || row.Description != "Attempt description") {
-			t.Fatalf("attempt row = %+v", row)
+		if row.Key == "with-issue" && (row.Title != "Stored title" || row.Description != "Stored description") {
+			t.Fatalf("issue row = %+v", row)
 		}
 	}
 }
