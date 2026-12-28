@@ -20,6 +20,7 @@ func viewToolDefinitions() []mcpTool {
 	return []mcpTool{
 		{Name: "view_schemas", Description: "Return the versioned JSON Schema documents for Eland's view read models. Oribi uses these as the source of truth for its structuredContent contract.", InputSchema: emptySchema()},
 		{Name: "get_live_view", Description: "Return the classified fleet live view (document, board rows, current questions).", InputSchema: emptySchema()},
+		{Name: "get_models_view", Description: "Return the models currently in use with provider, creator, model, effort, per-token prices and measured usage.", InputSchema: emptySchema()},
 		{Name: "get_issue_view", Description: "Return one issue's latest leaf document: decision, sessions, route state, telemetry, interventions, escalation and arbiter record.", InputSchema: map[string]any{"type": "object", "properties": map[string]any{"issue": map[string]any{"type": "string", "description": "Canonical owner/repository#number"}}, "required": []string{"issue"}, "additionalProperties": false}},
 		{Name: "check_issue", Description: "Return the liveness decision and exit-code classification for one issue.", InputSchema: map[string]any{"type": "object", "properties": map[string]any{"issue": map[string]any{"type": "string"}}, "required": []string{"issue"}, "additionalProperties": false}},
 		{Name: "get_questions", Description: "Return current escalations, questions and responses derived from the live view and queue.", InputSchema: emptySchema()},
@@ -69,6 +70,15 @@ func viewSchemas() map[string]any {
 				"rows":      arraySchema(objectSchema([]string{"Key", "Verdict"}, map[string]any{"Key": map[string]any{"type": "string"}, "Verdict": map[string]any{"type": "string"}, "Title": map[string]any{"type": "string"}, "Description": map[string]any{"type": "string"}})),
 				"questions": arraySchema(map[string]any{"type": "object"}),
 			}),
+			"get_models_view": arraySchema(objectSchema([]string{"provider", "model", "inputTokens", "outputTokens", "cachedTokens", "reasoningTokens", "toolCalls", "instances", "usageKnown"}, map[string]any{
+				"provider": map[string]any{"type": "string"}, "creator": map[string]any{"type": "string"}, "model": map[string]any{"type": "string"},
+				"modelId": map[string]any{"type": "string"}, "effort": map[string]any{"type": "string"},
+				"inputCostPerToken": map[string]any{"type": "number"}, "cachedCostPerToken": map[string]any{"type": "number"}, "outputCostPerToken": map[string]any{"type": "number"},
+				"inputTokens": map[string]any{"type": "number"}, "outputTokens": map[string]any{"type": "number"}, "cachedTokens": map[string]any{"type": "number"},
+				"reasoningTokens": map[string]any{"type": "number"}, "toolCalls": map[string]any{"type": "number"},
+				"costUSD": map[string]any{"type": "number"}, "costEstimated": map[string]any{"type": "boolean"},
+				"instances": map[string]any{"type": "number"}, "usageKnown": map[string]any{"type": "boolean"},
+			})),
 			"get_issue_view": objectSchema([]string{"root", "readAt", "issue", "leaf", "found"}, map[string]any{
 				"root": map[string]any{"type": "string"}, "readAt": map[string]any{"type": "string"}, "issue": map[string]any{"type": "string"},
 				"leaf": map[string]any{"type": "string"}, "found": map[string]any{"type": "boolean"},
@@ -111,6 +121,15 @@ func (server *mcpHandler) callViewTool(name string, raw json.RawMessage) (mcpToo
 			return toolResultError("get_live_view failed: " + err.Error()), true, nil
 		}
 		return toolResult(fmt.Sprintf("fleet rows=%d questions=%d", len(payload.Rows), len(payload.Questions)), payload), true, nil
+	case "get_models_view":
+		if err := noArguments(raw); err != nil {
+			return mcpToolResult{}, true, err
+		}
+		rows, err := server.view.Models()
+		if err != nil {
+			return toolResultError("get_models_view failed: " + err.Error()), true, nil
+		}
+		return toolResult(fmt.Sprintf("models=%d", len(rows)), rows), true, nil
 	case "get_issue_view":
 		var args struct {
 			Issue string `json:"issue"`
