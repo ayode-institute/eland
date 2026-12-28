@@ -280,6 +280,8 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 	case "enqueue_issue":
 		var arguments struct {
 			Issue           string `json:"issue"`
+			Title           string `json:"title"`
+			Description     string `json:"description"`
 			PromptFile      string `json:"prompt_file"`
 			Cwd             string `json:"cwd"`
 			Config          string `json:"config"`
@@ -323,7 +325,8 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 			operation = "prompt:" + hex.EncodeToString(sum[:])
 		}
 		author := &AuthorRequest{
-			Issue: arguments.Issue, PromptFile: arguments.PromptFile, Cwd: arguments.Cwd,
+			Issue: arguments.Issue, Title: arguments.Title, Description: arguments.Description,
+			PromptFile: arguments.PromptFile, Cwd: arguments.Cwd,
 			Config: arguments.Config, Machine: arguments.Machine, StateRoot: arguments.StateRoot,
 			ContextFile: arguments.ContextFile, SurfaceManifest: arguments.SurfaceManifest,
 			ProviderID: arguments.ProviderID, Report: arguments.Report, MaxDuration: arguments.MaxDuration,
@@ -710,6 +713,8 @@ func mcpTools() []mcpTool {
 				"type": "object",
 				"properties": map[string]any{
 					"issue":            map[string]any{"type": "string", "description": "Canonical owner/repository#number"},
+					"title":            map[string]any{"type": "string", "description": "Optional issue title recorded on the authoring ticket"},
+					"description":      map[string]any{"type": "string", "description": "Optional issue description recorded on the authoring ticket"},
 					"prompt_file":      map[string]any{"type": "string", "description": "Absolute path to the operator prompt; read at launch and hashed into the ticket key"},
 					"cwd":              map[string]any{"type": "string", "description": "Absolute working directory the route planner runs against"},
 					"config":           map[string]any{"type": "string", "description": "Hartebeest configuration path, absolute or relative to cwd"},

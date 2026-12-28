@@ -120,10 +120,15 @@ func (q *LaunchQueue) cutQueueEntry(ticket uint64, request DecideRequest) (Launc
 	if err != nil {
 		return LaunchEntry{}, err
 	}
+	title, description := "", ""
+	if entry.Author != nil {
+		title, description = entry.Author.Title, entry.Author.Description
+	}
 	created, _, err := q.Enqueue(LaunchRequest{
 		Kind: LaunchKindAuthor, Path: planning.Cwd, Issue: entry.Issue,
 		Author: &AuthorRequest{
-			Issue: entry.Issue, PromptFile: promptPath, Cwd: planning.Cwd,
+			Issue: entry.Issue, Title: title, Description: description,
+			PromptFile: promptPath, Cwd: planning.Cwd,
 			Config: planning.ConfigPath, Machine: planning.MachinePath, StateRoot: planning.StateRoot,
 			ProviderID: entry.ProviderID, Report: entry.Report, MaxDuration: entry.MaxDuration,
 		},

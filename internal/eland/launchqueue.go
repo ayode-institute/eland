@@ -236,11 +236,14 @@ func PendingLeasesPath(registryRoot string) string {
 	return filepath.Join(registryRoot, "_index", "@pendingLeases")
 }
 
-// AuthorRequest is the input for an authoring ticket: the operator prompt and
-// the Hartebeest plan inputs. The ticket records this request so a restart can
-// launch the route author without the caller being present.
+// AuthorRequest is the input for an authoring ticket: the operator prompt,
+// optional issue title and description, and the Hartebeest plan inputs. The
+// ticket records this request so a restart can launch the route author without
+// the caller being present.
 type AuthorRequest struct {
 	Issue           string `json:"issue"`
+	Title           string `json:"title,omitempty"`
+	Description     string `json:"description,omitempty"`
 	PromptFile      string `json:"promptFile"`
 	Cwd             string `json:"cwd"`
 	Config          string `json:"config"`
