@@ -586,6 +586,25 @@ func TestAttemptLogAlignsTimestampColumns(t *testing.T) {
 			t.Fatalf("%s starts at %d and %d:\n%s\n%s", key, first, second, lines[0], lines[1])
 		}
 	}
+	// Timestamp values start immediately after their key on every row, even when
+	// fractional seconds have fewer digits; no leading padding is inserted.
+	for _, key := range []string{"requested=", "updated="} {
+		var starts []int
+		for _, line := range lines {
+			at := strings.Index(line, key)
+			if at < 0 {
+				t.Fatalf("%q missing from %q", key, line)
+			}
+			start := at + len(key)
+			if start >= len(line) || line[start] < '0' || line[start] > '9' {
+				t.Fatalf("%s value does not start immediately after key in %q", key, line)
+			}
+			starts = append(starts, start)
+		}
+		if starts[0] != starts[1] {
+			t.Fatalf("%s value starts differ: %v\n%s\n%s", key, starts, lines[0], lines[1])
+		}
+	}
 }
 
 // TestLogDoesNotPadFreeText pins the value-column cap: a long reason must not set

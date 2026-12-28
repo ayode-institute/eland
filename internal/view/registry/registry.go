@@ -770,10 +770,13 @@ func (l *Leaf) Log(collection string, limit int) ([]string, error) {
 	return out, nil
 }
 
-// logField is one named value in a log row.
+// logField is one named value in a log row. Timestamp values are left aligned
+// so differing fractional precision never inserts leading padding after the
+// key; other values are right aligned.
 type logField struct {
-	name  string
-	value string
+	name      string
+	value     string
+	alignLeft bool
 }
 
 // logRow is one row's log event before it is laid out: when it was written, what
@@ -905,7 +908,11 @@ func (r logRow) render(layout *logLayout) string {
 			continue
 		}
 		out.WriteString(textwidth.PadRight(name+"=", layout.keys[index]))
-		out.WriteString(textwidth.PadLeft(field.value, layout.values[index]))
+		if field.alignLeft {
+			out.WriteString(textwidth.PadRight(field.value, layout.values[index]))
+		} else {
+			out.WriteString(textwidth.PadLeft(field.value, layout.values[index]))
+		}
 	}
 	return strings.TrimRight(out.String(), " ")
 }
@@ -1076,10 +1083,10 @@ func describeLogRow(collection string, raw []byte) (logRow, error) {
 		}
 		fields := []logField{
 			{name: "ticket", value: strconv.FormatUint(row.Ticket, 10)},
-			{name: "requested", value: row.RequestedAt},
+			{name: "requested", value: row.RequestedAt, alignLeft: true},
 		}
 		if row.TS != "" {
-			fields = append(fields, logField{name: "updated", value: row.TS})
+			fields = append(fields, logField{name: "updated", value: row.TS, alignLeft: true})
 		}
 		return logRow{at: parseInstant(row.TS), subject: "attempt", words: words, fields: fields}, nil
 	case "@issue":
