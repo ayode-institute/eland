@@ -332,6 +332,10 @@ type Row struct {
 	// Escalation is the human escalation the row is suspended on, when one is
 	// recorded and answerable. Nil for every other row.
 	Escalation *Escalation
+	// RouteProgress is one status per unique agent on the accepted route, in
+	// canonical delivery order: current-running, current-not-running, visited or
+	// future.
+	RouteProgress []string
 }
 
 // Completed reports whether the row is a terminal route — the board's closed
