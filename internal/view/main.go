@@ -414,17 +414,25 @@ func scanLive(root *registry.Root) (render.Live, map[string]*registry.Leaf, erro
 	matched := map[string]bool{}
 	for index := range document.Instances {
 		instance := &document.Instances[index]
-		if instance.Issue == "" {
+		entry, ok := queueByIssue[instance.Issue]
+		if !ok && instance.Issue == "" {
+			// A leaf can be live before its liveness row names the issue. The
+			// leaf's own key still identifies the queue entry's row, so attach
+			// the queue there instead of creating a second row for the leaf.
+			entry, ok = queueByKey[instance.Key]
+		}
+		if !ok {
 			continue
 		}
-		if entry, ok := queueByIssue[instance.Issue]; ok {
-			copy := entry
-			instance.Queue = &copy
-			matched[instance.Issue] = true
-			if instance.WorkflowSource != "snapshot" {
-				instance.Workflow = workflowFromPendingLease(entry)
-				instance.WorkflowSource = "queue"
-			}
+		copy := entry
+		instance.Queue = &copy
+		if instance.Issue == "" {
+			instance.Issue = entry.Issue
+		}
+		matched[entry.Issue] = true
+		if instance.WorkflowSource != "snapshot" {
+			instance.Workflow = workflowFromPendingLease(entry)
+			instance.WorkflowSource = "queue"
 		}
 	}
 	// A queued issue with no live or finished row still belongs on the board: it
@@ -443,6 +451,16 @@ func scanLive(root *registry.Root) (render.Live, map[string]*registry.Leaf, erro
 				key = filepath.Base(leaf.Path)
 				leaves[key] = leaf
 			}
+		}
+		duplicateKey := false
+		for _, instance := range document.Instances {
+			if instance.Key == key {
+				duplicateKey = true
+				break
+			}
+		}
+		if duplicateKey {
+			continue
 		}
 		copy := entry
 		document.Instances = append(document.Instances, render.Instance{
