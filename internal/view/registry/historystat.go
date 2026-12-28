@@ -607,9 +607,35 @@ func knownString(attempt map[string]any, name string) (string, bool) {
 	return value, value != ""
 }
 
-// price is one model's per-token prices from the provider catalog.
+// price is one model's per-token prices and display metadata from the provider
+// catalog.
 type price struct {
 	input, cached, output float64
+	name                  string
+	creator               string
+}
+
+// CatalogModel is one model's published metadata and per-token prices from the
+// provider catalog. A field the provider page did not supply is empty or zero.
+type CatalogModel struct {
+	Name       string
+	Creator    string
+	InputCost  float64
+	CachedCost float64
+	OutputCost float64
+}
+
+// CatalogModelFor returns the cached catalog metadata and per-token prices for
+// one provider/model, fetching that provider's page once when needed.
+func CatalogModelFor(provider, model string) (CatalogModel, bool) {
+	price, ok := catalogPrice(provider, model)
+	if !ok {
+		return CatalogModel{}, false
+	}
+	return CatalogModel{
+		Name: price.name, Creator: price.creator,
+		InputCost: price.input, CachedCost: price.cached, OutputCost: price.output,
+	}, true
 }
 
 func (p price) cost(input, cached, output int64) float64 {
@@ -698,6 +724,8 @@ func fetchCatalog(endpoint string) catalogPage {
 	var body struct {
 		Data []struct {
 			ID      string         `json:"id"`
+			Name    string         `json:"name"`
+			OwnedBy string         `json:"owned_by"`
 			Pricing map[string]any `json:"pricing"`
 		} `json:"data"`
 	}
@@ -714,9 +742,30 @@ func fetchCatalog(endpoint string) catalogPage {
 		if cached == 0 {
 			cached = in
 		}
-		page.prices[entry.ID] = price{input: in, cached: cached, output: out}
+		name, creator := catalogNameAndCreator(entry.ID, entry.Name, entry.OwnedBy)
+		page.prices[entry.ID] = price{input: in, cached: cached, output: out, name: name, creator: creator}
 	}
 	return page
+}
+
+// catalogNameAndCreator separates a catalog entry's display model name from its
+// creator. OpenRouter names read "Creator: Model", while Vercel names the model
+// and carries owned_by separately.
+func catalogNameAndCreator(id, rawName, ownedBy string) (name, creator string) {
+	name = strings.TrimSpace(rawName)
+	creator = strings.TrimSpace(ownedBy)
+	if index := strings.Index(name, ": "); index > 0 {
+		if creator == "" {
+			creator = strings.TrimSpace(name[:index])
+		}
+		name = strings.TrimSpace(name[index+2:])
+	}
+	if creator == "" {
+		if slash := strings.Index(id, "/"); slash > 0 {
+			creator = strings.TrimSpace(id[:slash])
+		}
+	}
+	return name, creator
 }
 
 func parsePrice(fields map[string]any, names ...string) float64 {
