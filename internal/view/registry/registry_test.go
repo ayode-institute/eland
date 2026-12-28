@@ -605,6 +605,19 @@ func TestAttemptLogAlignsTimestampColumns(t *testing.T) {
 			t.Fatalf("%s value starts differ: %v\n%s\n%s", key, starts, lines[0], lines[1])
 		}
 	}
+	for _, line := range lines {
+		for _, field := range []string{"requested", "updated"} {
+			key := field + "="
+			at := strings.Index(line, key)
+			if at < 0 {
+				t.Fatalf("%s missing from %q", key, line)
+			}
+			rest := line[at+len(key):]
+			if len(rest) < 30 || !strings.HasSuffix(rest[:30], "Z") || rest[19] != '.' {
+				t.Fatalf("%s timestamp is not fixed-width nine-digit: %q", field, rest)
+			}
+		}
+	}
 }
 
 // TestLogDoesNotPadFreeText pins the value-column cap: a long reason must not set
@@ -670,5 +683,33 @@ func TestStateLogAlignsKeysAcrossRows(t *testing.T) {
 	// the reason into it.
 	if strings.Contains(lines[1], "decision=") {
 		t.Fatalf("a row without a decision invented the key: %s", lines[1])
+	}
+}
+
+func TestAttemptTimestampsPadShortFractions(t *testing.T) {
+	dir := t.TempDir()
+	leaf := &Leaf{Path: dir, Rel: "proj/00/00/00/01/proj-00000001"}
+	write(t, filepath.Join(dir, "@attempts"),
+		`{"version":2,"issue":"o/p#1","ticket":78,"kind":"route","status":"running","state":"triaging","stateKind":"work","requestedAt":"2026-12-28T14:04:16.28435101Z","ts":"2026-12-28T15:25:26.30044751Z"}`+"\n"+
+			`{"version":2,"issue":"o/p#1","ticket":77,"kind":"route","status":"running","state":"planning","stateKind":"work","requestedAt":"2026-12-28T13:59:25.16988135Z","ts":"2026-12-28T13:59:36.296936333Z"}`)
+	lines, err := leaf.Log("@attempts", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(lines) != 2 {
+		t.Fatalf("lines = %v", lines)
+	}
+	if !strings.Contains(lines[0], "requested=2026-12-28T14:04:16.284351010Z") ||
+		!strings.Contains(lines[0], "updated=2026-12-28T15:25:26.300447510Z") {
+		t.Fatalf("short fractions were not padded: %q", lines[0])
+	}
+	if !strings.Contains(lines[1], "requested=2026-12-28T13:59:25.169881350Z") ||
+		!strings.Contains(lines[1], "updated=2026-12-28T13:59:36.296936333Z") {
+		t.Fatalf("nine-digit fractions were not preserved: %q", lines[1])
+	}
+	for _, line := range lines {
+		if strings.Contains(line, "requested= 2026") || strings.Contains(line, "updated= 2026") {
+			t.Fatalf("timestamp was leading-padded: %q", line)
+		}
 	}
 }
