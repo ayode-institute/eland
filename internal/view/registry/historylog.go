@@ -15,6 +15,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/ayode-institute/eland/internal/view/textwidth"
 )
 
 // historyLog renders one past instance's record: its identity, the tool calls
@@ -42,7 +44,7 @@ func (l *Leaf) historyLog(instance string, limit int) ([]string, error) {
 		fmt.Sprintf("step: %s", valueOrDash(span.Step)),
 		fmt.Sprintf("agent: %s", valueOrDash(span.Agent)),
 		fmt.Sprintf("run: %s", valueOrDash(span.Run)),
-		fmt.Sprintf("started: %s", valueOrDash(span.StartedAt)),
+		fmt.Sprintf("started: %s", fixedTimestamp(valueOrDash(span.StartedAt))),
 	}
 	if span.Stopped {
 		header = append(header, fmt.Sprintf("stopped: reason=%s exit=%d wall=%s",
@@ -93,14 +95,11 @@ func telemetryDir(logDir string) string {
 }
 
 // readTelemetry collects the summary and tool rows attributed to one instance,
-// oldest first. Provider deltas are deliberately omitted: they are per-frame
-// counters, and the turn summaries already state what the instance did.
+// oldest first, with labels aligned across identical line formats. Provider
+// deltas are deliberately omitted: they are per-frame counters, and the turn
+// summaries already state what the instance did.
 func readTelemetry(dir, instance string) []string {
-	type row struct {
-		at   string
-		line string
-	}
-	var rows []row
+	var rows []telemetryRow
 	for _, name := range []string{"summary.jsonl", "tools.jsonl"} {
 		file, err := os.Open(filepath.Join(dir, name))
 		if err != nil {
@@ -135,51 +134,145 @@ func readTelemetry(dir, instance string) []string {
 			if json.Unmarshal(raw, &event) != nil || event.Instance != instance {
 				continue
 			}
+			timestamp := fixedTimestamp(event.TS)
 			switch name {
 			case "summary.jsonl":
-				rows = append(rows, row{at: event.TS, line: fmt.Sprintf("%s turn summary turns=%d modelCalls=%d toolCalls=%d longestTurnMs=%d longestGapMs=%d",
-					event.TS, event.Turns, event.ModelCalls, event.ToolCalls, event.LongestTurnMs, event.LongestGapMs)})
+				rows = append(rows, telemetryRow{
+					at: event.TS, timestamp: timestamp, format: "summary", prefix: []string{"turn", "summary"},
+					fields: []telemetryField{
+						{name: "turns", value: fmt.Sprintf("%d", event.Turns)},
+						{name: "modelCalls", value: fmt.Sprintf("%d", event.ModelCalls)},
+						{name: "toolCalls", value: fmt.Sprintf("%d", event.ToolCalls)},
+						{name: "longestTurnMs", value: fmt.Sprintf("%d", event.LongestTurnMs)},
+						{name: "longestGapMs", value: fmt.Sprintf("%d", event.LongestGapMs)},
+					},
+				})
 			case "tools.jsonl":
-				line := fmt.Sprintf("%s tool=%s phase=%s callId=%s",
-					event.TS, valueOrDash(event.Tool), valueOrDash(event.Phase), valueOrDash(event.CallID))
+				row := telemetryRow{
+					at: event.TS, timestamp: timestamp, format: "tool:" + valueOrDash(event.Phase),
+					fields: []telemetryField{
+						{name: "tool", value: valueOrDash(event.Tool)},
+						{name: "phase", value: valueOrDash(event.Phase)},
+						{name: "callId", value: valueOrDash(event.CallID)},
+					},
+				}
 				if event.Phase == "input" {
-					// A tool's input streams: show the progress the record has, so a
-					// long patch is not mistaken for a stuck call.
 					if event.InputCharsSoFar > 0 {
-						line += fmt.Sprintf(" chars=%d", event.InputCharsSoFar)
+						row.fields = append(row.fields, telemetryField{name: "chars", value: fmt.Sprintf("%d", event.InputCharsSoFar)})
 					}
 					if event.ElapsedMs > 0 {
-						line += " elapsed=" + (time.Duration(event.ElapsedMs) * time.Millisecond).String()
+						row.fields = append(row.fields, telemetryField{name: "elapsed", value: (time.Duration(event.ElapsedMs) * time.Millisecond).String()})
 					}
 				} else {
 					if event.Status != "" {
-						line += " status=" + event.Status
+						row.fields = append(row.fields, telemetryField{name: "status", value: event.Status})
 					}
 					if event.DurationMs > 0 {
-						line += " duration=" + (time.Duration(event.DurationMs) * time.Millisecond).String()
+						row.fields = append(row.fields, telemetryField{name: "duration", value: (time.Duration(event.DurationMs) * time.Millisecond).String()})
 					}
 					if event.InputBytes > 0 {
-						line += fmt.Sprintf(" in=%dB", event.InputBytes)
+						row.fields = append(row.fields, telemetryField{name: "in", value: fmt.Sprintf("%dB", event.InputBytes)})
 					}
 					if event.OutputBytes > 0 {
-						line += fmt.Sprintf(" out=%dB", event.OutputBytes)
+						row.fields = append(row.fields, telemetryField{name: "out", value: fmt.Sprintf("%dB", event.OutputBytes)})
 					}
 					if event.Truncated {
-						line += " truncated"
+						row.fields = append(row.fields, telemetryField{name: "truncated", bare: true})
 					}
 					if event.ExitCode != nil {
-						line += fmt.Sprintf(" exit=%d", *event.ExitCode)
+						row.fields = append(row.fields, telemetryField{name: "exit", value: fmt.Sprintf("%d", *event.ExitCode)})
 					}
 				}
-				rows = append(rows, row{at: event.TS, line: line})
+				rows = append(rows, row)
 			}
 		}
 		_ = file.Close()
 	}
+	// Keep each row's normalized timestamp in its sorted instant.
 	sort.SliceStable(rows, func(left, right int) bool { return rows[left].at < rows[right].at })
+	return renderTelemetryRows(rows)
+}
+
+type telemetryField struct {
+	name  string
+	value string
+	bare  bool
+}
+
+type telemetryRow struct {
+	at        string
+	timestamp string
+	format    string
+	prefix    []string
+	fields    []telemetryField
+}
+
+func renderTelemetryRows(rows []telemetryRow) []string {
+	valueWidths := map[string]int{}
+	bareFields := map[string]bool{}
+	orders := map[string][]string{}
+	for _, row := range rows {
+		for _, field := range row.fields {
+			if width := textwidth.DisplayWidth(field.value); width > valueWidths[field.name] {
+				valueWidths[field.name] = width
+			}
+			if field.bare {
+				bareFields[field.name] = true
+			}
+		}
+		order := orders[row.format]
+		for index, field := range row.fields {
+			if fieldIndex(order, field.name) >= 0 {
+				continue
+			}
+			at := len(order)
+			for next := index + 1; next < len(row.fields); next++ {
+				if known := fieldIndex(order, row.fields[next].name); known >= 0 {
+					at = known
+					break
+				}
+			}
+			order = append(order, "")
+			copy(order[at+1:], order[at:])
+			order[at] = field.name
+		}
+		orders[row.format] = order
+	}
 	out := make([]string, 0, len(rows))
-	for _, entry := range rows {
-		out = append(out, entry.line)
+	for _, row := range rows {
+		var builder strings.Builder
+		if row.timestamp == "" {
+			builder.WriteString(strings.Repeat(" ", 30))
+		} else {
+			builder.WriteString(row.timestamp)
+		}
+		if len(row.prefix) > 0 {
+			builder.WriteString(" ")
+			builder.WriteString(strings.Join(row.prefix, " "))
+		}
+		byName := map[string]telemetryField{}
+		for _, field := range row.fields {
+			byName[field.name] = field
+		}
+		for _, name := range orders[row.format] {
+			builder.WriteString(" ")
+			field, present := byName[name]
+			if !present {
+				width := len(name) + 1 + valueWidths[name]
+				if bareFields[name] {
+					width = len(name)
+				}
+				builder.WriteString(strings.Repeat(" ", width))
+				continue
+			}
+			builder.WriteString(name)
+			if field.bare {
+				continue
+			}
+			builder.WriteString("=")
+			builder.WriteString(textwidth.PadRight(field.value, valueWidths[name]))
+		}
+		out = append(out, strings.TrimRight(builder.String(), " "))
 	}
 	return out
 }

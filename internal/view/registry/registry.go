@@ -1083,10 +1083,10 @@ func describeLogRow(collection string, raw []byte) (logRow, error) {
 		}
 		fields := []logField{
 			{name: "ticket", value: strconv.FormatUint(row.Ticket, 10)},
-			{name: "requested", value: fixedAttemptTimestamp(row.RequestedAt), alignLeft: true},
+			{name: "requested", value: fixedTimestamp(row.RequestedAt), alignLeft: true},
 		}
 		if row.TS != "" {
-			fields = append(fields, logField{name: "updated", value: fixedAttemptTimestamp(row.TS), alignLeft: true})
+			fields = append(fields, logField{name: "updated", value: fixedTimestamp(row.TS), alignLeft: true})
 		}
 		return logRow{at: parseInstant(row.TS), subject: "attempt", words: words, fields: fields}, nil
 	case "@issue":
@@ -1110,7 +1110,7 @@ func describeLogRow(collection string, raw []byte) (logRow, error) {
 // digits, preserving the timezone spelling. RFC3339Nano suppresses trailing
 // zeros, so `...01Z` would otherwise be one column shorter than `...010Z` and
 // leave a missing zero before the suffix.
-func fixedAttemptTimestamp(value string) string {
+func fixedTimestamp(value string) string {
 	if value == "" {
 		return value
 	}
