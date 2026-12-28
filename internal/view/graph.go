@@ -628,7 +628,9 @@ func (c *graphCanvas) rows() []string {
 // drawRouteDiagram lays the owning agents out vertically as boxes and routes
 // each source agent's outgoing edges through one rail in the right margin. The
 // rule is a schematic: boxes are nodes, ▼ enters a node, and the rails are the
-// directed edges, with one rail per owning agent.
+// directed edges, with one rail per owning agent. Direction arrows repeat along
+// each rail over intermediate nodes, and the whole diagram is centred in the
+// available width.
 func drawRouteDiagram(order []string, labels map[string]string, edges []agentEdge, entry string, width int) ([]string, bool) {
 	if width < 1 || len(order) == 0 || entry == "" {
 		return nil, false
@@ -680,7 +682,16 @@ func drawRouteDiagram(order []string, labels map[string]string, edges []agentEdg
 	sourceGap := func(node string) int { return rowOf[node] + 3 }
 	entryGap := func(node string) int { return rowOf[node] - 1 }
 	height := rowOf[order[len(order)-1]] + 3
-	canvas := newGraphCanvas(width, height)
+	localWidth := boxWidth
+	for _, source := range sources {
+		if right := railColumn[source] + 1; right > localWidth {
+			localWidth = right
+		}
+	}
+	if localWidth > width {
+		return nil, false
+	}
+	canvas := newGraphCanvas(localWidth, height)
 
 	for _, node := range order {
 		top, content, bottom := rowOf[node], rowOf[node]+1, rowOf[node]+2
@@ -742,14 +753,60 @@ func drawRouteDiagram(order []string, labels map[string]string, edges []agentEdg
 	canvas.add(entryGap(entry), startColumn, graphDown)
 	canvas.put(rowOf[entry]-2, startColumn-1, "[*]")
 
+	// Repeat direction arrows along each rail at intermediate nodes so long
+	// vertical runs show which way their flow travels. Rows strictly between a
+	// source and its target are box content rows, clear of horizontal joins.
+	indexOf := make(map[string]int, len(order))
+	for index, node := range order {
+		indexOf[node] = index
+	}
+	arrows := map[[2]int]string{}
+	for _, source := range sources {
+		sourceIndex, ok := indexOf[source]
+		if !ok {
+			continue
+		}
+		rail := railColumn[source]
+		for _, edge := range outgoing[source] {
+			targetIndex, ok := indexOf[edge.To]
+			if !ok || targetIndex == sourceIndex {
+				continue
+			}
+			glyph := "▼"
+			if targetIndex < sourceIndex {
+				glyph = "▲"
+			}
+			low, high := sourceIndex, targetIndex
+			if low > high {
+				low, high = high, low
+			}
+			for index := low + 1; index < high; index++ {
+				row := rowOf[order[index]] + 1
+				arrows[[2]int{row, rail}] = glyph
+			}
+		}
+	}
+	for position, glyph := range arrows {
+		canvas.put(position[0], position[1], glyph)
+	}
+
 	rows := canvas.rows()
 	for len(rows) > 0 && strings.TrimSpace(rows[len(rows)-1]) == "" {
 		rows = rows[:len(rows)-1]
 	}
-	for _, row := range rows {
+	offset := (width - localWidth) / 2
+	if offset < 0 {
+		offset = 0
+	}
+	padding := strings.Repeat(" ", offset)
+	for index, row := range rows {
+		if row = strings.TrimRight(row, " "); row != "" {
+			row = padding + row
+		}
 		if textwidth.DisplayWidth(row) > width {
 			return nil, false
 		}
+		rows[index] = row
 	}
 	return rows, true
 }
