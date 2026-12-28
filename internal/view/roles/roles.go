@@ -4,14 +4,13 @@
 // Licensed under the MIT License. See LICENSE in the repository root.
 // https://ayode.institute
 
-// Package roles reads the purposes an agents configuration declares.
+// Package roles reads the purposes, selections and choices an agents
+// configuration declares.
 //
 // The configuration is a foreign document: it carries providers, per-role
-// selection and choices, instructions and capabilities. This package reads one
-// field — the `description` each entry under `agents` may carry — because a
-// role's purpose is the one thing Oribi shows that the registry itself does not
-// record. Everything else in the document belongs to the writers that consume
-// it.
+// selection and choices, instructions and capabilities. This package reads only
+// the role fields the view needs: each agent's description, selection mode,
+// choices, and the provider model profiles those choices name.
 package roles
 
 import (
@@ -21,14 +20,54 @@ import (
 	"strings"
 )
 
-// Agent is the part of one agents entry this reader consumes.
-type Agent struct {
-	Description string `json:"description"`
+// Choice is one provider/profile pair an agent may resolve to.
+type Choice struct {
+	Provider string `json:"provider"`
+	Model    string `json:"model"`
 }
 
-// Document is the part of the configuration this reader consumes.
+// ModelProfile is one provider's named profile entry.
+type ModelProfile struct {
+	ID         string `json:"id"`
+	Parameters struct {
+		Reasoning struct {
+			Effort string `json:"effort"`
+		} `json:"reasoning"`
+	} `json:"parameters"`
+}
+
+// Provider is one provider's declared model profiles.
+type Provider struct {
+	Models map[string]ModelProfile `json:"models"`
+}
+
+// Agent is the part of one agents entry the views consume.
+type Agent struct {
+	Description string   `json:"description"`
+	Selection   string   `json:"selection"`
+	Choices     []Choice `json:"choices"`
+}
+
+// Document is the part of the configuration the views consume.
 type Document struct {
-	Agents map[string]Agent `json:"agents"`
+	Providers map[string]Provider `json:"providers"`
+	Agents    map[string]Agent    `json:"agents"`
+}
+
+// ReadDocument reads the configuration document.
+func ReadDocument(path string) (Document, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return Document{}, fmt.Errorf("read agents configuration: %w", err)
+	}
+	var document Document
+	if err := json.Unmarshal(raw, &document); err != nil {
+		return Document{}, fmt.Errorf("agents configuration is not readable JSON: %w", err)
+	}
+	if len(document.Agents) == 0 {
+		return Document{}, fmt.Errorf("agents configuration defines no agents")
+	}
+	return document, nil
 }
 
 // Read returns each role's recorded purpose, keyed by role name. A role whose
@@ -36,16 +75,9 @@ type Document struct {
 // empty string: the caller shows no purpose, never a blank one it would have to
 // explain.
 func Read(path string) (map[string]string, error) {
-	raw, err := os.ReadFile(path)
+	document, err := ReadDocument(path)
 	if err != nil {
-		return nil, fmt.Errorf("read agents configuration: %w", err)
-	}
-	var document Document
-	if err := json.Unmarshal(raw, &document); err != nil {
-		return nil, fmt.Errorf("agents configuration is not readable JSON: %w", err)
-	}
-	if len(document.Agents) == 0 {
-		return nil, fmt.Errorf("agents configuration defines no agents")
+		return nil, err
 	}
 	purposes := make(map[string]string, len(document.Agents))
 	for name, agent := range document.Agents {

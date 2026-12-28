@@ -78,6 +78,19 @@ func viewSchemas() map[string]any {
 				"reasoningTokens": map[string]any{"type": "number"}, "toolCalls": map[string]any{"type": "number"},
 				"costUSD": map[string]any{"type": "number"}, "costEstimated": map[string]any{"type": "boolean"},
 				"instances": map[string]any{"type": "number"}, "usageKnown": map[string]any{"type": "boolean"},
+				"selectionReason": map[string]any{"type": "string"},
+				"issues": arraySchema(objectSchema([]string{"issue"}, map[string]any{
+					"issue": map[string]any{"type": "string"}, "agent": map[string]any{"type": "string"},
+					"step": map[string]any{"type": "string"}, "verdict": map[string]any{"type": "string"},
+				})),
+				"alternatives": arraySchema(objectSchema([]string{"provider", "model", "selected"}, map[string]any{
+					"provider": map[string]any{"type": "string"}, "creator": map[string]any{"type": "string"},
+					"model": map[string]any{"type": "string"}, "modelId": map[string]any{"type": "string"},
+					"effort":            map[string]any{"type": "string"},
+					"inputCostPerToken": map[string]any{"type": "number"}, "cachedCostPerToken": map[string]any{"type": "number"},
+					"outputCostPerToken": map[string]any{"type": "number"},
+					"selected":           map[string]any{"type": "boolean"}, "reason": map[string]any{"type": "string"},
+				})),
 			})),
 			"get_issue_view": objectSchema([]string{"root", "readAt", "issue", "leaf", "found"}, map[string]any{
 				"root": map[string]any{"type": "string"}, "readAt": map[string]any{"type": "string"}, "issue": map[string]any{"type": "string"},
