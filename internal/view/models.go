@@ -54,6 +54,7 @@ type modelAccumulator struct {
 	costEstimated             bool
 	issues                    map[string]render.ModelIssue
 	roleConfigs               []roleConfigRef
+	selections                []*registry.SelectionAudit
 }
 
 type roleConfigRef struct {
@@ -97,6 +98,9 @@ func (s liveState) modelsOf() []render.ModelUsage {
 		if leaf == nil || strings.TrimSpace(instance.Instance) == "" {
 			acc.usageKnown, acc.costComplete = false, false
 			continue
+		}
+		if audit, auditErr := leaf.SelectionAudit(instance.Instance); auditErr == nil && audit != nil {
+			acc.selections = append(acc.selections, audit)
 		}
 		stat, err := leaf.HistoryStat(instance.Instance)
 		if err != nil {
@@ -241,6 +245,9 @@ func sortedModelIssues(issues map[string]render.ModelIssue) []render.ModelIssue 
 // metadata and per-token prices. The selected model identity is marked, and
 // the agent selection mode is described as cost, random or preferred.
 func modelAlternatives(acc *modelAccumulator) (string, []render.ModelAlternative) {
+	if reason, alternatives, ok := alternativesFromSelection(acc); ok {
+		return reason, alternatives
+	}
 	selected := map[string]*render.ModelAlternative{}
 	modes := map[string]bool{}
 	matched := false
@@ -305,6 +312,85 @@ func modelAlternatives(acc *modelAccumulator) (string, []render.ModelAlternative
 		return out[left].ModelID < out[right].ModelID
 	})
 	return reason, out
+}
+
+// alternativesFromSelection builds the alternatives from the gateway's
+// persisted selection audit when one was recorded. It returns ok=false when no
+// audit for this model identity exists, letting the config fallback run.
+func alternativesFromSelection(acc *modelAccumulator) (string, []render.ModelAlternative, bool) {
+	if len(acc.selections) == 0 {
+		return "", nil, false
+	}
+	selected := map[string]*render.ModelAlternative{}
+	modes := map[string]bool{}
+	matched := false
+	for _, audit := range acc.selections {
+		auditMatched := false
+		for _, choice := range audit.Choices {
+			if strings.TrimSpace(choice.Provider) == "" || strings.TrimSpace(choice.Model) == "" {
+				continue
+			}
+			isSelected := choice.Provider == acc.provider && choice.Model == acc.modelID &&
+				strings.EqualFold(strings.TrimSpace(choice.Effort), acc.effort)
+			if isSelected {
+				auditMatched = true
+			}
+			key := choice.Provider + "\x00" + choice.Model + "\x00" + choice.Effort
+			if existing, seen := selected[key]; seen {
+				if isSelected {
+					existing.Selected = true
+				}
+				continue
+			}
+			selected[key] = modelAlternativeFromSelection(choice, isSelected)
+		}
+		if auditMatched {
+			matched = true
+			if mode := strings.ToLower(strings.TrimSpace(audit.Selection)); mode != "" {
+				modes[mode] = true
+			}
+		}
+	}
+	if !matched {
+		return "", nil, false
+	}
+	reason := selectionReasonText(modes)
+	if reason == "" {
+		reason = "selected"
+	}
+	out := make([]render.ModelAlternative, 0, len(selected))
+	for _, alternative := range selected {
+		if alternative.Selected {
+			alternative.Reason = reason
+		} else if strings.TrimSpace(alternative.Reason) == "" {
+			alternative.Reason = "not selected"
+		}
+		out = append(out, *alternative)
+	}
+	sort.SliceStable(out, func(left, right int) bool {
+		if out[left].Selected != out[right].Selected {
+			return out[left].Selected
+		}
+		if out[left].Provider != out[right].Provider {
+			return out[left].Provider < out[right].Provider
+		}
+		return out[left].ModelID < out[right].ModelID
+	})
+	return reason, out, true
+}
+
+func modelAlternativeFromSelection(choice registry.SelectionChoice, selected bool) *render.ModelAlternative {
+	alternative := modelAlternativeFor(choice.Provider, choice.Model, choice.Effort, selected)
+	if choice.Price != nil {
+		input := choice.Price.InputPerMillion / 1_000_000
+		output := choice.Price.OutputPerMillion / 1_000_000
+		alternative.InputCostPerToken = &input
+		alternative.OutputCostPerToken = &output
+	}
+	if !selected && strings.TrimSpace(choice.SkipReason) != "" {
+		alternative.Reason = strings.TrimSpace(choice.SkipReason)
+	}
+	return alternative
 }
 
 func modelAlternativeFor(provider, modelID, effort string, selected bool) *render.ModelAlternative {
