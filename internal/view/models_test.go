@@ -7,6 +7,7 @@
 package view
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -27,17 +28,25 @@ func writeModelTestRows(t *testing.T, path, row string) {
 	}
 }
 
-func writeModelTestJournalLeaf(t *testing.T, instance string, input, cached, output, reasoning int64, cost string) *registry.Leaf {
+func writeModelTestJournalLeaf(t *testing.T, instance, agent, configPath string, input, cached, output, reasoning int64, cost string) *registry.Leaf {
 	t.Helper()
 	leafDir := t.TempDir()
 	runDir := t.TempDir()
 	logDir := t.TempDir()
+	if agent == "" {
+		agent = "fixer"
+	}
 	writeModelTestRows(t, filepath.Join(leafDir, "@session"),
 		`{"v":1,"ts":"2026-12-08T12:00:00Z","kind":"ready","issue":"o/proj#1",`+
-			`"instance":"`+instance+`","agent":"fixer","step":"fixing-1",`+
+			`"instance":"`+instance+`","agent":"`+agent+`","step":"fixing-1",`+
 			`"run":"host/20261208/120000s000001Z-101-fixer",`+
 			`"storage":{"runDir":"`+runDir+`","logDir":"`+logDir+`"}}`+"\n"+
 			`{"v":1,"ts":"2026-12-08T12:09:33Z","kind":"stop","instance":"`+instance+`","reason":"shutdown","wallMs":573000}`)
+	if configPath != "" {
+		if err := os.WriteFile(filepath.Join(runDir, "planning.json"), []byte(`{"configPath":`+jsonString(configPath)+"}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	journal := `{"collection":"lifecycle","data":{"kind":"provider-attempt","recordId":"attempt-1","providerAttempt":{"usage":{` +
 		`"input":{"state":"known","value":` + itoa(input) + `},` +
 		`"cached":{"state":"known","value":` + itoa(cached) + `},` +
@@ -52,6 +61,11 @@ func writeModelTestJournalLeaf(t *testing.T, instance string, input, cached, out
 		t.Fatal(err)
 	}
 	return &registry.Leaf{Path: leafDir, Rel: "proj/00/00/00/01/proj-00000001"}
+}
+
+func jsonString(value string) string {
+	encoded, _ := json.Marshal(value)
+	return string(encoded)
 }
 
 func itoa(value int64) string {
@@ -84,8 +98,8 @@ func TestModelsSortsAndAggregatesLiveInstanceUsage(t *testing.T) {
 		}
 		return registry.CatalogModel{}, false
 	}
-	first := writeModelTestJournalLeaf(t, "inst-sol-1", 100, 20, 10, 5, "0.5")
-	second := writeModelTestJournalLeaf(t, "inst-sol-2", 50, 10, 7, 2, "0.25")
+	first := writeModelTestJournalLeaf(t, "inst-sol-1", "", "", 100, 20, 10, 5, "0.5")
+	second := writeModelTestJournalLeaf(t, "inst-sol-2", "", "", 50, 10, 7, 2, "0.25")
 	state := liveState{
 		document: render.Live{Instances: []render.Instance{
 			{Key: "sol-1", Instance: "inst-sol-1", Model: "openrouter/anthropic/claude-haiku-5.5 effort=high", Verdict: "working"},
@@ -129,5 +143,91 @@ func TestModelsSortsAndAggregatesLiveInstanceUsage(t *testing.T) {
 	deepseek := rows[0]
 	if deepseek.Provider != "Vercel" || deepseek.Creator != "DeepSeek" || deepseek.Effort != "Low" || deepseek.UsageKnown || deepseek.InputCostPerToken != nil {
 		t.Fatalf("DeepSeek fallback row = %+v", deepseek)
+	}
+}
+
+func TestModelsIncludesIssuesAndAlternatives(t *testing.T) {
+	oldCatalog := catalogModelFor
+	defer func() { catalogModelFor = oldCatalog }()
+	catalogModelFor = func(provider, model string) (registry.CatalogModel, bool) {
+		if model != "openai/gpt-6-luna" {
+			return registry.CatalogModel{}, false
+		}
+		switch provider {
+		case "vercel":
+			return registry.CatalogModel{
+				Name: "GPT-6 Luna", Creator: "openai",
+				InputCost: 0.0000001, CachedCost: 0.00000001, OutputCost: 0.0000005,
+			}, true
+		case "openrouter":
+			return registry.CatalogModel{
+				Name: "GPT-6 Luna", Creator: "openai",
+				InputCost: 0.0000002, CachedCost: 0.00000002, OutputCost: 0.0000008,
+			}, true
+		}
+		return registry.CatalogModel{}, false
+	}
+	configPath := filepath.Join(t.TempDir(), "agents.json")
+	config := `{
+	  "providers": {
+	    "vercel": {"models": {"gpt-luna-high": {"id": "openai/gpt-6-luna", "parameters": {"reasoning": {"effort": "high"}}}}},
+	    "openrouter": {"models": {"gpt-luna-high": {"id": "openai/gpt-6-luna", "parameters": {"reasoning": {"effort": "high"}}}}}
+	  },
+	  "agents": {
+	    "agent-reviewer": {
+	      "selection": "price",
+	      "choices": [
+	        {"provider": "vercel", "model": "gpt-luna-high"},
+	        {"provider": "openrouter", "model": "gpt-luna-high"}
+	      ]
+	    }
+	  }
+	}`
+	if err := os.WriteFile(configPath, []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	second := writeModelTestJournalLeaf(t, "inst-two", "agent-reviewer", configPath, 20, 5, 2, 1, "0.2")
+	first := writeModelTestJournalLeaf(t, "inst-one", "agent-reviewer", configPath, 10, 2, 1, 1, "0.1")
+	state := liveState{
+		document: render.Live{Instances: []render.Instance{
+			{Key: "issue-2", Issue: "o/proj#2", Agent: "agent-reviewer", Step: "reviewing-1", Verdict: "working",
+				Instance: "inst-two", Model: "vercel/openai/gpt-6-luna effort=high"},
+			{Key: "issue-1", Issue: "o/proj#1", Agent: "agent-reviewer", Step: "reviewing-1", Verdict: "working",
+				Instance: "inst-one", Model: "vercel/openai/gpt-6-luna effort=high"},
+		}},
+		leaves: map[string]*registry.Leaf{"issue-1": first, "issue-2": second},
+	}
+	rows := state.modelsOf()
+	if len(rows) != 1 {
+		t.Fatalf("models = %+v, want one model", rows)
+	}
+	row := rows[0]
+	if len(row.Issues) != 2 || row.Issues[0].Issue != "o/proj#1" || row.Issues[1].Issue != "o/proj#2" {
+		t.Fatalf("issues = %+v, want sorted #1 then #2", row.Issues)
+	}
+	if row.Issues[0].Agent != "agent-reviewer" || row.Issues[0].Step != "reviewing-1" || row.Issues[0].Verdict != "working" {
+		t.Fatalf("issue detail = %+v", row.Issues[0])
+	}
+	if row.SelectionReason != "cost" {
+		t.Fatalf("selection reason = %q, want cost", row.SelectionReason)
+	}
+	if len(row.Alternatives) != 2 {
+		t.Fatalf("alternatives = %+v, want two candidates", row.Alternatives)
+	}
+	selected, other := row.Alternatives[0], row.Alternatives[1]
+	if !selected.Selected || selected.Provider != "Vercel" || selected.Model != "GPT-6 Luna" ||
+		selected.Effort != "High" || selected.Reason != "cost" ||
+		selected.InputCostPerToken == nil || *selected.InputCostPerToken != 0.0000001 ||
+		selected.OutputCostPerToken == nil || *selected.OutputCostPerToken != 0.0000005 ||
+		selected.CachedCostPerToken == nil || *selected.CachedCostPerToken != 0.00000001 {
+		t.Fatalf("selected alternative = %+v", selected)
+	}
+	if other.Selected || other.Provider != "OpenRouter" || other.Reason != "not selected" ||
+		other.InputCostPerToken == nil || *other.InputCostPerToken != 0.0000002 {
+		t.Fatalf("other alternative = %+v", other)
+	}
+	if selectionReasonText(map[string]bool{"random": true}) != "random" ||
+		selectionReasonText(map[string]bool{"preferred": true}) != "preferred" {
+		t.Fatal("selection reason vocabulary is wrong")
 	}
 }

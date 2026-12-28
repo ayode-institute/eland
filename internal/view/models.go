@@ -7,6 +7,9 @@
 package view
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"unicode"
@@ -14,6 +17,7 @@ import (
 	"github.com/ayode-institute/eland/internal/view/records"
 	"github.com/ayode-institute/eland/internal/view/registry"
 	"github.com/ayode-institute/eland/internal/view/render"
+	"github.com/ayode-institute/eland/internal/view/roles"
 )
 
 // catalogModelFor looks up one model's published metadata and per-token prices.
@@ -48,10 +52,18 @@ type modelAccumulator struct {
 	costSeen                  bool
 	costComplete              bool
 	costEstimated             bool
+	issues                    map[string]render.ModelIssue
+	roleConfigs               []roleConfigRef
+}
+
+type roleConfigRef struct {
+	role string
+	doc  *roles.Document
 }
 
 func (s liveState) modelsOf() []render.ModelUsage {
 	accs := map[string]*modelAccumulator{}
+	configCache := map[string]*roles.Document{}
 	for _, instance := range s.document.Instances {
 		if strings.TrimSpace(instance.Model) == "" {
 			continue
@@ -66,11 +78,22 @@ func (s liveState) modelsOf() []render.ModelUsage {
 			acc = &modelAccumulator{
 				provider: provider, modelID: modelID, effort: effort,
 				usageKnown: true, costComplete: true,
+				issues: map[string]render.ModelIssue{},
 			}
 			accs[key] = acc
 		}
 		acc.instances++
+		if strings.TrimSpace(instance.Issue) != "" {
+			acc.issues[instance.Issue] = render.ModelIssue{
+				Issue: instance.Issue, Agent: instance.Agent, Step: instance.Step, Verdict: instance.Verdict,
+			}
+		}
 		leaf := s.leaves[instance.Key]
+		if leaf != nil && strings.TrimSpace(instance.Agent) != "" {
+			if config := roleConfigForLeaf(leaf, configCache); config != nil {
+				acc.roleConfigs = append(acc.roleConfigs, roleConfigRef{role: instance.Agent, doc: config})
+			}
+		}
 		if leaf == nil || strings.TrimSpace(instance.Instance) == "" {
 			acc.usageKnown, acc.costComplete = false, false
 			continue
@@ -130,6 +153,8 @@ func (s liveState) modelsOf() []render.ModelUsage {
 			row.CostUSD = &total
 			row.CostEstimated = acc.costEstimated
 		}
+		row.Issues = sortedModelIssues(acc.issues)
+		row.SelectionReason, row.Alternatives = modelAlternatives(acc)
 		rows = append(rows, row)
 	}
 	sort.Slice(rows, func(left, right int) bool {
@@ -149,6 +174,190 @@ func (s liveState) modelsOf() []render.ModelUsage {
 		return rows[left].ModelID < rows[right].ModelID
 	})
 	return rows
+}
+
+// roleConfigForLeaf reads the agents configuration that planned a live run,
+// caching each configuration path for one models read. The planning receipt
+// names the configuration; the run's projected agents document is the fallback.
+func roleConfigForLeaf(leaf *registry.Leaf, cache map[string]*roles.Document) *roles.Document {
+	if leaf == nil {
+		return nil
+	}
+	session, err := leaf.ReadySession()
+	if err != nil || session == nil || session.Storage == nil {
+		return nil
+	}
+	runDir := session.Storage.RunDir
+	if runDir == "" {
+		runDir = session.Storage.LogDir
+	}
+	if runDir == "" {
+		return nil
+	}
+	var candidates []string
+	var receipt struct {
+		ConfigPath string `json:"configPath"`
+	}
+	if raw, readErr := os.ReadFile(filepath.Join(runDir, "planning.json")); readErr == nil &&
+		json.Unmarshal(raw, &receipt) == nil && strings.TrimSpace(receipt.ConfigPath) != "" {
+		candidates = append(candidates, receipt.ConfigPath)
+	}
+	candidates = append(candidates, filepath.Join(runDir, "inputs", "agents.projection.json"))
+	for _, path := range candidates {
+		if cached, ok := cache[path]; ok {
+			return cached
+		}
+		doc, readErr := roles.ReadDocument(path)
+		if readErr != nil {
+			continue
+		}
+		copy := doc
+		cache[path] = &copy
+		return &copy
+	}
+	return nil
+}
+
+func sortedModelIssues(issues map[string]render.ModelIssue) []render.ModelIssue {
+	if len(issues) == 0 {
+		return nil
+	}
+	out := make([]render.ModelIssue, 0, len(issues))
+	for _, issue := range issues {
+		out = append(out, issue)
+	}
+	sort.Slice(out, func(left, right int) bool {
+		leftIssue, rightIssue := strings.ToLower(out[left].Issue), strings.ToLower(out[right].Issue)
+		if leftIssue != rightIssue {
+			return leftIssue < rightIssue
+		}
+		return out[left].Issue < out[right].Issue
+	})
+	return out
+}
+
+// modelAlternatives reads the configured choices for the roles using this model
+// and resolves each provider/profile choice to its model id, effort, catalog
+// metadata and per-token prices. The selected model identity is marked, and
+// the agent selection mode is described as cost, random or preferred.
+func modelAlternatives(acc *modelAccumulator) (string, []render.ModelAlternative) {
+	selected := map[string]*render.ModelAlternative{}
+	modes := map[string]bool{}
+	matched := false
+	for _, ref := range acc.roleConfigs {
+		agent, ok := ref.doc.Agents[ref.role]
+		if !ok {
+			continue
+		}
+		roleMatched := false
+		for _, choice := range agent.Choices {
+			provider, ok := ref.doc.Providers[choice.Provider]
+			if !ok {
+				continue
+			}
+			profile, ok := provider.Models[choice.Model]
+			if !ok || strings.TrimSpace(profile.ID) == "" {
+				continue
+			}
+			modelID := strings.TrimSpace(profile.ID)
+			effort := strings.TrimSpace(profile.Parameters.Reasoning.Effort)
+			isSelected := choice.Provider == acc.provider && modelID == acc.modelID &&
+				strings.EqualFold(effort, acc.effort)
+			if isSelected {
+				roleMatched = true
+			}
+			key := choice.Provider + "\x00" + modelID + "\x00" + effort
+			if existing, seen := selected[key]; seen {
+				if isSelected {
+					existing.Selected = true
+				}
+				continue
+			}
+			selected[key] = modelAlternativeFor(choice.Provider, modelID, effort, isSelected)
+		}
+		if roleMatched {
+			matched = true
+			if mode := strings.ToLower(strings.TrimSpace(agent.Selection)); mode != "" {
+				modes[mode] = true
+			}
+		}
+	}
+	if !matched {
+		return "", nil
+	}
+	reason := selectionReasonText(modes)
+	out := make([]render.ModelAlternative, 0, len(selected))
+	for _, alternative := range selected {
+		if alternative.Selected {
+			alternative.Reason = reason
+		} else {
+			alternative.Reason = "not selected"
+		}
+		out = append(out, *alternative)
+	}
+	sort.SliceStable(out, func(left, right int) bool {
+		if out[left].Selected != out[right].Selected {
+			return out[left].Selected
+		}
+		if out[left].Provider != out[right].Provider {
+			return out[left].Provider < out[right].Provider
+		}
+		return out[left].ModelID < out[right].ModelID
+	})
+	return reason, out
+}
+
+func modelAlternativeFor(provider, modelID, effort string, selected bool) *render.ModelAlternative {
+	info, priced := catalogModelFor(provider, modelID)
+	alternative := &render.ModelAlternative{
+		Provider: displayProvider(provider),
+		Creator:  displayCreator(info.Creator),
+		ModelID:  modelID,
+		Effort:   displayEffort(effort),
+		Selected: selected,
+	}
+	if alternative.Creator == "" {
+		alternative.Creator = displayCreator(creatorFromModelID(modelID))
+	}
+	alternative.Model = strings.TrimSpace(info.Name)
+	if !priced || alternative.Model == "" {
+		alternative.Model = fallbackModelName(modelID)
+	}
+	if priced {
+		input := info.InputCost
+		cached := info.CachedCost
+		output := info.OutputCost
+		alternative.InputCostPerToken = &input
+		alternative.CachedCostPerToken = &cached
+		alternative.OutputCostPerToken = &output
+	}
+	return alternative
+}
+
+func selectionReasonText(modes map[string]bool) string {
+	if len(modes) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(modes))
+	for mode := range modes {
+		keys = append(keys, mode)
+	}
+	sort.Strings(keys)
+	reasons := make([]string, 0, len(keys))
+	seen := map[string]bool{}
+	for _, mode := range keys {
+		reason := mode
+		switch mode {
+		case "price":
+			reason = "cost"
+		}
+		if reason == "" || seen[reason] {
+			continue
+		}
+		seen[reason] = true
+		reasons = append(reasons, reason)
+	}
+	return strings.Join(reasons, "/")
 }
 
 // parseModelIdentity splits the liveness model provenance string
