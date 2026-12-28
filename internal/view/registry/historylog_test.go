@@ -145,3 +145,65 @@ func TestHistoryLogShowsToolProgressAndOutcome(t *testing.T) {
 		}
 	}
 }
+
+func TestHistoryLogPadsTimestampsAndAlignsLabels(t *testing.T) {
+	_, registryRoot := storageTree(t)
+	leafDir := filepath.Join(registryRoot, "proj", "00", "00", "00", "22", "proj-00000022")
+	runDir := filepath.Join(t.TempDir(), "run")
+	logDir := filepath.Join(t.TempDir(), "logs")
+	instance := "120000s000022Z-100-planner"
+	write(t, filepath.Join(leafDir, "@session"),
+		`{"v":1,"ts":"2026-12-08T12:00:00.1Z","kind":"ready","issue":"o/proj#22","instance":"`+instance+`",`+
+			`"agent":"planner","step":"planning-1","storage":{"runDir":"`+runDir+`","logDir":"`+logDir+`"}}`)
+	writePlain(t, filepath.Join(logDir, "telemetry", "summary.jsonl"),
+		`{"ts":"2026-12-08T12:05:00.47641676Z","instance":"`+instance+`","turns":16,"modelCalls":16,"toolCalls":0,"longestTurnMs":85200,"longestGapMs":71260}`+"\n"+
+			`{"ts":"2026-12-08T12:06:00.3939502Z","instance":"`+instance+`","turns":9,"modelCalls":109,"toolCalls":10,"longestTurnMs":15,"longestGapMs":987654}`)
+	writePlain(t, filepath.Join(logDir, "telemetry", "tools.jsonl"),
+		`{"ts":"2026-12-08T12:05:01.47641676Z","instance":"`+instance+`","tool":"shell","phase":"start","callId":"call-1"}`+"\n"+
+			`{"ts":"2026-12-08T12:05:02.3939502Z","instance":"`+instance+`","tool":"write","phase":"input","callId":"call-2","inputCharsSoFar":1779,"elapsedMs":24799}`+"\n"+
+			`{"ts":"2026-12-08T12:05:03.75570949Z","instance":"`+instance+`","tool":"shell","phase":"end","callId":"call-10","status":"ok","durationMs":55,"inputBytes":295,"outputBytes":274,"exitCode":0}`+"\n"+
+			`{"ts":"2026-12-08T12:05:04.1Z","instance":"`+instance+`","tool":"write","phase":"end","callId":"call-3","status":"error","durationMs":1234,"inputBytes":12345,"outputBytes":67890,"exitCode":1}`)
+
+	leaf := openIssue(t, registryRoot, 22)
+	lines, err := leaf.Log("history/"+instance+".log", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(lines, "\n")
+	if !strings.Contains(joined, "started: 2026-12-08T12:00:00.100000000Z") {
+		t.Fatalf("started timestamp was not padded:\n%s", joined)
+	}
+	var summaries, ends []string
+	for _, line := range lines {
+		if len(line) >= 30 && line[4] == '-' {
+			if line[29] != 'Z' || line[19] != '.' {
+				t.Fatalf("timestamp is not fixed-width nine-digit: %q", line)
+			}
+			if strings.Contains(line[30:], " turn summary ") {
+				summaries = append(summaries, line)
+			}
+			if strings.Contains(line[30:], "phase=end") {
+				ends = append(ends, line)
+			}
+		}
+	}
+	if len(summaries) != 2 || len(ends) != 2 {
+		t.Fatalf("summaries=%d ends=%d:\n%s", len(summaries), len(ends), joined)
+	}
+	if !strings.HasPrefix(summaries[0], "2026-12-08T12:05:00.476416760Z") ||
+		!strings.HasPrefix(summaries[1], "2026-12-08T12:06:00.393950200Z") {
+		t.Fatalf("summary timestamps not padded: %q / %q", summaries[0], summaries[1])
+	}
+	for _, key := range []string{"turns=", "modelCalls=", "toolCalls=", "longestTurnMs=", "longestGapMs="} {
+		first, second := strings.Index(summaries[0], key), strings.Index(summaries[1], key)
+		if first < 0 || first != second {
+			t.Fatalf("summary label %s positions %d/%d:\n%s\n%s", key, first, second, summaries[0], summaries[1])
+		}
+	}
+	for _, key := range []string{"status=", "duration=", "in=", "out=", "exit="} {
+		first, second := strings.Index(ends[0], key), strings.Index(ends[1], key)
+		if first < 0 || first != second {
+			t.Fatalf("tool end label %s positions %d/%d:\n%s\n%s", key, first, second, ends[0], ends[1])
+		}
+	}
+}
