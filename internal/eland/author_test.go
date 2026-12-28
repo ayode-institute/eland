@@ -483,3 +483,45 @@ func TestSchedulerStartsAnAuthoringTicketWithThePlanRequest(t *testing.T) {
 		t.Fatalf("authoring ticket after start = %+v", started)
 	}
 }
+
+func TestIssueMetadataFollowsAuthoringToRouteAndAttempt(t *testing.T) {
+	storage := t.TempDir()
+	clock, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	attempts := newRecordingAttempts()
+	setAttemptsForTest(queue, attempts)
+	issue := "owner/project#9"
+	leaf := attemptLeaf(t, storage, issue)
+	cwd, prompt, config, machine, stateRoot := authorFixture(t)
+	entry, created, err := queue.Enqueue(LaunchRequest{
+		Kind: LaunchKindAuthor, Path: cwd, Issue: issue,
+		Author: &AuthorRequest{
+			Issue: issue, Title: "Route title", Description: "Route description",
+			PromptFile: prompt, Cwd: cwd, Config: config, Machine: machine, StateRoot: stateRoot,
+		},
+	})
+	if err != nil || !created {
+		t.Fatalf("enqueue = %+v, created=%v, err=%v", entry, created, err)
+	}
+	if entry.Title != "Route title" || entry.Description != "Route description" ||
+		entry.Author == nil || entry.Author.Title != "Route title" || entry.Author.Description != "Route description" {
+		t.Fatalf("authoring metadata = %+v", entry)
+	}
+	row, ok := attempts.newest(leaf)
+	if !ok || row.Title != "Route title" || row.Description != "Route description" {
+		t.Fatalf("authoring attempt row = %+v, ok=%v", row, ok)
+	}
+
+	route := writeLaunchRoute(t, filepath.Join(cwd, "route.accepted.json"), "triaged", []string{"delivered"}, nil)
+	routeEntry, err := queue.AcceptAuthoredRoute(entry.Ticket, route, *clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if routeEntry.Title != "Route title" || routeEntry.Description != "Route description" {
+		t.Fatalf("route ticket metadata = %+v", routeEntry)
+	}
+	row, ok = attempts.newest(leaf)
+	if !ok || row.Title != "Route title" || row.Description != "Route description" {
+		t.Fatalf("route attempt row = %+v, ok=%v", row, ok)
+	}
+}

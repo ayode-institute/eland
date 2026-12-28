@@ -34,6 +34,8 @@ type AttemptRecord struct {
 	Issue       string            `json:"issue"`
 	Ticket      uint64            `json:"ticket"`
 	Kind        string            `json:"kind"`
+	Title       string            `json:"title,omitempty"`
+	Description string            `json:"description,omitempty"`
 	Status      string            `json:"status"`
 	State       string            `json:"state,omitempty"`
 	StateKind   string            `json:"stateKind,omitempty"`
@@ -74,7 +76,8 @@ func (SassabyAttempts) AppendAttempt(leaf string, row AttemptRecord) error {
 // state is not a new attempt, so it appends no row.
 func sameAttemptProjection(left, right AttemptRecord) bool {
 	return left.Issue == right.Issue && left.Ticket == right.Ticket &&
-		left.Kind == right.Kind && left.Status == right.Status &&
+		left.Kind == right.Kind && left.Title == right.Title &&
+		left.Description == right.Description && left.Status == right.Status &&
 		left.State == right.State && left.StateKind == right.StateKind &&
 		sameSuspension(left.Suspension, right.Suspension) &&
 		sameTerminal(left.Terminal, right.Terminal)

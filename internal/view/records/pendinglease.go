@@ -24,6 +24,8 @@ type PendingLease struct {
 	Path              string              `json:"path"`
 	RunDir            string              `json:"runDir,omitempty"`
 	Issue             string              `json:"issue,omitempty"`
+	Title             string              `json:"title,omitempty"`
+	Description       string              `json:"description,omitempty"`
 	Author            json.RawMessage     `json:"author,omitempty"`
 	ProviderID        string              `json:"providerId,omitempty"`
 	Report            string              `json:"report,omitempty"`

@@ -457,8 +457,49 @@ func scanLive(root *registry.Root) (render.Live, map[string]*registry.Leaf, erro
 		matched[entry.Issue] = true
 	}
 	attachCurrentAttempts(document.Instances, leaves)
+	attachIssueMetadata(document.Instances)
 	attachControls(document.Instances, leaves)
 	return document, leaves, nil
+}
+
+// attachIssueMetadata fills each row's issue title and description from the
+// writer records: the active queue row first, then the current-attempt
+// projection. Older authoring rows may carry the metadata only inside the
+// serialized author request, so that object is read as a fallback.
+func attachIssueMetadata(instances []render.Instance) {
+	for index := range instances {
+		instance := &instances[index]
+		if instance.Queue != nil {
+			if instance.Title == "" {
+				instance.Title = instance.Queue.Title
+			}
+			if instance.Description == "" {
+				instance.Description = instance.Queue.Description
+			}
+			if (instance.Title == "" || instance.Description == "") && len(instance.Queue.Author) > 0 {
+				var author struct {
+					Title       string `json:"title"`
+					Description string `json:"description"`
+				}
+				if json.Unmarshal(instance.Queue.Author, &author) == nil {
+					if instance.Title == "" {
+						instance.Title = author.Title
+					}
+					if instance.Description == "" {
+						instance.Description = author.Description
+					}
+				}
+			}
+		}
+		if instance.Attempt != nil {
+			if instance.Title == "" {
+				instance.Title = instance.Attempt.Title
+			}
+			if instance.Description == "" {
+				instance.Description = instance.Attempt.Description
+			}
+		}
+	}
 }
 
 // attachControls reads each instance's newest Sassaby @control row. The flat
@@ -1063,7 +1104,9 @@ func (s liveState) rowsOf() []tui.Row {
 	rows := make([]tui.Row, 0, len(s.document.Instances))
 	for _, instance := range s.document.Instances {
 		row := tui.Row{
-			Key: instance.Key, Issue: instance.Issue, Verdict: instance.Verdict,
+			Key: instance.Key, Issue: instance.Issue,
+			Title: instance.Title, Description: instance.Description,
+			Verdict:          instance.Verdict,
 			Workflow:         workflowText(instance),
 			WorkflowStatus:   workflowStatusOf(instance),
 			SuspensionReason: instanceSuspensionReason(instance),

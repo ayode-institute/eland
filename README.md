@@ -170,7 +170,9 @@ The scheduler launches `hartebeest plan` for this ticket and marks it
 `outcome: delivered` and creates a `route` ticket for the same route in one
 transition, so the ordinary route path continues without a second admission
 request. A refused route suspends the ticket with `reason: decision` and creates
-no route ticket.
+no route ticket. The optional issue `title` and `description` are carried on the
+authoring ticket, copied to the accepted route ticket, and included in the
+current-attempt projection for readers.
 
 ### Status, state and terminality
 

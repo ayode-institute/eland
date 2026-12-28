@@ -23,6 +23,8 @@ type Attempt struct {
 	Issue       string              `json:"issue"`
 	Ticket      uint64              `json:"ticket"`
 	Kind        string              `json:"kind"`
+	Title       string              `json:"title,omitempty"`
+	Description string              `json:"description,omitempty"`
 	State       string              `json:"state,omitempty"`
 	StateKind   StateKind           `json:"stateKind,omitempty"`
 	Status      Status              `json:"status"`
