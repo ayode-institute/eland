@@ -73,7 +73,7 @@ func viewSchemas() map[string]any {
 			"get_models_view": arraySchema(objectSchema([]string{"provider", "model", "inputTokens", "outputTokens", "cachedTokens", "reasoningTokens", "toolCalls", "instances", "usageKnown"}, map[string]any{
 				"provider": map[string]any{"type": "string"}, "creator": map[string]any{"type": "string"}, "model": map[string]any{"type": "string"},
 				"modelId": map[string]any{"type": "string"}, "effort": map[string]any{"type": "string"},
-				"inputCostPerToken": map[string]any{"type": "number"}, "cachedCostPerToken": map[string]any{"type": "number"}, "outputCostPerToken": map[string]any{"type": "number"},
+				"inputCostPerToken": map[string]any{"type": "number"}, "cachedCostPerToken": map[string]any{"type": "number"}, "outputCostPerToken": map[string]any{"type": "number"}, "reasoningCostPerToken": map[string]any{"type": "number"},
 				"inputTokens": map[string]any{"type": "number"}, "outputTokens": map[string]any{"type": "number"}, "cachedTokens": map[string]any{"type": "number"},
 				"reasoningTokens": map[string]any{"type": "number"}, "toolCalls": map[string]any{"type": "number"},
 				"costUSD": map[string]any{"type": "number"}, "costEstimated": map[string]any{"type": "boolean"},

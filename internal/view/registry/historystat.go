@@ -610,19 +610,20 @@ func knownString(attempt map[string]any, name string) (string, bool) {
 // price is one model's per-token prices and display metadata from the provider
 // catalog.
 type price struct {
-	input, cached, output float64
-	name                  string
-	creator               string
+	input, cached, output, reasoning float64
+	name                             string
+	creator                          string
 }
 
 // CatalogModel is one model's published metadata and per-token prices from the
 // provider catalog. A field the provider page did not supply is empty or zero.
 type CatalogModel struct {
-	Name       string
-	Creator    string
-	InputCost  float64
-	CachedCost float64
-	OutputCost float64
+	Name          string
+	Creator       string
+	InputCost     float64
+	CachedCost    float64
+	OutputCost    float64
+	ReasoningCost float64
 }
 
 // CatalogModelFor returns the cached catalog metadata and per-token prices for
@@ -635,6 +636,7 @@ func CatalogModelFor(provider, model string) (CatalogModel, bool) {
 	return CatalogModel{
 		Name: price.name, Creator: price.creator,
 		InputCost: price.input, CachedCost: price.cached, OutputCost: price.output,
+		ReasoningCost: price.reasoning,
 	}, true
 }
 
@@ -742,8 +744,9 @@ func fetchCatalog(endpoint string) catalogPage {
 		if cached == 0 {
 			cached = in
 		}
+		reasoning := parsePrice(entry.Pricing, "internal_reasoning", "reasoning")
 		name, creator := catalogNameAndCreator(entry.ID, entry.Name, entry.OwnedBy)
-		page.prices[entry.ID] = price{input: in, cached: cached, output: out, name: name, creator: creator}
+		page.prices[entry.ID] = price{input: in, cached: cached, output: out, reasoning: reasoning, name: name, creator: creator}
 	}
 	return page
 }

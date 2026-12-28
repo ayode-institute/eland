@@ -90,6 +90,7 @@ func TestModelsSortsAndAggregatesLiveInstanceUsage(t *testing.T) {
 			return registry.CatalogModel{
 				Name: "Sol 5.1", Creator: "anthropic",
 				InputCost: 0.0000001, CachedCost: 0.00000001, OutputCost: 0.0000005,
+				ReasoningCost: 0.0000009,
 			}, true
 		case "vercel|openai/gpt-6-luna":
 			return registry.CatalogModel{
@@ -131,7 +132,8 @@ func TestModelsSortsAndAggregatesLiveInstanceUsage(t *testing.T) {
 	}
 	if sol.InputCostPerToken == nil || *sol.InputCostPerToken != 0.0000001 ||
 		sol.CachedCostPerToken == nil || *sol.CachedCostPerToken != 0.00000001 ||
-		sol.OutputCostPerToken == nil || *sol.OutputCostPerToken != 0.0000005 {
+		sol.OutputCostPerToken == nil || *sol.OutputCostPerToken != 0.0000005 ||
+		sol.ReasoningCostPerToken == nil || *sol.ReasoningCostPerToken != 0.0000009 {
 		t.Fatalf("Sol per-token prices = %+v", sol)
 	}
 	if sol.CostUSD == nil || *sol.CostUSD != 0.75 || sol.CostEstimated {
@@ -140,6 +142,9 @@ func TestModelsSortsAndAggregatesLiveInstanceUsage(t *testing.T) {
 	luna := rows[1]
 	if luna.Provider != "Vercel" || luna.Creator != "OpenAI" || luna.Effort != "Medium" || luna.UsageKnown {
 		t.Fatalf("Luna row = %+v", luna)
+	}
+	if luna.ReasoningCostPerToken == nil || *luna.ReasoningCostPerToken != 0.0000008 {
+		t.Fatalf("Luna reasoning price fallback = %+v", luna.ReasoningCostPerToken)
 	}
 	deepseek := rows[0]
 	if deepseek.Provider != "Vercel" || deepseek.Creator != "DeepSeek" || deepseek.Effort != "Low" || deepseek.UsageKnown || deepseek.InputCostPerToken != nil {
@@ -220,11 +225,13 @@ func TestModelsIncludesIssuesAndAlternatives(t *testing.T) {
 		selected.Effort != "High" || selected.Reason != "cost" ||
 		selected.InputCostPerToken == nil || *selected.InputCostPerToken != 0.0000001 ||
 		selected.OutputCostPerToken == nil || *selected.OutputCostPerToken != 0.0000005 ||
-		selected.CachedCostPerToken == nil || *selected.CachedCostPerToken != 0.00000001 {
+		selected.CachedCostPerToken == nil || *selected.CachedCostPerToken != 0.00000001 ||
+		selected.ReasoningCostPerToken == nil || *selected.ReasoningCostPerToken != 0.0000005 {
 		t.Fatalf("selected alternative = %+v", selected)
 	}
 	if other.Selected || other.Provider != "OpenRouter" || other.Reason != "not selected" ||
-		other.InputCostPerToken == nil || *other.InputCostPerToken != 0.0000002 {
+		other.InputCostPerToken == nil || *other.InputCostPerToken != 0.0000002 ||
+		other.ReasoningCostPerToken == nil || *other.ReasoningCostPerToken != 0.0000008 {
 		t.Fatalf("other alternative = %+v", other)
 	}
 	if selectionReasonText(map[string]bool{"random": true}) != "random" ||
@@ -287,12 +294,14 @@ func TestModelsUsesSelectionAuditFromRawJournal(t *testing.T) {
 	if !selected.Selected || selected.Provider != "OpenRouter" || selected.Reason != "cost" ||
 		!near(selected.InputCostPerToken, 0.00000002) ||
 		!near(selected.OutputCostPerToken, 0.0000001) ||
-		!near(selected.CachedCostPerToken, 0.000000005) {
+		!near(selected.CachedCostPerToken, 0.000000005) ||
+		!near(selected.ReasoningCostPerToken, 0.0000001) {
 		t.Fatalf("selected from selection audit = %+v", selected)
 	}
 	if other.Selected || other.Provider != "Vercel" || other.Reason != "not selected" ||
 		!near(other.InputCostPerToken, 0.00000025) ||
-		!near(other.OutputCostPerToken, 0.000001) {
+		!near(other.OutputCostPerToken, 0.000001) ||
+		!near(other.ReasoningCostPerToken, 0.000001) {
 		t.Fatalf("other from selection audit = %+v", other)
 	}
 }

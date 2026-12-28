@@ -148,9 +148,14 @@ func (s liveState) modelsOf() []render.ModelUsage {
 			input := info.InputCost
 			cached := info.CachedCost
 			output := info.OutputCost
+			reasoning := info.ReasoningCost
+			if reasoning == 0 {
+				reasoning = output
+			}
 			row.InputCostPerToken = &input
 			row.CachedCostPerToken = &cached
 			row.OutputCostPerToken = &output
+			row.ReasoningCostPerToken = &reasoning
 		}
 		if acc.costComplete && acc.costSeen {
 			total := acc.costSum
@@ -295,6 +300,10 @@ func modelAlternatives(acc *modelAccumulator) (string, []render.ModelAlternative
 	reason := selectionReasonText(modes)
 	out := make([]render.ModelAlternative, 0, len(selected))
 	for _, alternative := range selected {
+		if alternative.ReasoningCostPerToken == nil && alternative.OutputCostPerToken != nil {
+			reasoning := *alternative.OutputCostPerToken
+			alternative.ReasoningCostPerToken = &reasoning
+		}
 		if alternative.Selected {
 			alternative.Reason = reason
 		} else {
@@ -387,6 +396,10 @@ func modelAlternativeFromSelection(choice registry.SelectionChoice, selected boo
 		alternative.InputCostPerToken = &input
 		alternative.OutputCostPerToken = &output
 	}
+	if alternative.ReasoningCostPerToken == nil && alternative.OutputCostPerToken != nil {
+		reasoning := *alternative.OutputCostPerToken
+		alternative.ReasoningCostPerToken = &reasoning
+	}
 	if !selected && strings.TrimSpace(choice.SkipReason) != "" {
 		alternative.Reason = strings.TrimSpace(choice.SkipReason)
 	}
@@ -416,6 +429,10 @@ func modelAlternativeFor(provider, modelID, effort string, selected bool) *rende
 		alternative.InputCostPerToken = &input
 		alternative.CachedCostPerToken = &cached
 		alternative.OutputCostPerToken = &output
+		if info.ReasoningCost > 0 {
+			reasoning := info.ReasoningCost
+			alternative.ReasoningCostPerToken = &reasoning
+		}
 	}
 	return alternative
 }
