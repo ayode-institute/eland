@@ -267,6 +267,8 @@ type LaunchEntry struct {
 	Path              string         `json:"path"`
 	RunDir            string         `json:"runDir,omitempty"`
 	Issue             string         `json:"issue,omitempty"`
+	Title             string         `json:"title,omitempty"`
+	Description       string         `json:"description,omitempty"`
 	Author            *AuthorRequest `json:"author,omitempty"`
 	ProviderID        string         `json:"providerId,omitempty"`
 	Report            string         `json:"report,omitempty"`
@@ -314,6 +316,8 @@ type LaunchRequest struct {
 	Route             string         `json:"route,omitempty"`
 	Author            *AuthorRequest `json:"author,omitempty"`
 	Issue             string         `json:"issue,omitempty"`
+	Title             string         `json:"title,omitempty"`
+	Description       string         `json:"description,omitempty"`
 	ProviderID        string         `json:"providerId,omitempty"`
 	Report            string         `json:"report,omitempty"`
 	MaxDuration       string         `json:"maxDuration,omitempty"`
@@ -534,6 +538,7 @@ func (q *LaunchQueue) projectLocked() {
 		row := AttemptRecord{
 			Version: attemptRecordVersion, Issue: issue, Ticket: entry.Ticket,
 			Kind: entry.Kind, Status: entry.Status, State: entry.State, StateKind: entry.StateKind,
+			Title: entry.Title, Description: entry.Description,
 			RequestedAt: entry.RequestedAt, TS: entry.UpdatedAt,
 		}
 		if entry.Suspension != nil {
@@ -703,6 +708,7 @@ func (q *LaunchQueue) Enqueue(request LaunchRequest) (LaunchEntry, bool, error) 
 	if issue == "" && kind != LaunchKindAuthor {
 		issue, _ = readHartebeestLeaf(runDir)
 	}
+	title, description := request.Title, request.Description
 	if kind == LaunchKindAuthor {
 		if issue == "" {
 			return LaunchEntry{}, false, fmt.Errorf("an authoring ticket requires an issue")
@@ -710,6 +716,13 @@ func (q *LaunchQueue) Enqueue(request LaunchRequest) (LaunchEntry, bool, error) 
 		author := *request.Author
 		author.Issue = issue
 		author.Cwd = path
+		if author.Title == "" {
+			author.Title = title
+		}
+		if author.Description == "" {
+			author.Description = description
+		}
+		title, description = author.Title, author.Description
 		request.Author = &author
 	}
 	decisionFile, err := cleanDecisionFile(request.DecisionFile, kind)
@@ -849,6 +862,7 @@ func (q *LaunchQueue) Enqueue(request LaunchRequest) (LaunchEntry, bool, error) 
 	entry := LaunchEntry{
 		Version: launchRecordVersion, Ticket: ticket, IdempotencyKey: key,
 		Kind: kind, Path: path, RunDir: launchRunDir(kind, path), Issue: issue,
+		Title: title, Description: description,
 		Author: request.Author, ProviderID: request.ProviderID,
 		Report: request.Report, MaxDuration: request.MaxDuration,
 		Priority: request.Priority, RequiredResources: resources,
@@ -973,11 +987,21 @@ func (q *LaunchQueue) AcceptAuthoredRoute(ticket uint64, routePath string, at ti
 
 	runTicket := q.nextTicket
 	q.nextTicket++
+	title, description := author.Title, author.Description
+	if author.Author != nil {
+		if title == "" {
+			title = author.Author.Title
+		}
+		if description == "" {
+			description = author.Author.Description
+		}
+	}
 	entry := LaunchEntry{
 		Version: launchRecordVersion, Ticket: runTicket,
 		IdempotencyKey: LaunchKindRoute + ":" + routePath,
 		Kind:           LaunchKindRoute, Path: routePath, RunDir: filepath.Dir(routePath),
-		Issue: author.Issue, Priority: author.Priority,
+		Issue: author.Issue, Title: title, Description: description,
+		Priority:   author.Priority,
 		ProviderID: author.ProviderID, Report: author.Report, MaxDuration: author.MaxDuration,
 		RequiredResources: normalizeResources(resources),
 		Status:            LaunchStatusQueued, Action: "enqueue", RequestedAt: now, UpdatedAt: now,

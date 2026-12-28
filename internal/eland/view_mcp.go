@@ -66,7 +66,7 @@ func viewSchemas() map[string]any {
 					"succeeded": map[string]any{"type": "number"}, "closed": map[string]any{"type": "number"}, "suspended": map[string]any{"type": "number"},
 					"attention": map[string]any{"type": "number"}, "waiting": map[string]any{"type": "number"}, "instances": map[string]any{"type": "array"},
 				}),
-				"rows":      arraySchema(objectSchema([]string{"Key", "Verdict"}, map[string]any{"Key": map[string]any{"type": "string"}, "Verdict": map[string]any{"type": "string"}})),
+				"rows":      arraySchema(objectSchema([]string{"Key", "Verdict"}, map[string]any{"Key": map[string]any{"type": "string"}, "Verdict": map[string]any{"type": "string"}, "Title": map[string]any{"type": "string"}, "Description": map[string]any{"type": "string"}})),
 				"questions": arraySchema(map[string]any{"type": "object"}),
 			}),
 			"get_issue_view": objectSchema([]string{"root", "readAt", "issue", "leaf", "found"}, map[string]any{

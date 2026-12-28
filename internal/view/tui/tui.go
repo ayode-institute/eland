@@ -295,10 +295,12 @@ type HistoryStat struct {
 
 // Row is one live instance: the one line the board shows for it.
 type Row struct {
-	Key      string
-	Issue    string
-	Verdict  string
-	Workflow string
+	Key         string
+	Issue       string
+	Title       string
+	Description string
+	Verdict     string
+	Workflow    string
 	// Kind is the queue row's kind (author, route, run), and QueueStatus its
 	// admission status. StateKind is the workflow state's kind.
 	Kind        string

@@ -29,6 +29,8 @@ import (
 type Instance struct {
 	Key          string              `json:"key"`
 	Issue        string              `json:"issue,omitempty"`
+	Title        string              `json:"title,omitempty"`
+	Description  string              `json:"description,omitempty"`
 	Agent        string              `json:"agent,omitempty"`
 	Step         string              `json:"step,omitempty"`
 	Instance     string              `json:"instance,omitempty"`

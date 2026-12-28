@@ -7,11 +7,15 @@
 package view
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ayode-institute/eland/internal/view/records"
+	"github.com/ayode-institute/eland/internal/view/render"
 )
 
 const terminalWorkflow = `{"v":2,"ts":"2026-12-27T22:52:20Z","issue":"o/proj#1","run":"run-1","step":"closed-1","instance":"i-1","state":"closed","stateKind":"terminal","status":"terminal","terminal":{"outcome":"cancelled","delivered":false,"authorizedBy":"policy:route-monitor","reason":"Operator override","decidedAt":"2026-12-27T22:52:20Z"}}`
@@ -124,5 +128,39 @@ func TestRemoveTerminalLinkRemovesTheNamedTerminalLinkFirst(t *testing.T) {
 	}
 	if _, err := os.Lstat(fixture.linkPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the closed link survived: %v", err)
+	}
+}
+
+func TestAttachIssueMetadataReadsQueueAuthorAndAttempt(t *testing.T) {
+	instances := []render.Instance{
+		{
+			Key: "queue-author", Issue: "o/proj#1", Verdict: "working",
+			Queue: &records.PendingLease{Author: json.RawMessage(`{"title":"Queue title","description":"Queue description"}`)},
+		},
+		{
+			Key: "attempt", Issue: "o/proj#2", Verdict: "working",
+			Queue:   &records.PendingLease{Title: "Queue title"},
+			Attempt: &records.Attempt{Title: "Attempt title", Description: "Attempt description"},
+		},
+	}
+	attachIssueMetadata(instances)
+	if instances[0].Title != "Queue title" || instances[0].Description != "Queue description" {
+		t.Fatalf("queue author metadata = %+v", instances[0])
+	}
+	if instances[1].Title != "Queue title" || instances[1].Description != "Attempt description" {
+		t.Fatalf("attempt metadata = %+v", instances[1])
+	}
+	state := liveState{document: render.Live{Instances: instances}}
+	rows := state.rowsOf()
+	if len(rows) != 2 {
+		t.Fatalf("rows = %+v", rows)
+	}
+	for _, row := range rows {
+		if row.Key == "queue-author" && (row.Title != "Queue title" || row.Description != "Queue description") {
+			t.Fatalf("queue author row = %+v", row)
+		}
+		if row.Key == "attempt" && (row.Title != "Queue title" || row.Description != "Attempt description") {
+			t.Fatalf("attempt row = %+v", row)
+		}
 	}
 }

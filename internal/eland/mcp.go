@@ -333,6 +333,7 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 		}
 		entry, created, err := server.launchQueue.Enqueue(LaunchRequest{
 			Kind: LaunchKindAuthor, Path: arguments.Cwd, Issue: arguments.Issue,
+			Title: arguments.Title, Description: arguments.Description,
 			Author: author, ProviderID: arguments.ProviderID, Report: arguments.Report,
 			MaxDuration: arguments.MaxDuration, Priority: arguments.Priority,
 			LogPath: arguments.LogPath, Operation: operation,
