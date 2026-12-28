@@ -418,7 +418,8 @@ func TestMCPEnqueueIssueCreatesAnAuthoringTicket(t *testing.T) {
 
 	cwd, prompt, config, machine, stateRoot := authorFixture(t)
 	result := toolCall(t, server.URL, "enqueue_issue", map[string]any{
-		"issue": "owner/project#1", "prompt_file": prompt, "cwd": cwd,
+		"issue": "owner/project#1", "title": "Issue title", "description": "Issue description",
+		"prompt_file": prompt, "cwd": cwd,
 		"config": config, "machine": machine, "state_root": stateRoot,
 	})
 	if result.IsError {
@@ -430,6 +431,34 @@ func TestMCPEnqueueIssueCreatesAnAuthoringTicket(t *testing.T) {
 	}
 	if entry.Kind != LaunchKindAuthor || entry.Author == nil || entry.Author.PromptFile != prompt {
 		t.Fatalf("enqueue_issue entry = %+v", entry)
+	}
+	if entry.Author.Title != "Issue title" || entry.Author.Description != "Issue description" {
+		t.Fatalf("enqueue_issue author metadata = %+v", entry.Author)
+	}
+}
+
+func TestAuthoringTicketRecoversIssueTitleAndDescription(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	cwd, prompt, config, machine, stateRoot := authorFixture(t)
+	entry, created, err := queue.Enqueue(LaunchRequest{
+		Kind: LaunchKindAuthor, Path: cwd, Issue: "owner/project#8",
+		Author: &AuthorRequest{
+			Issue: "owner/project#8", Title: "Recovered title", Description: "Recovered description",
+			PromptFile: prompt, Cwd: cwd, Config: config, Machine: machine, StateRoot: stateRoot,
+		},
+	})
+	if err != nil || !created {
+		t.Fatalf("enqueue = %+v, created=%v, err=%v", entry, created, err)
+	}
+	recovered, err := OpenLaunchQueue(storage, storage, now, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := recovered.Lookup("author:" + cwd)
+	if !ok || got.Author == nil || got.Author.Title != "Recovered title" || got.Author.Description != "Recovered description" {
+		t.Fatalf("recovered = %+v, ok=%v", got, ok)
 	}
 }
 
