@@ -1083,10 +1083,10 @@ func describeLogRow(collection string, raw []byte) (logRow, error) {
 		}
 		fields := []logField{
 			{name: "ticket", value: strconv.FormatUint(row.Ticket, 10)},
-			{name: "requested", value: row.RequestedAt, alignLeft: true},
+			{name: "requested", value: fixedAttemptTimestamp(row.RequestedAt), alignLeft: true},
 		}
 		if row.TS != "" {
-			fields = append(fields, logField{name: "updated", value: row.TS, alignLeft: true})
+			fields = append(fields, logField{name: "updated", value: fixedAttemptTimestamp(row.TS), alignLeft: true})
 		}
 		return logRow{at: parseInstant(row.TS), subject: "attempt", words: words, fields: fields}, nil
 	case "@issue":
@@ -1104,6 +1104,21 @@ func describeLogRow(collection string, raw []byte) (logRow, error) {
 		return logRow{at: parseInstant(row.TS), subject: "issue", words: []string{row.Issue}, fields: fields}, nil
 	}
 	return logRow{}, fmt.Errorf("no log format for %s", collection)
+}
+
+// fixedAttemptTimestamp formats one timestamp with exactly nine fractional
+// digits, preserving the timezone spelling. RFC3339Nano suppresses trailing
+// zeros, so `...01Z` would otherwise be one column shorter than `...010Z` and
+// leave a missing zero before the suffix.
+func fixedAttemptTimestamp(value string) string {
+	if value == "" {
+		return value
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, value)
+	if err != nil {
+		return value
+	}
+	return parsed.Format("2006-01-02T15:04:05.000000000Z07:00")
 }
 
 // parseInstant reads a row's timestamp, tolerating the writers' spellings.
