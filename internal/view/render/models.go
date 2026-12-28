@@ -17,40 +17,42 @@ type ModelIssue struct {
 // ModelAlternative is one candidate model considered for an agent, with its
 // catalog pricing and whether it was the selected identity.
 type ModelAlternative struct {
-	Provider           string   `json:"provider"`
-	Creator            string   `json:"creator,omitempty"`
-	Model              string   `json:"model"`
-	ModelID            string   `json:"modelId,omitempty"`
-	Effort             string   `json:"effort,omitempty"`
-	InputCostPerToken  *float64 `json:"inputCostPerToken,omitempty"`
-	CachedCostPerToken *float64 `json:"cachedCostPerToken,omitempty"`
-	OutputCostPerToken *float64 `json:"outputCostPerToken,omitempty"`
-	Selected           bool     `json:"selected"`
-	Reason             string   `json:"reason,omitempty"`
+	Provider              string   `json:"provider"`
+	Creator               string   `json:"creator,omitempty"`
+	Model                 string   `json:"model"`
+	ModelID               string   `json:"modelId,omitempty"`
+	Effort                string   `json:"effort,omitempty"`
+	InputCostPerToken     *float64 `json:"inputCostPerToken,omitempty"`
+	CachedCostPerToken    *float64 `json:"cachedCostPerToken,omitempty"`
+	OutputCostPerToken    *float64 `json:"outputCostPerToken,omitempty"`
+	ReasoningCostPerToken *float64 `json:"reasoningCostPerToken,omitempty"`
+	Selected              bool     `json:"selected"`
+	Reason                string   `json:"reason,omitempty"`
 }
 
 // ModelUsage is one model currently in use, with its catalog identity, per-token
 // prices, the usage measured across the live instances using it, the issues
 // those instances handle, and the alternatives considered for the agent.
 type ModelUsage struct {
-	Provider           string             `json:"provider"`
-	Creator            string             `json:"creator,omitempty"`
-	Model              string             `json:"model"`
-	ModelID            string             `json:"modelId,omitempty"`
-	Effort             string             `json:"effort,omitempty"`
-	InputCostPerToken  *float64           `json:"inputCostPerToken,omitempty"`
-	CachedCostPerToken *float64           `json:"cachedCostPerToken,omitempty"`
-	OutputCostPerToken *float64           `json:"outputCostPerToken,omitempty"`
-	InputTokens        int64              `json:"inputTokens"`
-	OutputTokens       int64              `json:"outputTokens"`
-	CachedTokens       int64              `json:"cachedTokens"`
-	ReasoningTokens    int64              `json:"reasoningTokens"`
-	ToolCalls          int64              `json:"toolCalls"`
-	CostUSD            *float64           `json:"costUSD,omitempty"`
-	CostEstimated      bool               `json:"costEstimated,omitempty"`
-	Instances          int                `json:"instances"`
-	UsageKnown         bool               `json:"usageKnown"`
-	SelectionReason    string             `json:"selectionReason,omitempty"`
-	Issues             []ModelIssue       `json:"issues,omitempty"`
-	Alternatives       []ModelAlternative `json:"alternatives,omitempty"`
+	Provider              string             `json:"provider"`
+	Creator               string             `json:"creator,omitempty"`
+	Model                 string             `json:"model"`
+	ModelID               string             `json:"modelId,omitempty"`
+	Effort                string             `json:"effort,omitempty"`
+	InputCostPerToken     *float64           `json:"inputCostPerToken,omitempty"`
+	CachedCostPerToken    *float64           `json:"cachedCostPerToken,omitempty"`
+	OutputCostPerToken    *float64           `json:"outputCostPerToken,omitempty"`
+	ReasoningCostPerToken *float64           `json:"reasoningCostPerToken,omitempty"`
+	InputTokens           int64              `json:"inputTokens"`
+	OutputTokens          int64              `json:"outputTokens"`
+	CachedTokens          int64              `json:"cachedTokens"`
+	ReasoningTokens       int64              `json:"reasoningTokens"`
+	ToolCalls             int64              `json:"toolCalls"`
+	CostUSD               *float64           `json:"costUSD,omitempty"`
+	CostEstimated         bool               `json:"costEstimated,omitempty"`
+	Instances             int                `json:"instances"`
+	UsageKnown            bool               `json:"usageKnown"`
+	SelectionReason       string             `json:"selectionReason,omitempty"`
+	Issues                []ModelIssue       `json:"issues,omitempty"`
+	Alternatives          []ModelAlternative `json:"alternatives,omitempty"`
 }
