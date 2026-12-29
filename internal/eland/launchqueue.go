@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ayode-institute/eland/internal/notify"
 	"github.com/ayode-institute/kudu"
 )
 
@@ -414,6 +415,9 @@ type LaunchQueue struct {
 	// interventions is the issue-leaf action log. It is nil on a plain directory
 	// and for callers that have not attached a writer.
 	interventions Registry
+	// notifications writes transient issue-transition packets for the optional
+	// external notification relay. It is nil until configured.
+	notifications *notify.Writer
 }
 
 // OpenLaunchQueue reads and replays _index/@pendingLeases. A malformed or
@@ -1683,6 +1687,7 @@ func (q *LaunchQueue) settleIssueLocked(issue string, except uint64, reason, dec
 // appendLocked writes one full snapshot to the Sassaby collection. The newest
 // row for a ticket is its state; the older rows are the audit trail.
 func (q *LaunchQueue) appendLocked(entry *LaunchEntry) error {
+	previous, existed := q.entries[entry.Ticket]
 	entry.Version = launchRecordVersion
 	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
 	switch entry.Status {
@@ -1705,16 +1710,24 @@ func (q *LaunchQueue) appendLocked(entry *LaunchEntry) error {
 	if err := os.MkdirAll(filepath.Dir(q.path), 0o700); err != nil {
 		return err
 	}
+	var writeErr error
 	if q.plain {
-		return appendPlainQueueFile(q.path, encoded)
+		writeErr = appendPlainQueueFile(q.path, encoded)
+	} else {
+		file, err := os.OpenFile(q.path+"[_count]", os.O_CREATE|os.O_WRONLY|os.O_TRUNC|syscall.O_NOFOLLOW, 0o600)
+		if err != nil {
+			return err
+		}
+		_, writeErr = file.Write(append(encoded, '\n'))
+		if closeErr := file.Close(); writeErr == nil {
+			writeErr = closeErr
+		}
 	}
-	file, err := os.OpenFile(q.path+"[_count]", os.O_CREATE|os.O_WRONLY|os.O_TRUNC|syscall.O_NOFOLLOW, 0o600)
-	if err != nil {
-		return err
-	}
-	_, writeErr := file.Write(append(encoded, '\n'))
-	if closeErr := file.Close(); writeErr == nil {
-		writeErr = closeErr
+	if writeErr == nil {
+		if !existed {
+			previous = LaunchEntry{}
+		}
+		q.notifyTransitionLocked(previous, *entry)
 	}
 	return writeErr
 }

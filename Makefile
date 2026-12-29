@@ -13,3 +13,4 @@ test:
 
 build:
 	go build -trimpath -o bin/eland ./cmd/eland
+	go build -trimpath -o bin/eland-notify ./cmd/eland-notify

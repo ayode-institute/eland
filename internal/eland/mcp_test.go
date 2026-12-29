@@ -187,7 +187,7 @@ func TestMCPInitializeListsToolsAndRejectsBadRequests(t *testing.T) {
 	for _, tool := range tools.Tools {
 		names[tool.Name] = true
 	}
-	for _, name := range []string{"list_state", "list_instances", "start_instance", "stop_instances", "stop_runs", "list_queue", "enqueue_run", "enqueue_route", "enqueue_issue", "answer_queue_entry", "cancel_queue_entry", "assistant_start", "assistant_send", "assistant_status", "assistant_select", "assistant_stop", "decide_queue_entry"} {
+	for _, name := range []string{"list_state", "list_instances", "start_instance", "stop_instances", "stop_runs", "designate_opencode_session", "list_queue", "enqueue_run", "enqueue_route", "enqueue_issue", "answer_queue_entry", "cancel_queue_entry", "assistant_start", "assistant_send", "assistant_status", "assistant_select", "assistant_stop", "decide_queue_entry"} {
 		if !names[name] {
 			t.Fatalf("tools/list is missing %s: %+v", name, tools.Tools)
 		}

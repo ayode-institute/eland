@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/ayode-institute/eland/internal/notify"
 	viewpkg "github.com/ayode-institute/eland/internal/view"
 )
 
@@ -608,6 +609,37 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 			return mcpToolResult{}, err
 		}
 		return toolResult(renderHartebeestStops(results), map[string]any{"results": results}), nil
+	case "designate_opencode_session":
+		var arguments struct {
+			SessionID    string `json:"session_id"`
+			ServerURL    string `json:"server_url"`
+			PasswordFile string `json:"password_file"`
+			Enabled      *bool  `json:"enabled"`
+			UpdatedBy    string `json:"updated_by"`
+		}
+		if err := decodeStrict(call.Arguments, &arguments); err != nil {
+			return mcpToolResult{}, err
+		}
+		path, err := notify.DefaultConfigPath()
+		if err != nil {
+			return mcpToolResult{}, err
+		}
+		config := notify.Config{
+			Version: 1, Enabled: true,
+			SessionID: strings.TrimSpace(arguments.SessionID), ServerURL: strings.TrimSpace(arguments.ServerURL),
+			PasswordFile: strings.TrimSpace(arguments.PasswordFile), UpdatedBy: strings.TrimSpace(arguments.UpdatedBy),
+		}
+		if arguments.Enabled != nil {
+			config.Enabled = *arguments.Enabled
+		}
+		written, err := notify.WriteConfig(path, config)
+		if err != nil {
+			return toolResultError("designate_opencode_session failed: " + err.Error()), nil
+		}
+		return toolResult("designated OpenCode session", map[string]any{
+			"configPath": path, "enabled": written.Enabled, "sessionId": written.SessionID,
+			"serverUrl": written.ServerURL, "passwordFile": written.PasswordFile, "updatedAt": written.UpdatedAt,
+		}), nil
 	default:
 		if result, handled, err := server.callViewTool(call.Name, call.Arguments); handled {
 			return result, err
@@ -904,6 +936,22 @@ func mcpTools() []mcpTool {
 					"all":   map[string]any{"type": "boolean", "description": "Stop every managed Hartebeest run"},
 					"force": map[string]any{"type": "boolean", "description": "Send SIGKILL if SIGINT does not exit within the stop timeout"},
 				},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "designate_opencode_session",
+			Description: "Write or update ~/.config/eland/opencode/config.json to designate the OpenCode session that receives Eland notification packets. The config records the session id, OpenCode server URL, password file reference, enabled flag and updated timestamp; no inherited OPENCODE environment is used.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"session_id":    map[string]any{"type": "string", "description": "OpenCode session id (ses_...)"},
+					"server_url":    map[string]any{"type": "string", "description": "Loopback OpenCode server URL, for example http://127.0.0.1:49374"},
+					"password_file": map[string]any{"type": "string", "description": "Optional absolute path to the OpenCode service password file; defaults to ~/.config/opencode/service.json"},
+					"enabled":       map[string]any{"type": "boolean", "description": "Enable notifications for this session (default true)"},
+					"updated_by":    map[string]any{"type": "string", "description": "Optional human or operator identity recorded with the designation"},
+				},
+				"required":             []string{"session_id", "server_url"},
 				"additionalProperties": false,
 			},
 		},

@@ -443,6 +443,55 @@ budget is suspended with `reason: failure`. A live Hartebeest process is never
 started twice: on restart the recorded pid is checked and a live process is
 adopted rather than relaunched.
 
+## Event notifications
+
+When the launch queue is enabled, Eland writes best-effort JSON event packets
+under `<storage-root>/daemon-notification/<event-id>.json` (or the directory
+named by `--notification-dir`) on meaningful queue transitions:
+
+- `issue.completed` when a route/run ticket reaches terminal status (author
+  tickets and superseded settlements are excluded);
+- `issue.human_attention` for `question`, `decision` and `completion`
+  suspensions;
+- `issue.agent_attention` for `failure` suspensions;
+- `issue.blocked` for `lease` and `dependency` suspensions;
+- `issue.resumed` when a suspended ticket is requeued or resumed.
+
+Packets are written temp-file-to-rename with mode `0600` under a `0700`
+directory. This is not a Sassaby collection and not a durable history: repeated
+lease renewals and position-only refreshes write nothing, and `eland-notify`
+deletes a packet after successful delivery.
+
+A human designates the OpenCode session through the Eland MCP tool
+`designate_opencode_session`, which writes
+`~/.config/eland/opencode/config.json` atomically:
+
+```json
+{
+  "version": 1,
+  "enabled": true,
+  "sessionId": "ses_…",
+  "serverUrl": "http://127.0.0.1:49374",
+  "passwordFile": "/home/operator/.config/opencode/service.json",
+  "updatedAt": "2026-12-29T16:00:00Z"
+}
+```
+
+`eland-notify` watches the notification directory, loads that config (and
+reloads when it changes), sends each JSON packet to the OpenCode session's
+`POST /api/session/{sessionId}/synthetic` endpoint using Basic auth from
+`passwordFile`, removes the packet after a 2xx response, drops packets older
+than the designation or `--max-age` (default 1h), and retries transient
+failures without blocking the daemon. Eland strips inherited `OPENCODE_*`
+environment markers from its process and never uses `OPENCODE_SESSION_ID` to
+choose the recipient.
+
+```sh
+./bin/eland-notify \
+  --notification-dir "$HOME/eland/daemon-notification" \
+  --config "$HOME/.config/eland/opencode/config.json"
+```
+
 ## Local state and fallback
 
 New leaves publish `state/liveness.json` and `state/supervision.json`, each a
@@ -637,6 +686,7 @@ and storage root.
 | `resume_instances` | `live_keys`, `instances`, or `all` | Asks Hartebeest to release the step's pause gate and resume liveness |
 | `stop_instances` | `live_keys`, `instances`, or `all`; optional `force` | Asks Hartebeest to stop the step, then reports whether the route's lease was released |
 | `stop_runs` | `runs` or `all`; optional `force` | Stops Hartebeest runs by SIGINT, then reports whether the lease was released |
+| `designate_opencode_session` | `session_id`, `server_url`; optional `password_file`, `enabled`, `updated_by` | Writes/updates `~/.config/eland/opencode/config.json` for the OpenCode session that receives Eland notification packets |
 
 `start_instance` takes exactly one of:
 
@@ -750,6 +800,7 @@ verification command.
 | `--sassaby-root` | required unless `registryDirectory` is set in `registry.json` | Sassaby mount root containing `_live` |
 | `--registry-config` | `~/.config/eland/registry.json` (honors `$XDG_CONFIG_HOME`) | registry mount configuration path |
 | `--storage-root` | `~/eland` | clean absolute storage root holding `<project>/<issue>/state`; empty disables the derived path but keeps `@session.storage.stateDir` |
+| `--notification-dir` | `<storage-root>/daemon-notification` | directory for transient JSON notification packets; requires a clean absolute path; empty storage-root disables it |
 | `--listen` | `127.0.0.1:18090` | MCP HTTP listener; empty disables MCP |
 | `--interval` | `30s` | scan cadence |
 | `--stale-after` | `40s` | age after which a liveness/supervision row is unobservable |
@@ -779,6 +830,7 @@ and the assistant configuration with `--assistant-config`.
 |---|---|---|
 | `~/.config/eland/registry.json` | Eland | the Sassaby registry: `version` (must be 1), `registryDirectory`, optional `storageRoot` and `projects[]`, an optional `mount` block (`ensure`, `sassaby`, `sourceDirectory`, `controlSocket`, `maxPadding`, `maxBytes`, `waitSeconds`, `logPath`) and an optional `queue` block (`ensure`, `binary`, `storeRoot`, `concurrency`, `pidFile`, `logPath`, `waitMillis`). With `mount.ensure`, Eland starts the mount and waits for the kernel to report `fuse.sassaby`; without it, a non-mounted root is reported and Eland continues only when the operator manages the mount elsewhere. `queue.ensure` requires at least one project handler and a Sassaby control socket (`mount.controlSocket`, or derived when `mount.ensure` is true), which Eland passes to the Nyala worker as `--sassaby-socket`. |
 | `~/.config/eland/assistant.json` | Eland | optional assistant sessions: `version` (must be 1) and an `assistant` object (`enabled`, `role`, `model`, `effort`, `agents`, `report`, `roleDocument`, `access`, `turnTimeout`, `maxTurns`, `klipspringer`). Disabled when absent; invalid or read-only configuration is refused. |
+| `~/.config/eland/opencode/config.json` | `eland-notify` | designated OpenCode notification session: `version` (1), `enabled`, `sessionId`, loopback `serverUrl`, `passwordFile` and `updatedAt`; written by the `designate_opencode_session` MCP tool. |
 | `~/.config/eland/runtime.json` | Hartebeest, from the same operator directory | the local runtime policy: `tmpRoot`, a `binaries` block (`klipspringer`, `blesbok`, `opencode`) and ordered `childEnvironment` entries. Optional; absent means the built-in defaults. |
 
 `runtime.json` belongs to this host and is never committed to a repository:
