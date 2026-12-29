@@ -545,6 +545,7 @@ func WorkflowLines(workflow *records.Workflow, at time.Time) []string {
 			lines = append(lines, "           held by "+workflowValue(suspension.Lease.HeldBy, "not recorded"))
 			lines = append(lines, "           expires "+workflowValue(suspension.Lease.ExpiresAt, "not recorded"))
 			lines = append(lines, fmt.Sprintf("           retry count %d", suspension.Lease.RetryCount))
+			lines = append(lines, leaseQueueLines("           ", suspension.Lease)...)
 		}
 		if suspension.Dependency != nil {
 			lines = append(lines, "           parked on "+workflowValue(suspension.Dependency.DependsOn, "not recorded"))
@@ -615,6 +616,7 @@ func WorkflowSummary(workflow *records.Workflow, at time.Time) string {
 			if suspension.Lease.ExpiresAt != "" {
 				parts = append(parts, "expires "+suspension.Lease.ExpiresAt)
 			}
+			parts = appendLeaseQueueSummary(parts, suspension.Lease)
 		}
 		if suspension.Dependency != nil {
 			parts = append(parts, "parked on "+workflowValue(suspension.Dependency.DependsOn, "not recorded"))
@@ -639,6 +641,54 @@ func workflowValue(value, fallback string) string {
 		return fallback
 	}
 	return value
+}
+
+// leaseQueueLines renders the queue ticket attributes carried by a lease
+// suspension, one labelled line per recorded attribute.
+func leaseQueueLines(prefix string, lease *records.LeaseSuspension) []string {
+	if lease == nil {
+		return nil
+	}
+	if lease.TicketID == "" && lease.Position == 0 && lease.WaitersAhead == 0 && lease.TicketExpiresAt == "" {
+		return nil
+	}
+	var lines []string
+	if lease.TicketID != "" {
+		lines = append(lines, prefix+"queue ticket "+lease.TicketID)
+	} else {
+		lines = append(lines, prefix+"queue ticket not recorded")
+	}
+	if lease.Position > 0 {
+		lines = append(lines, prefix+fmt.Sprintf("queue position %d", lease.Position))
+	}
+	if lease.WaitersAhead > 0 {
+		lines = append(lines, prefix+fmt.Sprintf("waiters ahead %d", lease.WaitersAhead))
+	}
+	if lease.TicketExpiresAt != "" {
+		lines = append(lines, prefix+"ticket expires "+lease.TicketExpiresAt)
+	}
+	return lines
+}
+
+// appendLeaseQueueSummary adds the lease suspension's queue ticket attributes to
+// a one-line summary.
+func appendLeaseQueueSummary(parts []string, lease *records.LeaseSuspension) []string {
+	if lease == nil {
+		return parts
+	}
+	if lease.TicketID != "" {
+		parts = append(parts, "queue ticket "+lease.TicketID)
+	}
+	if lease.Position > 0 {
+		parts = append(parts, fmt.Sprintf("position %d", lease.Position))
+	}
+	if lease.WaitersAhead > 0 {
+		parts = append(parts, fmt.Sprintf("waiters ahead %d", lease.WaitersAhead))
+	}
+	if lease.TicketExpiresAt != "" {
+		parts = append(parts, "ticket expires "+lease.TicketExpiresAt)
+	}
+	return parts
 }
 
 // QueueSummary is the one-line queue statement used by the console view.
@@ -666,6 +716,7 @@ func QueueSummary(entry *records.PendingLease, at time.Time) string {
 		if entry.Suspension.Lease.HeldBy != "" {
 			parts = append(parts, "held by "+entry.Suspension.Lease.HeldBy)
 		}
+		parts = appendLeaseQueueSummary(parts, entry.Suspension.Lease)
 	}
 	if len(entry.RequiredResources) > 0 {
 		parts = append(parts, "resources "+strings.Join(entry.RequiredResources, ", "))
@@ -728,6 +779,7 @@ func QueueLines(entry *records.PendingLease, at time.Time) []string {
 			lines = append(lines, "        held by "+workflowValue(suspension.Lease.HeldBy, "not recorded"))
 			lines = append(lines, "        expires "+workflowValue(suspension.Lease.ExpiresAt, "not recorded"))
 			lines = append(lines, fmt.Sprintf("        retry count %d", suspension.Lease.RetryCount))
+			lines = append(lines, leaseQueueLines("        ", suspension.Lease)...)
 		}
 	}
 	if entry.Terminal != nil {

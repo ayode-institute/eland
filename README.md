@@ -361,7 +361,10 @@ entry; one that closes with a different outcome suspends the entry with
 workflow record stays parked; Eland never infers a status it did not read.
 
 A lease suspension is resumed by the queue once its pending keys are free, as
-long as no live Hartebeest process owns the ticket. A question, decision,
+long as no live Hartebeest process owns the ticket. When Hartebeest reports a
+Kudu queue ticket, the suspension and lease-pending view also carry its
+`ticketId`, FIFO `position`, `waitersAhead` count and `ticketExpiresAt`; readers
+show those recorded fields alongside blockers and never infer a missing one. A question, decision,
 failure or completion suspension waits for an authorised decision and is never
 claimed, never auto-closed.
 

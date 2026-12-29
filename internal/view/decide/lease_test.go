@@ -22,6 +22,7 @@ func pendingLease() *records.Lease {
 				{Resource: "build:global", LeaseID: "lse_2", Producer: "hartebeest", ExpiresAt: "2026-12-18T05:52:52Z"},
 				{Resource: "stack:development/example/blue", LeaseID: "lse_3", Producer: "hartebeest", ExpiresAt: "2026-12-18T05:52:52Z"},
 			},
+			TicketID: "tkt_queue", Position: 2, WaitersAhead: 1, TicketExpiresAt: "2026-12-18T05:45:00Z",
 			Attempt: 2, Deadline: "2026-12-18T06:00:00Z",
 		},
 	}
@@ -46,7 +47,7 @@ func TestLeasePendingOutranksLiveness(t *testing.T) {
 			if got.Reason != ReasonLeasePending {
 				t.Fatalf("reason = %s, want %s", got.Reason, ReasonLeasePending)
 			}
-			for _, want := range []string{"build:global", "stack:development/example/blue", "hartebeest", "lse_2", "lse_3", "attempt 2"} {
+			for _, want := range []string{"build:global", "stack:development/example/blue", "hartebeest", "lse_2", "lse_3", "tkt_queue", "position 2", "waiters ahead 1", "expires 2026-12-18T05:45:00Z", "attempt 2"} {
 				if !strings.Contains(got.Refusal, want) {
 					t.Errorf("refusal %q must contain %q", got.Refusal, want)
 				}
@@ -91,5 +92,32 @@ func TestWithLeaseRefusesAnUnknownState(t *testing.T) {
 	_, err := WithLease(Decision{}, &records.Lease{V: 1, State: "paused"})
 	if err == nil || !strings.Contains(err.Error(), "not recognized") {
 		t.Fatalf("error = %v, want the unknown state refused", err)
+	}
+}
+
+// A ticket recorded only in the tickets list still renders its queue detail,
+// and a queue wait without held blockers does not invent a holder.
+func TestLeasePendingTextReadsQueueTicketListAndDoesNotInventAHolder(t *testing.T) {
+	lease := &records.Lease{
+		V: 1, State: records.LeasePending, Run: "r",
+		Pending: &records.LeasePendingDetail{
+			Keys: []string{"build:global"},
+			Tickets: []records.LeaseQueueTicket{{
+				Keys: []string{"build:global"}, TicketID: "tkt_list", Position: 1, WaitersAhead: 2, ExpiresAt: "2026-12-18T05:45:00Z",
+			}},
+			Attempt: 1,
+		},
+	}
+	got, err := WithLease(Decision{Verdict: records.VerdictUnmeasured}, lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"tkt_list", "position 1", "waiters ahead 2", "expires 2026-12-18T05:45:00Z"} {
+		if !strings.Contains(got.Refusal, want) {
+			t.Errorf("refusal %q must contain %q", got.Refusal, want)
+		}
+	}
+	if strings.Contains(got.Refusal, "held by another instance") {
+		t.Fatalf("refusal %q invented a held blocker for a queue-only wait", got.Refusal)
 	}
 }

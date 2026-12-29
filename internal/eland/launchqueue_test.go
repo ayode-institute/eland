@@ -12,6 +12,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -401,6 +402,8 @@ func TestLaunchQueueLeasePendingStopIsRequeued(t *testing.T) {
 			"lease": map[string]any{
 				"pending": []string{"build:global"}, "heldBy": "another route",
 				"expiresAt": "2026-12-18T20:00:00Z", "retryCount": 1,
+				"ticketId": "tkt_queue", "position": 1, "waitersAhead": 2,
+				"ticketExpiresAt": "2026-12-18T19:45:00Z",
 			},
 		},
 	})
@@ -411,7 +414,9 @@ func TestLaunchQueueLeasePendingStopIsRequeued(t *testing.T) {
 	entries := queue.Entries()
 	if len(entries) != 1 || entries[0].Status != LaunchStatusSuspended || entries[0].Suspension == nil ||
 		entries[0].Suspension.Reason != SuspensionLease || entries[0].Suspension.Lease == nil ||
-		len(entries[0].Suspension.Lease.Pending) != 1 || entries[0].Suspension.Lease.Pending[0] != "build:global" {
+		len(entries[0].Suspension.Lease.Pending) != 1 || entries[0].Suspension.Lease.Pending[0] != "build:global" ||
+		entries[0].Suspension.Lease.TicketID != "tkt_queue" || entries[0].Suspension.Lease.Position != 1 ||
+		entries[0].Suspension.Lease.WaitersAhead != 2 || entries[0].Suspension.Lease.TicketExpiresAt != "2026-12-18T19:45:00Z" {
 		t.Fatalf("lease-pending entry = %+v", entries)
 	}
 	// Clearing the holder lets the next pass resume it.
@@ -698,5 +703,33 @@ func TestRouteAdmissionDoesNotReserveFutureSpansOrMerge(t *testing.T) {
 	})
 	if strings.Join(merged, ",") != "build:global" {
 		t.Fatalf("merge lease reserved: %v", merged)
+	}
+}
+
+// The lease snapshot parser carries the queue ticket detail Hartebeest records
+// while pending, alongside the pending keys and blockers.
+func TestReadLaunchLeaseSnapshotCarriesQueueTicket(t *testing.T) {
+	runDir := t.TempDir()
+	stateDir := filepath.Join(t.TempDir(), "state")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, "planning.json"), []byte(`{"stateDir":`+strconv.Quote(stateDir)+`}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"v":1,"state":"lease-pending","pending":{"keys":["build:global"],"ticketId":"tkt_queue","position":1,"waitersAhead":2,"ticketExpiresAt":"2026-12-18T19:45:00Z","blockers":[{"resource":"build:global","leaseId":"lse_other"}]}}`
+	if err := os.WriteFile(filepath.Join(stateDir, "lease.json"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, ok := readLaunchLeaseSnapshot(runDir, "owner/project#1", "")
+	if !ok || snapshot.Pending == nil {
+		t.Fatalf("snapshot = %+v ok=%v", snapshot, ok)
+	}
+	if snapshot.Pending.TicketID != "tkt_queue" || snapshot.Pending.Position != 1 ||
+		snapshot.Pending.WaitersAhead != 2 || snapshot.Pending.TicketExpiresAt != "2026-12-18T19:45:00Z" {
+		t.Fatalf("pending queue fields = %+v", snapshot.Pending)
+	}
+	if len(snapshot.Keys) != 1 || snapshot.Keys[0] != "build:global" {
+		t.Fatalf("snapshot keys = %v", snapshot.Keys)
 	}
 }
