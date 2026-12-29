@@ -21,12 +21,22 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/ayode-institute/eland/internal/eland"
 	"github.com/ayode-institute/eland/internal/view"
 )
+
+func stripOpenCodeEnvironment() {
+	for _, entry := range os.Environ() {
+		name, _, _ := strings.Cut(entry, "=")
+		if name == "OPENCODE" || strings.HasPrefix(name, "OPENCODE_") {
+			_ = os.Unsetenv(name)
+		}
+	}
+}
 
 func main() {
 	log.SetFlags(log.LstdFlags | log.LUTC)
@@ -37,8 +47,10 @@ func main() {
 }
 
 func run() int {
+	stripOpenCodeEnvironment()
 	root := flag.String("sassaby-root", "", "Sassaby mount root containing _live (required)")
 	storageRoot := flag.String("storage-root", defaultStorageRoot(), "storage root for local liveness.json and supervision.json; empty disables the derived path")
+	notificationDir := flag.String("notification-dir", "", "directory for best-effort issue notification packets (default <storage-root>/daemon-notification; empty storage-root disables)")
 	listen := flag.String("listen", "127.0.0.1:18090", "loopback address for the MCP HTTP server; empty disables MCP")
 	interval := flag.Duration("interval", 30*time.Second, "how often to scan _live")
 	staleAfter := flag.Duration("stale-after", 40*time.Second, "age after which a liveness or supervision row is unobservable")
@@ -200,6 +212,17 @@ func run() int {
 			return 2
 		}
 		scheduler.SetAutoResumePolicy(*autoResumeAttempts, *autoResumeBackoff)
+		dir := strings.TrimSpace(*notificationDir)
+		if dir == "" && *storageRoot != "" {
+			dir = filepath.Join(*storageRoot, "daemon-notification")
+		}
+		if dir != "" {
+			if err := queue.SetNotificationDir(dir); err != nil {
+				log.Printf("eland: notification dir: %v", err)
+				return 2
+			}
+			log.Printf("eland: notification packets at %s", dir)
+		}
 		if !*once {
 			go scheduler.Run(ctx)
 		}
