@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/ayode-institute/eland/internal/eland"
+	"github.com/ayode-institute/eland/internal/notify"
 	"github.com/ayode-institute/eland/internal/view"
 )
 
@@ -36,6 +37,19 @@ func stripOpenCodeEnvironment() {
 			_ = os.Unsetenv(name)
 		}
 	}
+}
+
+func resolveNotifyBinary(configured string) string {
+	if value := strings.TrimSpace(configured); value != "" {
+		return value
+	}
+	if executable, err := os.Executable(); err == nil {
+		candidate := filepath.Join(filepath.Dir(executable), "eland-notify")
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return candidate
+		}
+	}
+	return "eland-notify"
 }
 
 func main() {
@@ -51,6 +65,8 @@ func run() int {
 	root := flag.String("sassaby-root", "", "Sassaby mount root containing _live (required)")
 	storageRoot := flag.String("storage-root", defaultStorageRoot(), "storage root for local liveness.json and supervision.json; empty disables the derived path")
 	notificationDir := flag.String("notification-dir", "", "directory for best-effort issue notification packets (default <storage-root>/daemon-notification; empty storage-root disables)")
+	notifyBinary := flag.String("notify-binary", "", "eland-notify executable (default sibling of this Eland binary, else eland-notify on PATH)")
+	notifyConfig := flag.String("notify-config", "", "eland-notify designation config (default ~/.config/eland/opencode/config.json)")
 	listen := flag.String("listen", "127.0.0.1:18090", "loopback address for the MCP HTTP server; empty disables MCP")
 	interval := flag.Duration("interval", 30*time.Second, "how often to scan _live")
 	staleAfter := flag.Duration("stale-after", 40*time.Second, "age after which a liveness or supervision row is unobservable")
@@ -128,6 +144,7 @@ func run() int {
 
 	host, _ := os.Hostname()
 	started := time.Now().UTC()
+	var ensureNotify func()
 	cfg := eland.Config{
 		Root:        *root,
 		StorageRoot: *storageRoot,
@@ -145,6 +162,9 @@ func run() int {
 		OnTick: func() {
 			if err := eland.EnsureQueueWorker(registryConfig, log.Default()); err != nil {
 				log.Printf("eland: %v", err)
+			}
+			if ensureNotify != nil {
+				ensureNotify()
 			}
 		},
 	}
@@ -222,6 +242,26 @@ func run() int {
 				return 2
 			}
 			log.Printf("eland: notification packets at %s", dir)
+			if !*once {
+				configPath := strings.TrimSpace(*notifyConfig)
+				if configPath == "" {
+					configPath, err = notify.DefaultConfigPath()
+					if err != nil {
+						log.Printf("eland: notify config path: %v", err)
+						return 2
+					}
+				}
+				options := eland.NotifySupervisorOptions{
+					Binary: resolveNotifyBinary(*notifyBinary), NotificationDir: dir,
+					ConfigPath: configPath, StorageRoot: *storageRoot, Wait: 2 * time.Second,
+				}
+				ensureNotify = func() {
+					if err := eland.EnsureNotify(options, log.Default()); err != nil {
+						log.Printf("eland: notify relay: %v", err)
+					}
+				}
+				ensureNotify()
+			}
 		}
 		if !*once {
 			go scheduler.Run(ctx)
