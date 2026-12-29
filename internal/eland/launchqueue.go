@@ -88,10 +88,23 @@ const launchRecordVersion = 2
 
 // LeaseSuspension carries the attributes of a lease wait.
 type LeaseSuspension struct {
-	Pending    []string `json:"pending,omitempty"`
-	HeldBy     string   `json:"heldBy,omitempty"`
-	ExpiresAt  string   `json:"expiresAt,omitempty"`
-	RetryCount int      `json:"retryCount,omitempty"`
+	Pending         []string `json:"pending,omitempty"`
+	HeldBy          string   `json:"heldBy,omitempty"`
+	ExpiresAt       string   `json:"expiresAt,omitempty"`
+	RetryCount      int      `json:"retryCount,omitempty"`
+	TicketID        string   `json:"ticketId,omitempty"`
+	Position        int      `json:"position,omitempty"`
+	WaitersAhead    int      `json:"waitersAhead,omitempty"`
+	TicketExpiresAt string   `json:"ticketExpiresAt,omitempty"`
+}
+
+// LeaseQueueWait carries the Kudu queue ticket attributes a lease suspension
+// may record alongside the pending keys and blockers.
+type LeaseQueueWait struct {
+	TicketID        string
+	Position        int
+	WaitersAhead    int
+	TicketExpiresAt string
 }
 
 // DependencySuspension carries the attributes of a dependency wait.
@@ -161,6 +174,17 @@ func ValidateSuspension(suspension LaunchSuspension) error {
 		}
 		if suspension.Lease.RetryCount < 0 {
 			return fmt.Errorf("lease retryCount must not be negative")
+		}
+		if suspension.Lease.Position < 0 {
+			return fmt.Errorf("lease position must not be negative")
+		}
+		if suspension.Lease.WaitersAhead < 0 {
+			return fmt.Errorf("lease waitersAhead must not be negative")
+		}
+		if strings.TrimSpace(suspension.Lease.TicketExpiresAt) != "" {
+			if _, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(suspension.Lease.TicketExpiresAt)); err != nil {
+				return fmt.Errorf("lease ticketExpiresAt %q is not RFC3339: %v", suspension.Lease.TicketExpiresAt, err)
+			}
 		}
 	}
 	if suspension.Dependency != nil {
@@ -1485,8 +1509,10 @@ func (q *LaunchQueue) markSuspendedLocked(entry *LaunchEntry, pid int, state, st
 }
 
 // MarkLeasePending records a lease suspension. The pending keys, holder, expiry
-// and retry count are suspension attributes, never states.
-func (q *LaunchQueue) MarkLeasePending(ticket uint64, pid int, state, stateKind string, pendingLease []string, heldBy, expiresAt string, retryCount int, reason string) {
+// and retry count are suspension attributes, never states. An optional queue
+// wait adds the Kudu ticket identity, FIFO position, waiters-ahead count and
+// ticket expiry.
+func (q *LaunchQueue) MarkLeasePending(ticket uint64, pid int, state, stateKind string, pendingLease []string, heldBy, expiresAt string, retryCount int, reason string, queue ...LeaseQueueWait) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	defer q.projectLocked()
@@ -1495,11 +1521,18 @@ func (q *LaunchQueue) MarkLeasePending(ticket uint64, pid int, state, stateKind 
 		return
 	}
 	pendingLease = normalizeResources(pendingLease)
+	lease := LeaseSuspension{
+		Pending: pendingLease, HeldBy: heldBy, ExpiresAt: expiresAt, RetryCount: retryCount,
+	}
+	if len(queue) > 0 {
+		lease.TicketID = strings.TrimSpace(queue[0].TicketID)
+		lease.Position = queue[0].Position
+		lease.WaitersAhead = queue[0].WaitersAhead
+		lease.TicketExpiresAt = strings.TrimSpace(queue[0].TicketExpiresAt)
+	}
 	suspension := LaunchSuspension{
 		Reason: SuspensionLease, Finding: reason,
-		Lease: &LeaseSuspension{
-			Pending: pendingLease, HeldBy: heldBy, ExpiresAt: expiresAt, RetryCount: retryCount,
-		},
+		Lease: &lease,
 	}
 	q.markSuspendedLocked(&entry, pid, state, stateKind, suspension, "lease-wait")
 }
@@ -1992,7 +2025,9 @@ func sameLease(left, right *LeaseSuspension) bool {
 		return left == right
 	}
 	return sameStrings(left.Pending, right.Pending) && left.HeldBy == right.HeldBy &&
-		left.ExpiresAt == right.ExpiresAt && left.RetryCount == right.RetryCount
+		left.ExpiresAt == right.ExpiresAt && left.RetryCount == right.RetryCount &&
+		left.TicketID == right.TicketID && left.Position == right.Position &&
+		left.WaitersAhead == right.WaitersAhead && left.TicketExpiresAt == right.TicketExpiresAt
 }
 
 func sameDependency(left, right *DependencySuspension) bool {
@@ -2085,6 +2120,10 @@ type launchLeaseSnapshot struct {
 		Blockers []struct {
 			Resource string `json:"resource"`
 		} `json:"blockers"`
+		TicketID        string `json:"ticketId"`
+		Position        int    `json:"position"`
+		WaitersAhead    int    `json:"waitersAhead"`
+		TicketExpiresAt string `json:"ticketExpiresAt"`
 	} `json:"pending"`
 }
 

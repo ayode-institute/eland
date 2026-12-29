@@ -270,7 +270,24 @@ func leaseAnalysis(lease *records.Lease) []tui.AnalysisLine {
 		for _, key := range lease.Pending.Keys {
 			lines = append(lines, plain("  "+key))
 		}
-		if len(lease.Pending.Blockers) == 0 {
+		var ticketID string
+		var position, waitersAhead int
+		var ticketExpires string
+		if lease.Pending != nil {
+			ticketID = lease.Pending.TicketID
+			position = lease.Pending.Position
+			waitersAhead = lease.Pending.WaitersAhead
+			ticketExpires = lease.Pending.TicketExpiresAt
+			if ticketID == "" && len(lease.Pending.Tickets) > 0 {
+				ticket := lease.Pending.Tickets[0]
+				ticketID = ticket.TicketID
+				position = ticket.Position
+				waitersAhead = ticket.WaitersAhead
+				ticketExpires = ticket.ExpiresAt
+			}
+		}
+		hasQueue := ticketID != "" || position > 0 || waitersAhead > 0 || ticketExpires != ""
+		if len(lease.Pending.Blockers) == 0 && !hasQueue {
 			lines = append(lines, plain("  held by another instance; no holder recorded"))
 		}
 		for _, blocker := range lease.Pending.Blockers {
@@ -287,6 +304,24 @@ func leaseAnalysis(lease *records.Lease) []tui.AnalysisLine {
 				text += ")"
 			}
 			lines = append(lines, plain(text))
+		}
+		if hasQueue {
+			parts := make([]string, 0, 4)
+			if ticketID != "" {
+				parts = append(parts, "ticket "+ticketID)
+			} else {
+				parts = append(parts, "queue ticket not recorded")
+			}
+			if position > 0 {
+				parts = append(parts, fmt.Sprintf("position %d", position))
+			}
+			if waitersAhead > 0 {
+				parts = append(parts, fmt.Sprintf("waiters ahead %d", waitersAhead))
+			}
+			if ticketExpires != "" {
+				parts = append(parts, "expires "+ticketExpires)
+			}
+			lines = append(lines, plain("  queued "+strings.Join(parts, ", ")))
 		}
 		if lease.Pending.Attempt > 0 {
 			text := fmt.Sprintf("  attempt %d", lease.Pending.Attempt)

@@ -52,3 +52,22 @@ func TestDecodeLeaseAllowsPendingWithoutAKey(t *testing.T) {
 		t.Fatalf("row = %+v, want an empty pending key set", row)
 	}
 }
+
+// DecodeLease carries the writer's Kudu queue ticket detail in the pending
+// snapshot, both the top-level summary and any per-candidate ticket list.
+func TestDecodeLeaseReadsQueueTicketDetail(t *testing.T) {
+	raw := `{"v":1,"ts":"2026-12-18T05:22:52Z","run":"r","state":"lease-pending","pending":{"keys":["build:global"],"ticketId":"tkt_queue","position":1,"waitersAhead":2,"ticketExpiresAt":"2026-12-18T05:37:52Z","tickets":[{"keys":["build:global"],"ticketId":"tkt_queue","position":1,"waitersAhead":2,"expiresAt":"2026-12-18T05:37:52Z"}],"attempt":1}}`
+	row, err := DecodeLease([]byte(raw))
+	if err != nil {
+		t.Fatalf("DecodeLease: %v", err)
+	}
+	if row.Pending == nil || row.Pending.TicketID != "tkt_queue" || row.Pending.Position != 1 ||
+		row.Pending.WaitersAhead != 2 || row.Pending.TicketExpiresAt != "2026-12-18T05:37:52Z" {
+		t.Fatalf("pending = %+v", row.Pending)
+	}
+	if len(row.Pending.Tickets) != 1 || row.Pending.Tickets[0].TicketID != "tkt_queue" ||
+		row.Pending.Tickets[0].Position != 1 || row.Pending.Tickets[0].WaitersAhead != 2 ||
+		row.Pending.Tickets[0].ExpiresAt != "2026-12-18T05:37:52Z" {
+		t.Fatalf("tickets = %+v", row.Pending.Tickets)
+	}
+}

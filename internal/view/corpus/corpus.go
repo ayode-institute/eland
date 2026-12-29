@@ -742,6 +742,11 @@ func Write(dir string) error {
 						expiresAt: stamp(1800), fence: 21,
 					},
 				},
+				ticketID: "tkt_queue", position: 1, waitersAhead: 1, ticketExpiresAt: stamp(1800),
+				tickets: []leaseQueueTicketRow{{
+					keys:     []string{"build:global", "stack:development/example/blue"},
+					ticketID: "tkt_queue", position: 1, waitersAhead: 1, expiresAt: stamp(1800),
+				}},
 				attempt: 3, since: stamp(0), deadline: stamp(1800),
 			},
 		},
@@ -935,11 +940,24 @@ type leaseRow struct {
 }
 
 type leasePendingRow struct {
-	keys     []string
-	blockers []leaseBlockerRow
-	attempt  int
-	since    string
-	deadline string
+	keys            []string
+	blockers        []leaseBlockerRow
+	tickets         []leaseQueueTicketRow
+	ticketID        string
+	position        int
+	waitersAhead    int
+	ticketExpiresAt string
+	attempt         int
+	since           string
+	deadline        string
+}
+
+type leaseQueueTicketRow struct {
+	keys         []string
+	ticketID     string
+	position     int
+	waitersAhead int
+	expiresAt    string
 }
 
 type leaseBlockerRow struct {
@@ -1218,6 +1236,35 @@ func (t *tree) leaf(number int64, rows leaf) {
 			}
 			if rows.lease.pending.deadline != "" {
 				pending["deadline"] = rows.lease.pending.deadline
+			}
+			if rows.lease.pending.ticketID != "" {
+				pending["ticketId"] = rows.lease.pending.ticketID
+			}
+			if rows.lease.pending.position != 0 {
+				pending["position"] = rows.lease.pending.position
+			}
+			if rows.lease.pending.waitersAhead != 0 {
+				pending["waitersAhead"] = rows.lease.pending.waitersAhead
+			}
+			if rows.lease.pending.ticketExpiresAt != "" {
+				pending["ticketExpiresAt"] = rows.lease.pending.ticketExpiresAt
+			}
+			if len(rows.lease.pending.tickets) > 0 {
+				tickets := make([]map[string]any, 0, len(rows.lease.pending.tickets))
+				for _, ticket := range rows.lease.pending.tickets {
+					entry := map[string]any{"keys": ticket.keys, "ticketId": ticket.ticketID}
+					if ticket.position != 0 {
+						entry["position"] = ticket.position
+					}
+					if ticket.waitersAhead != 0 {
+						entry["waitersAhead"] = ticket.waitersAhead
+					}
+					if ticket.expiresAt != "" {
+						entry["expiresAt"] = ticket.expiresAt
+					}
+					tickets = append(tickets, entry)
+				}
+				pending["tickets"] = tickets
 			}
 			if len(rows.lease.pending.blockers) > 0 {
 				blockers := make([]map[string]any, 0, len(rows.lease.pending.blockers))

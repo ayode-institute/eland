@@ -153,3 +153,23 @@ func TestSuspensionSummary(t *testing.T) {
 		t.Fatalf("summary = %q", got)
 	}
 }
+
+func TestDecodeWorkflowLeaseQueueFieldsAndValidation(t *testing.T) {
+	raw := []byte(`{"v":2,"ts":"2026-12-21T03:00:00Z","run":"r","state":"implemented","stateKind":"work","status":"suspended","suspension":{"reason":"lease","since":"2026-12-21T02:00:00Z","lease":{"pending":["build:global"],"ticketId":"tkt_queue","position":1,"waitersAhead":2,"ticketExpiresAt":"2026-12-21T03:15:00Z"}}}`)
+	row, err := DecodeWorkflow(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease := row.Suspension.Lease
+	if lease == nil || lease.TicketID != "tkt_queue" || lease.Position != 1 || lease.WaitersAhead != 2 || lease.TicketExpiresAt != "2026-12-21T03:15:00Z" {
+		t.Fatalf("lease queue fields = %+v", lease)
+	}
+	for name, body := range map[string]string{
+		"bad ticket expiry": `{"v":2,"ts":"2026-12-21T03:00:00Z","run":"r","state":"implemented","stateKind":"work","status":"suspended","suspension":{"reason":"lease","since":"2026-12-21T02:00:00Z","lease":{"ticketExpiresAt":"not-a-date"}}}`,
+		"negative position": `{"v":2,"ts":"2026-12-21T03:00:00Z","run":"r","state":"implemented","stateKind":"work","status":"suspended","suspension":{"reason":"lease","since":"2026-12-21T02:00:00Z","lease":{"position":-1}}}`,
+	} {
+		if _, err := DecodeWorkflow([]byte(body)); err == nil {
+			t.Fatalf("%s was accepted", name)
+		}
+	}
+}

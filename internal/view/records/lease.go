@@ -45,13 +45,27 @@ type LeaseBlocker struct {
 	Fence     uint64 `json:"fence,omitempty"`
 }
 
+// LeaseQueueTicket is one pending Kudu FIFO ticket recorded by the writer.
+type LeaseQueueTicket struct {
+	Keys         []string `json:"keys"`
+	TicketID     string   `json:"ticketId"`
+	Position     int      `json:"position,omitempty"`
+	WaitersAhead int      `json:"waitersAhead,omitempty"`
+	ExpiresAt    string   `json:"expiresAt,omitempty"`
+}
+
 // LeasePending is what a blocked acquisition recorded.
 type LeasePendingDetail struct {
-	Keys     []string       `json:"keys"`
-	Blockers []LeaseBlocker `json:"blockers,omitempty"`
-	Attempt  int            `json:"attempt"`
-	Since    string         `json:"since,omitempty"`
-	Deadline string         `json:"deadline,omitempty"`
+	Keys            []string           `json:"keys"`
+	Blockers        []LeaseBlocker     `json:"blockers,omitempty"`
+	Tickets         []LeaseQueueTicket `json:"tickets,omitempty"`
+	TicketID        string             `json:"ticketId,omitempty"`
+	Position        int                `json:"position,omitempty"`
+	WaitersAhead    int                `json:"waitersAhead,omitempty"`
+	TicketExpiresAt string             `json:"ticketExpiresAt,omitempty"`
+	Attempt         int                `json:"attempt"`
+	Since           string             `json:"since,omitempty"`
+	Deadline        string             `json:"deadline,omitempty"`
 }
 
 // Lease is one `state/lease.json` snapshot, written beside liveness.json and

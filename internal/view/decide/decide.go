@@ -172,9 +172,53 @@ func WithLease(decision Decision, lease *records.Lease) (Decision, error) {
 	return decision, nil
 }
 
+// pendingQueueFields returns the pending writer's queue ticket detail, preferring
+// the top-level summary and falling back to the first recorded ticket.
+func pendingQueueFields(pending *records.LeasePendingDetail) (ticketID string, position, waitersAhead int, expires string) {
+	if pending == nil {
+		return "", 0, 0, ""
+	}
+	ticketID = pending.TicketID
+	position = pending.Position
+	waitersAhead = pending.WaitersAhead
+	expires = pending.TicketExpiresAt
+	if ticketID == "" && len(pending.Tickets) > 0 {
+		ticket := pending.Tickets[0]
+		ticketID = ticket.TicketID
+		position = ticket.Position
+		waitersAhead = ticket.WaitersAhead
+		expires = ticket.ExpiresAt
+	}
+	return ticketID, position, waitersAhead, expires
+}
+
+// leaseQueueDetail states the writer's queue ticket attributes in one line.
+func leaseQueueDetail(ticketID string, position, waitersAhead int, expires string) string {
+	if ticketID == "" && position == 0 && waitersAhead == 0 && expires == "" {
+		return ""
+	}
+	parts := make([]string, 0, 4)
+	if ticketID != "" {
+		parts = append(parts, "ticket "+ticketID)
+	} else {
+		parts = append(parts, "queue ticket not recorded")
+	}
+	if position > 0 {
+		parts = append(parts, fmt.Sprintf("position %d", position))
+	}
+	if waitersAhead > 0 {
+		parts = append(parts, fmt.Sprintf("waiters ahead %d", waitersAhead))
+	}
+	if expires != "" {
+		parts = append(parts, "expires "+expires)
+	}
+	return "queued " + strings.Join(parts, ", ")
+}
+
 // LeasePendingText states why a route is waiting, in the writer's own terms. A
 // missing key or holder is reported as missing; it is never filled from another
-// source or omitted.
+// source or omitted. When the writer recorded Kudu queue ticket detail, it is
+// reported alongside the held-lease blockers.
 func LeasePendingText(lease *records.Lease) string {
 	if lease == nil || lease.Pending == nil {
 		return "lease pending: the writer recorded no pending detail"
@@ -186,8 +230,12 @@ func LeasePendingText(lease *records.Lease) string {
 	} else {
 		lines = append(lines, "lease pending: "+strings.Join(pending.Keys, ", "))
 	}
+	ticketID, position, waitersAhead, ticketExpires := pendingQueueFields(pending)
+	queueDetail := leaseQueueDetail(ticketID, position, waitersAhead, ticketExpires)
 	if len(pending.Blockers) == 0 {
-		lines = append(lines, "held by another instance; the writer recorded no holder")
+		if queueDetail == "" {
+			lines = append(lines, "held by another instance; the writer recorded no holder")
+		}
 	} else {
 		for _, blocker := range pending.Blockers {
 			who := blocker.Producer
@@ -204,6 +252,9 @@ func LeasePendingText(lease *records.Lease) string {
 			}
 			lines = append(lines, detail)
 		}
+	}
+	if queueDetail != "" {
+		lines = append(lines, queueDetail)
 	}
 	if pending.Attempt > 0 {
 		line := fmt.Sprintf("attempt %d", pending.Attempt)

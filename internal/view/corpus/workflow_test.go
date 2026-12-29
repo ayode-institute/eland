@@ -172,8 +172,18 @@ func TestQueueCorpus(t *testing.T) {
 		lease.Suspension.Lease.HeldBy == "" {
 		t.Fatalf("lease = %+v", lease)
 	}
-	if got := render.QueueSummary(&lease, at); !strings.Contains(got, "suspended 28h 30m") {
-		t.Fatalf("summary = %q, want the elapsed suspension", got)
+	if lease.Suspension.Lease.TicketID != "tkt_queue" || lease.Suspension.Lease.Position != 1 ||
+		lease.Suspension.Lease.WaitersAhead != 2 || lease.Suspension.Lease.TicketExpiresAt == "" {
+		t.Fatalf("queue lease fields = %+v", lease.Suspension.Lease)
+	}
+	if got := render.QueueSummary(&lease, at); !strings.Contains(got, "suspended 28h 30m") ||
+		!strings.Contains(got, "queue ticket tkt_queue") || !strings.Contains(got, "position 1") ||
+		!strings.Contains(got, "waiters ahead 2") || !strings.Contains(got, "ticket expires ") {
+		t.Fatalf("summary = %q, want the elapsed suspension and queue ticket", got)
+	}
+	if lines := strings.Join(render.QueueLines(&lease, at), "\n"); !strings.Contains(lines, "queue ticket tkt_queue") ||
+		!strings.Contains(lines, "queue position 1") || !strings.Contains(lines, "waiters ahead 2") {
+		t.Fatalf("lines = %q, want recorded queue ticket details", lines)
 	}
 
 	autoResumeBody, err := os.ReadFile(filepath.Join("testdata", "workflow", "queue-auto-resume.json"))

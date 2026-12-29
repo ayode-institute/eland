@@ -206,14 +206,17 @@ func TestLeaseSuspensionIsActiveAndNeverClaimed(t *testing.T) {
 	queue := openTestQueue(t, storage, now)
 	entry := enqueueRoute(t, queue, writeLaunchRoute(t, filepath.Join(t.TempDir(), "route.json"), "planned", []string{"delivered"}, nil), nil)
 	queue.MarkLeasePending(entry.Ticket, 4242, "planned", StateKindWork,
-		[]string{"build:global"}, "hartebeest:#9", "2026-12-18T20:00:00Z", 2, "lease pending")
+		[]string{"build:global"}, "hartebeest:#9", "2026-12-18T20:00:00Z", 2, "lease pending",
+		LeaseQueueWait{TicketID: "tkt_queue", Position: 1, WaitersAhead: 2, TicketExpiresAt: "2026-12-18T19:45:00Z"})
 	got := queue.entries[entry.Ticket]
 	if got.Status != LaunchStatusSuspended || got.Suspension == nil || got.Suspension.Reason != SuspensionLease {
 		t.Fatalf("entry = %+v, want a lease suspension", got)
 	}
 	lease := got.Suspension.Lease
 	if lease == nil || len(lease.Pending) != 1 || lease.HeldBy != "hartebeest:#9" ||
-		lease.ExpiresAt != "2026-12-18T20:00:00Z" || lease.RetryCount != 2 {
+		lease.ExpiresAt != "2026-12-18T20:00:00Z" || lease.RetryCount != 2 ||
+		lease.TicketID != "tkt_queue" || lease.Position != 1 || lease.WaitersAhead != 2 ||
+		lease.TicketExpiresAt != "2026-12-18T19:45:00Z" {
 		t.Fatalf("lease = %+v", lease)
 	}
 	if got.State != "planned" || got.StateKind != StateKindWork {
@@ -709,5 +712,31 @@ func TestSuspendedTicketWithNoStateSurvivesRecovery(t *testing.T) {
 	entry := queue.entries[1]
 	if entry.Status != LaunchStatusSuspended || entry.State != "" || entry.Suspension == nil {
 		t.Fatalf("recovered = %+v, want the same state-less suspension", entry)
+	}
+}
+
+func TestLeaseQueueSuspensionValidation(t *testing.T) {
+	valid := LaunchSuspension{
+		Reason: SuspensionLease, Since: "2026-12-18T18:00:00Z",
+		Lease: &LeaseSuspension{
+			Pending: []string{"build:global"}, TicketID: "tkt_queue", Position: 1,
+			WaitersAhead: 2, TicketExpiresAt: "2026-12-18T18:15:00Z",
+		},
+	}
+	if err := ValidateSuspension(valid); err != nil {
+		t.Fatalf("valid queue suspension refused: %v", err)
+	}
+	for name, mutate := range map[string]func(*LeaseSuspension){
+		"bad ticket expiry": func(lease *LeaseSuspension) { lease.TicketExpiresAt = "soon" },
+		"negative position": func(lease *LeaseSuspension) { lease.Position = -1 },
+		"negative waiters":  func(lease *LeaseSuspension) { lease.WaitersAhead = -1 },
+	} {
+		lease := *valid.Lease
+		mutate(&lease)
+		bad := valid
+		bad.Lease = &lease
+		if err := ValidateSuspension(bad); err == nil {
+			t.Fatalf("%s was accepted", name)
+		}
 	}
 }

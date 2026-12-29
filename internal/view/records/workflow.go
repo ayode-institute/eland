@@ -103,10 +103,14 @@ func (o TerminalOutcome) Known() bool {
 
 // LeaseSuspension carries the attributes of a lease wait.
 type LeaseSuspension struct {
-	Pending    []string `json:"pending,omitempty"`
-	HeldBy     string   `json:"heldBy,omitempty"`
-	ExpiresAt  string   `json:"expiresAt,omitempty"`
-	RetryCount int      `json:"retryCount,omitempty"`
+	Pending         []string `json:"pending,omitempty"`
+	HeldBy          string   `json:"heldBy,omitempty"`
+	ExpiresAt       string   `json:"expiresAt,omitempty"`
+	RetryCount      int      `json:"retryCount,omitempty"`
+	TicketID        string   `json:"ticketId,omitempty"`
+	Position        int      `json:"position,omitempty"`
+	WaitersAhead    int      `json:"waitersAhead,omitempty"`
+	TicketExpiresAt string   `json:"ticketExpiresAt,omitempty"`
 }
 
 // DependencySuspension carries the attributes of a dependency wait.
@@ -221,6 +225,19 @@ func validateSuspension(suspension *Suspension) error {
 	}
 	if _, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(suspension.Since)); err != nil {
 		return fmt.Errorf("suspension since %q is not RFC3339: %v", suspension.Since, err)
+	}
+	if suspension.Lease != nil {
+		if suspension.Lease.Position < 0 {
+			return fmt.Errorf("lease position must not be negative")
+		}
+		if suspension.Lease.WaitersAhead < 0 {
+			return fmt.Errorf("lease waitersAhead must not be negative")
+		}
+		if strings.TrimSpace(suspension.Lease.TicketExpiresAt) != "" {
+			if _, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(suspension.Lease.TicketExpiresAt)); err != nil {
+				return fmt.Errorf("lease ticketExpiresAt %q is not RFC3339: %v", suspension.Lease.TicketExpiresAt, err)
+			}
+		}
 	}
 	if suspension.Dependency != nil {
 		if strings.TrimSpace(suspension.Dependency.DependsOn) == "" ||
