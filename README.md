@@ -538,6 +538,44 @@ The relay can also be run standalone for diagnosis:
   --config "$HOME/.config/eland/opencode/config.json"
 ```
 
+## Scheduled jobs
+
+Eland can run operator-defined jobs on a crontab schedule. The configuration
+lives at `~/.config/eland/jobs/config.json` (honoring `$XDG_CONFIG_HOME`), and
+may be overridden with `--jobs-config`; an empty path disables scheduled jobs.
+An absent file means zero jobs.
+
+```json
+{
+  "version": 1,
+  "jobs": [
+    {
+      "schedule": "*/5 * * * *",
+      "path": "/home/operator/bin/example-job.sh",
+      "logPath": "/home/operator/eland/logs/example-job.log"
+    }
+  ]
+}
+```
+
+`jobs` may contain any number of entries, including none. Each entry declares:
+
+- `schedule` — a standard five-field crontab expression
+  (`minute hour day-of-month month day-of-week`), supporting `*`, comma lists,
+  inclusive ranges, steps and month/weekday names;
+- `path` — a clean absolute path to the executable script or program (a leading
+  `~/` is expanded);
+- `logPath` — a clean absolute path where the job's stdout and stderr are both
+  appended (a leading `~/` is expanded; missing parent directories are created).
+
+The daemon reads the file at startup and watches it while running. When the
+file changes it re-reads it and replaces the job set, so additions, edits and
+removals take effect without a restart; removing the file leaves zero jobs. A
+malformed file is refused and logged while the last valid job set stays active.
+A matching job fires at most once per minute. Schedules are matched in the
+daemon's local time. Job start, completion and exit errors are also recorded in
+the Eland daemon log; `--once` runs do not start scheduled jobs.
+
 ## Local state and fallback
 
 New leaves publish `state/liveness.json` and `state/supervision.json`, each a
@@ -856,6 +894,7 @@ verification command.
 | `--command-timeout` | `15s` | timeout for one Hartebeest `steer`, pause/resume or status command |
 | `--hartebeest` | `hartebeest` | Hartebeest executable used for plan, run, resume, steer, pause/resume, status and stop |
 | `--assistant-config` | `~/.config/eland/assistant.json` | optional assistant session configuration; empty disables assistant sessions |
+| `--jobs-config` | `~/.config/eland/jobs/config.json` (honors `$XDG_CONFIG_HOME`) | scheduled jobs configuration path; empty disables scheduled jobs |
 | `--wake-text` | built-in prompt | literal wake text |
 | `--start-grace` | `2s` | how long `start_instance` waits before reporting the Hartebeest process started |
 | `--stop-timeout` | `30s` | how long a stop waits after SIGINT |
@@ -882,6 +921,7 @@ configuration and runtime policy live under `$XDG_CONFIG_HOME/hartebeest/`
 | `~/.config/eland/registry.json` | Eland | the Sassaby registry: `version` (must be 1), `registryDirectory`, optional `storageRoot` and `projects[]`, an optional `mount` block (`ensure`, `sassaby`, `sourceDirectory`, `controlSocket`, `maxPadding`, `maxBytes`, `waitSeconds`, `logPath`) and an optional `queue` block (`ensure`, `binary`, `storeRoot`, `concurrency`, `pidFile`, `logPath`, `waitMillis`). With `mount.ensure`, Eland starts the mount and waits for the kernel to report `fuse.sassaby`; without it, a non-mounted root is reported and Eland continues only when the operator manages the mount elsewhere. `queue.ensure` requires at least one project handler and a Sassaby control socket (`mount.controlSocket`, or derived when `mount.ensure` is true), which Eland passes to the Nyala worker as `--sassaby-socket`. |
 | `~/.config/eland/assistant.json` | Eland | optional assistant sessions: `version` (must be 1) and an `assistant` object (`enabled`, `role`, `model`, `effort`, `agents`, `report`, `roleDocument`, `access`, `turnTimeout`, `maxTurns`, `klipspringer`). Disabled when absent; invalid or read-only configuration is refused. |
 | `~/.config/eland/agent-dispatcher/config.json` | Eland designation | operator-owned dispatcher role package: `version` (1), `role`, explicit `specialAgent` (`dispatcher`), and relative `instructions` path. The referenced document must be a non-empty regular file inside `~/.config/eland/agent-dispatcher/`. |
+| `~/.config/eland/jobs/config.json` | Eland | scheduled jobs: `version` (must be 1) and a `jobs` array (possibly empty), each with a crontab-format `schedule`, an executable `path`, and a `logPath` destination for stdout and stderr. Missing means zero jobs; changes are watched and re-read without restarting the daemon. |
 | `~/.config/eland/opencode/config.json` | `eland-notify` | designated OpenCode notification session: `version` (1), `enabled`, `sessionId`, loopback `serverUrl`, `passwordFile` and `updatedAt`; written by the `designate_opencode_session` MCP tool. |
 | `~/.config/hartebeest/runtime.json` | Hartebeest | the local runtime policy: `tmpRoot`, a `binaries` block (`klipspringer`, `blesbok`, `opencode`) and ordered `childEnvironment` entries. Optional; absent means the built-in defaults. |
 

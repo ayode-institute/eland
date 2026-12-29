@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/ayode-institute/eland/internal/eland"
+	"github.com/ayode-institute/eland/internal/jobs"
 	"github.com/ayode-institute/eland/internal/notify"
 	"github.com/ayode-institute/eland/internal/view"
 )
@@ -81,6 +82,12 @@ func run() int {
 		return 2
 	}
 	assistantConfigPath := flag.String("assistant-config", assistantDefault, "assistant session configuration path; empty disables")
+	jobsDefault, jobsDefaultErr := jobs.DefaultConfigPath()
+	if jobsDefaultErr != nil {
+		log.Printf("eland: jobs config path: %v", jobsDefaultErr)
+		return 2
+	}
+	jobsConfigPath := flag.String("jobs-config", jobsDefault, "scheduled jobs configuration path; empty disables")
 	wakeText := flag.String("wake-text", "", "literal wake text; empty uses the built-in progress prompt")
 	registryConfigPath := flag.String("registry-config", eland.DefaultRegistryConfigPath(), "registry mount configuration path")
 	launchQueue := flag.Bool("launch-queue", false, "enable the recoverable pending-launch queue")
@@ -179,6 +186,18 @@ func run() int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if !*once && strings.TrimSpace(*jobsConfigPath) != "" {
+		jobsScheduler, jobsErr := jobs.NewScheduler(jobs.Options{
+			ConfigPath: *jobsConfigPath,
+			Logger:     log.Default(),
+		})
+		if jobsErr != nil {
+			log.Printf("eland: %v", jobsErr)
+			return 2
+		}
+		jobsScheduler.Tick(ctx)
+		go jobsScheduler.Run(ctx)
+	}
 	// Populate the first snapshot before the MCP listener accepts a request; the
 	// monitor ticker then continues from the same state.
 	if err := monitor.Scan(ctx); err != nil {

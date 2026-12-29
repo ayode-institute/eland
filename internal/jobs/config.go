@@ -1,0 +1,130 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+// Package jobs implements Eland's operator-scheduled job runner.
+package jobs
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// ConfigVersion is the supported scheduled-jobs config version.
+const ConfigVersion = 1
+
+// ErrConfig classifies every scheduled-jobs configuration Eland refuses.
+var ErrConfig = errors.New("jobs configuration refused")
+
+// Config is the operator's scheduled-jobs configuration. Jobs may be empty.
+type Config struct {
+	Version int   `json:"version"`
+	Jobs    []Job `json:"jobs"`
+}
+
+// Job is one scheduled script, its crontab expression and its log destination.
+type Job struct {
+	Schedule string `json:"schedule"`
+	Path     string `json:"path"`
+	LogPath  string `json:"logPath"`
+}
+
+// DefaultConfigPath returns the operator's scheduled-jobs config file, honoring
+// XDG_CONFIG_HOME through os.UserConfigDir.
+func DefaultConfigPath() (string, error) {
+	directory, err := os.UserConfigDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve user config directory: %w", err)
+	}
+	return filepath.Join(directory, "eland", "jobs", "config.json"), nil
+}
+
+// LoadConfig reads and validates one scheduled-jobs config. A missing file
+// returns an error matching os.ErrNotExist so the caller can treat absence as
+// zero jobs.
+func LoadConfig(path string) (Config, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return Config{}, err
+	}
+	return ParseConfig(raw, path)
+}
+
+// ParseConfig validates raw scheduled-jobs config bytes. Unknown fields,
+// trailing content and any invalid job refuse the whole document rather than
+// half-using it.
+func ParseConfig(raw []byte, path string) (Config, error) {
+	if len(raw) > 1<<20 {
+		return Config{}, fmt.Errorf("%w: %s is too large", ErrConfig, path)
+	}
+	var config Config
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&config); err != nil {
+		return Config{}, fmt.Errorf("%w: %s: %v", ErrConfig, path, err)
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return Config{}, fmt.Errorf("%w: %s has trailing content", ErrConfig, path)
+	}
+	if config.Version != ConfigVersion {
+		return Config{}, fmt.Errorf("%w: %s: version must be %d", ErrConfig, path, ConfigVersion)
+	}
+	if config.Jobs == nil {
+		config.Jobs = []Job{}
+	}
+	for index := range config.Jobs {
+		job := &config.Jobs[index]
+		job.Schedule = strings.TrimSpace(job.Schedule)
+		if job.Schedule == "" {
+			return Config{}, fmt.Errorf("%w: %s: jobs[%d].schedule is required", ErrConfig, path, index)
+		}
+		if _, err := ParseSchedule(job.Schedule); err != nil {
+			return Config{}, fmt.Errorf("%w: %s: jobs[%d].schedule: %v", ErrConfig, path, index, err)
+		}
+		pathValue, err := cleanConfiguredPath(job.Path)
+		if err != nil {
+			return Config{}, fmt.Errorf("%w: %s: jobs[%d].path %v", ErrConfig, path, index, err)
+		}
+		job.Path = pathValue
+		logValue, err := cleanConfiguredPath(job.LogPath)
+		if err != nil {
+			return Config{}, fmt.Errorf("%w: %s: jobs[%d].logPath %v", ErrConfig, path, index, err)
+		}
+		job.LogPath = logValue
+	}
+	return config, nil
+}
+
+// cleanConfiguredPath requires a clean absolute path, expanding a leading ~/.
+func cleanConfiguredPath(value string) (string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", fmt.Errorf("is required")
+	}
+	if value == "~" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("cannot resolve home directory: %v", err)
+		}
+		value = home
+	} else if strings.HasPrefix(value, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("cannot resolve home directory: %v", err)
+		}
+		value = filepath.Join(home, value[2:])
+	}
+	if !filepath.IsAbs(value) || filepath.Clean(value) != value {
+		return "", fmt.Errorf("%q must be a clean absolute path", value)
+	}
+	return value, nil
+}
