@@ -94,6 +94,33 @@ func ProcessPending(ctx context.Context, dir string, config Config, client *Clie
 	return result
 }
 
+// ClearPending removes every pending JSON notification packet in dir. Hidden
+// temporary files and non-JSON files are left alone; a missing directory is
+// already empty.
+func ClearPending(dir string) error {
+	if strings.TrimSpace(dir) == "" {
+		return fmt.Errorf("notification directory is empty")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("read notification directory: %w", err)
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		path := filepath.Join(dir, name)
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove pending %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
 func parseTime(value string) (time.Time, error) {
 	value = strings.TrimSpace(value)
 	if value == "" {

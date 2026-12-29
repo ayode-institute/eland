@@ -182,13 +182,36 @@ func TestQueueEnqueueDependencyEmitsBlockedEvent(t *testing.T) {
 	}
 }
 
+func writeDispatcherRoleFixture(t *testing.T, xdg string) (string, string) {
+	t.Helper()
+	directory := filepath.Join(xdg, "eland", "agent-dispatcher")
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	config := `{"version":1,"role":"agent-dispatcher","specialAgent":"dispatcher","instructions":"instructions.md"}`
+	if err := os.WriteFile(filepath.Join(directory, "config.json"), []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	instructionsPath := filepath.Join(directory, "instructions.md")
+	if err := os.WriteFile(instructionsPath, []byte("# Dispatcher instructions\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return directory, instructionsPath
+}
+
 func TestMCPDesignateOpenCodeSessionWritesConfig(t *testing.T) {
 	xdg := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", xdg)
+	_, instructionsPath := writeDispatcherRoleFixture(t, xdg)
 	root, _ := newRoot(t)
 	now := time.Date(2026, 12, 29, 16, 0, 0, 0, time.UTC)
 	controller := testController(t, root, &now, &fakeSteer{}, &fakeRegistry{}, time.Second)
-	server := httptest.NewServer(testHandler(t, controller, nil))
+	queue := openTestQueue(t, t.TempDir(), time.Now)
+	notifyDir := filepath.Join(t.TempDir(), "daemon-notification")
+	if err := queue.SetNotificationDir(notifyDir); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(testHandlerWithQueue(t, controller, nil, queue))
 	defer server.Close()
 	passwordFile := filepath.Join(t.TempDir(), "service.json")
 	result := toolCall(t, server.URL, "designate_opencode_session", map[string]any{
@@ -197,6 +220,22 @@ func TestMCPDesignateOpenCodeSessionWritesConfig(t *testing.T) {
 	})
 	if result.IsError {
 		t.Fatalf("designation failed: %s", string(result.StructuredContent))
+	}
+	var response struct {
+		ConfigPath       string `json:"configPath"`
+		SessionID        string `json:"sessionId"`
+		Role             string `json:"role"`
+		SpecialAgent     string `json:"specialAgent"`
+		InstructionsPath string `json:"instructionsPath"`
+		Bootstrap        bool   `json:"bootstrap"`
+		BootstrapEventID string `json:"bootstrapEventId"`
+	}
+	if err := json.Unmarshal(result.StructuredContent, &response); err != nil {
+		t.Fatal(err)
+	}
+	if !response.Bootstrap || response.BootstrapEventID == "" || response.Role != "agent-dispatcher" ||
+		response.SpecialAgent != notify.DispatcherSpecialAgent || response.InstructionsPath != instructionsPath {
+		t.Fatalf("designation response = %+v", response)
 	}
 	path := filepath.Join(xdg, "eland", "opencode", "config.json")
 	config, err := notify.LoadConfig(path)
@@ -214,10 +253,136 @@ func TestMCPDesignateOpenCodeSessionWritesConfig(t *testing.T) {
 	if info.Mode().Perm() != 0o600 {
 		t.Fatalf("config mode = %o, want 600", info.Mode().Perm())
 	}
+	events := notificationEvents(t, notifyDir)
+	if len(events) != 1 || events[0].Type != notify.EventSessionDesignated || !events[0].RequiresAction ||
+		events[0].Details["role"] != "agent-dispatcher" || events[0].Details["specialAgent"] != notify.DispatcherSpecialAgent ||
+		events[0].Details["instructionsPath"] != instructionsPath || events[0].Refs["instructions"] != instructionsPath ||
+		events[0].Details["sessionId"] != "ses_fixture" {
+		t.Fatalf("bootstrap events = %+v", events)
+	}
+	designated, err := time.Parse(time.RFC3339Nano, config.UpdatedAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	occurred, err := time.Parse(time.RFC3339Nano, events[0].OccurredAt)
+	if err != nil || occurred.Before(designated) {
+		t.Fatalf("bootstrap time = %s, designation = %s, err = %v", events[0].OccurredAt, config.UpdatedAt, err)
+	}
+
+	// Re-designating the same session is idempotent: same timestamp, no new
+	// bootstrap, and pending packets are preserved.
+	same := toolCall(t, server.URL, "designate_opencode_session", map[string]any{
+		"session_id": "ses_fixture", "server_url": "http://127.0.0.1:49374",
+		"password_file": passwordFile, "updated_by": "human:operator",
+	})
+	if same.IsError {
+		t.Fatalf("same-session designation failed: %s", string(same.StructuredContent))
+	}
+	if err := json.Unmarshal(same.StructuredContent, &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.Bootstrap || response.BootstrapEventID != "" {
+		t.Fatalf("same-session designation bootstrapped again: %+v", response)
+	}
+	reloaded, err := notify.LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.UpdatedAt != config.UpdatedAt {
+		t.Fatalf("same-session designation changed updatedAt from %s to %s", config.UpdatedAt, reloaded.UpdatedAt)
+	}
+	if events = notificationEvents(t, notifyDir); len(events) != 1 || events[0].Type != notify.EventSessionDesignated {
+		t.Fatalf("same-session designation changed events: %+v", events)
+	}
+
+	// Changing the session clears pending packets for the old session and
+	// bootstraps the new session.
+	if _, err := notify.NewWriter(notifyDir).Write(notify.Event{
+		Version: notify.EventVersion, EventID: "evt_old_pending",
+		OccurredAt: time.Now().UTC().Format(time.RFC3339Nano), Type: notify.EventBlocked, Ticket: 77,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	changed := toolCall(t, server.URL, "designate_opencode_session", map[string]any{
+		"session_id": "ses_fixture_two", "server_url": "http://127.0.0.1:49374",
+		"password_file": passwordFile, "updated_by": "human:operator",
+	})
+	if changed.IsError {
+		t.Fatalf("changed-session designation failed: %s", string(changed.StructuredContent))
+	}
+	if err := json.Unmarshal(changed.StructuredContent, &response); err != nil {
+		t.Fatal(err)
+	}
+	if !response.Bootstrap || response.SessionID != "ses_fixture_two" {
+		t.Fatalf("changed-session response = %+v", response)
+	}
+	events = notificationEvents(t, notifyDir)
+	if len(events) != 1 || events[0].Type != notify.EventSessionDesignated || events[0].Details["sessionId"] != "ses_fixture_two" {
+		t.Fatalf("changed-session events = %+v", events)
+	}
+	if _, err := os.Stat(filepath.Join(notifyDir, "evt_old_pending.json")); !os.IsNotExist(err) {
+		t.Fatalf("old-session pending packet survived: %v", err)
+	}
+
+	// An explicit force_bootstrap emits another bootstrap for the same session
+	// without clearing unrelated pending packets.
+	if _, err := notify.NewWriter(notifyDir).Write(notify.Event{
+		Version: notify.EventVersion, EventID: "evt_keep_pending",
+		OccurredAt: time.Now().UTC().Format(time.RFC3339Nano), Type: notify.EventBlocked, Ticket: 78,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	forced := toolCall(t, server.URL, "designate_opencode_session", map[string]any{
+		"session_id": "ses_fixture_two", "server_url": "http://127.0.0.1:49374",
+		"password_file": passwordFile, "updated_by": "human:operator", "force_bootstrap": true,
+	})
+	if forced.IsError {
+		t.Fatalf("forced designation failed: %s", string(forced.StructuredContent))
+	}
+	if err := json.Unmarshal(forced.StructuredContent, &response); err != nil {
+		t.Fatal(err)
+	}
+	if !response.Bootstrap || response.BootstrapEventID == "" {
+		t.Fatalf("forced designation response = %+v", response)
+	}
+	events = notificationEvents(t, notifyDir)
+	bootstraps := 0
+	for _, event := range events {
+		if event.Type == notify.EventSessionDesignated {
+			bootstraps++
+		}
+	}
+	if len(events) != 3 || bootstraps != 2 {
+		t.Fatalf("forced designation events = %+v", events)
+	}
+	if _, err := os.Stat(filepath.Join(notifyDir, "evt_keep_pending.json")); err != nil {
+		t.Fatalf("forced same-session designation cleared pending packet: %v", err)
+	}
+
 	refused := toolCall(t, server.URL, "designate_opencode_session", map[string]any{
 		"session_id": "ses_fixture", "server_url": "http://example.com:49374", "password_file": passwordFile,
 	})
 	if !refused.IsError {
 		t.Fatal("non-loopback OpenCode server was accepted")
+	}
+}
+
+func TestMCPDesignateOpenCodeSessionRequiresDispatcherRole(t *testing.T) {
+	xdg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	root, _ := newRoot(t)
+	now := time.Date(2026, 12, 29, 16, 0, 0, 0, time.UTC)
+	controller := testController(t, root, &now, &fakeSteer{}, &fakeRegistry{}, time.Second)
+	server := httptest.NewServer(testHandler(t, controller, nil))
+	defer server.Close()
+	passwordFile := filepath.Join(t.TempDir(), "service.json")
+	result := toolCall(t, server.URL, "designate_opencode_session", map[string]any{
+		"session_id": "ses_fixture", "server_url": "http://127.0.0.1:49374", "password_file": passwordFile,
+	})
+	if !result.IsError {
+		t.Fatal("designation succeeded without a dispatcher role package")
+	}
+	if _, err := os.Stat(filepath.Join(xdg, "eland", "opencode", "config.json")); !os.IsNotExist(err) {
+		t.Fatalf("designation wrote config without a dispatcher role: %v", err)
 	}
 }

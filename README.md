@@ -455,12 +455,42 @@ named by `--notification-dir`) on meaningful queue transitions:
   suspensions;
 - `issue.agent_attention` for `failure` suspensions;
 - `issue.blocked` for `lease` and `dependency` suspensions;
-- `issue.resumed` when a suspended ticket is requeued or resumed.
+- `issue.resumed` when a suspended ticket is requeued or resumed;
+- `dispatcher.session_designated` as a bootstrap event when a new session is
+  designated (or an explicit `force_bootstrap` is requested), pointing the
+  session at its dispatcher role instructions.
 
 Packets are written temp-file-to-rename with mode `0600` under a `0700`
 directory. This is not a Sassaby collection and not a durable history: repeated
 lease renewals and position-only refreshes write nothing, and `eland-notify`
 deletes a packet after successful delivery.
+
+The dispatcher role is an operator-owned package under
+`~/.config/eland/agent-dispatcher/` (resolved through `os.UserConfigDir()`):
+
+```text
+~/.config/eland/agent-dispatcher/
+  config.json
+  instructions.md
+```
+
+`config.json` declares the explicit marker rather than relying on the directory
+or role name:
+
+```json
+{
+  "version": 1,
+  "role": "agent-dispatcher",
+  "specialAgent": "dispatcher",
+  "instructions": "instructions.md"
+}
+```
+
+`instructions.md` is the single instruction document for the reactive
+dispatcher session; it does not use the state-machine `preconditions.md`,
+`postconditions.md`, `invariants.md` or entry/exit schema set. The designation
+tool validates the package before writing anything; the instruction path must
+be a clean relative path to a non-empty regular file inside the role directory.
 
 A human designates the OpenCode session through the Eland MCP tool
 `designate_opencode_session`, which writes
@@ -476,6 +506,16 @@ A human designates the OpenCode session through the Eland MCP tool
   "updatedAt": "2026-12-29T16:00:00Z"
 }
 ```
+
+On the first designation or a changed session id (or enabled state), the
+designation tool clears pending packets for the old session, updates
+`updatedAt`, and publishes one `dispatcher.session_designated` bootstrap event
+with `occurredAt` not earlier than the new designation. Re-designating the same
+session preserves `updatedAt`, leaves pending packets in place, and emits no
+new bootstrap unless `force_bootstrap` is true. The bootstrap event carries the
+role name, `specialAgent` marker, and absolute `instructionsPath` (plus refs)
+so the session can read its instructions without depending on a repository
+checkout.
 
 `eland-notify` watches the notification directory, loads that config (and
 reloads when it changes), sends each JSON packet to the OpenCode session's
@@ -692,7 +732,7 @@ and storage root.
 | `resume_instances` | `live_keys`, `instances`, or `all` | Asks Hartebeest to release the step's pause gate and resume liveness |
 | `stop_instances` | `live_keys`, `instances`, or `all`; optional `force` | Asks Hartebeest to stop the step, then reports whether the route's lease was released |
 | `stop_runs` | `runs` or `all`; optional `force` | Stops Hartebeest runs by SIGINT, then reports whether the lease was released |
-| `designate_opencode_session` | `session_id`, `server_url`; optional `password_file`, `enabled`, `updated_by` | Writes/updates `~/.config/eland/opencode/config.json` for the OpenCode session that receives Eland notification packets |
+| `designate_opencode_session` | `session_id`, `server_url`; optional `password_file`, `enabled`, `updated_by`, `force_bootstrap` | Validates the dispatcher role in `~/.config/eland/agent-dispatcher`, writes/updates `~/.config/eland/opencode/config.json`, clears old-session packets and emits `dispatcher.session_designated` when the designated session changes (or `force_bootstrap` is set) |
 
 `start_instance` takes exactly one of:
 
@@ -838,6 +878,7 @@ and the assistant configuration with `--assistant-config`.
 |---|---|---|
 | `~/.config/eland/registry.json` | Eland | the Sassaby registry: `version` (must be 1), `registryDirectory`, optional `storageRoot` and `projects[]`, an optional `mount` block (`ensure`, `sassaby`, `sourceDirectory`, `controlSocket`, `maxPadding`, `maxBytes`, `waitSeconds`, `logPath`) and an optional `queue` block (`ensure`, `binary`, `storeRoot`, `concurrency`, `pidFile`, `logPath`, `waitMillis`). With `mount.ensure`, Eland starts the mount and waits for the kernel to report `fuse.sassaby`; without it, a non-mounted root is reported and Eland continues only when the operator manages the mount elsewhere. `queue.ensure` requires at least one project handler and a Sassaby control socket (`mount.controlSocket`, or derived when `mount.ensure` is true), which Eland passes to the Nyala worker as `--sassaby-socket`. |
 | `~/.config/eland/assistant.json` | Eland | optional assistant sessions: `version` (must be 1) and an `assistant` object (`enabled`, `role`, `model`, `effort`, `agents`, `report`, `roleDocument`, `access`, `turnTimeout`, `maxTurns`, `klipspringer`). Disabled when absent; invalid or read-only configuration is refused. |
+| `~/.config/eland/agent-dispatcher/config.json` | Eland designation | operator-owned dispatcher role package: `version` (1), `role`, explicit `specialAgent` (`dispatcher`), and relative `instructions` path. The referenced document must be a non-empty regular file inside `~/.config/eland/agent-dispatcher/`. |
 | `~/.config/eland/opencode/config.json` | `eland-notify` | designated OpenCode notification session: `version` (1), `enabled`, `sessionId`, loopback `serverUrl`, `passwordFile` and `updatedAt`; written by the `designate_opencode_session` MCP tool. |
 | `~/.config/eland/runtime.json` | Hartebeest, from the same operator directory | the local runtime policy: `tmpRoot`, a `binaries` block (`klipspringer`, `blesbok`, `opencode`) and ordered `childEnvironment` entries. Optional; absent means the built-in defaults. |
 

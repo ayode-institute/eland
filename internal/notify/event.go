@@ -24,11 +24,12 @@ import (
 const EventVersion = 1
 
 const (
-	EventCompleted      = "issue.completed"
-	EventHumanAttention = "issue.human_attention"
-	EventAgentAttention = "issue.agent_attention"
-	EventBlocked        = "issue.blocked"
-	EventResumed        = "issue.resumed"
+	EventCompleted         = "issue.completed"
+	EventHumanAttention    = "issue.human_attention"
+	EventAgentAttention    = "issue.agent_attention"
+	EventBlocked           = "issue.blocked"
+	EventResumed           = "issue.resumed"
+	EventSessionDesignated = "dispatcher.session_designated"
 )
 
 // Event is one transient JSON notification packet. It is deliberately small:
@@ -53,7 +54,7 @@ type Event struct {
 
 func ValidEventType(value string) bool {
 	switch value {
-	case EventCompleted, EventHumanAttention, EventAgentAttention, EventBlocked, EventResumed:
+	case EventCompleted, EventHumanAttention, EventAgentAttention, EventBlocked, EventResumed, EventSessionDesignated:
 		return true
 	default:
 		return false
