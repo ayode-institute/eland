@@ -744,7 +744,7 @@ start a plan directly.
 
 Eland uses only the configured `--hartebeest` binary for route runs. It does not
 name Klipspringer or the programs Hartebeest hands to it for route steps: that
-selection belongs to Hartebeest's runtime policy (`~/.config/eland/runtime.json`).
+selection belongs to Hartebeest's runtime policy (`~/.config/hartebeest/runtime.json`).
 Eland does not construct a Klipspringer run-config, wake an instance itself, or
 signal one for route steps: Hartebeest owns the route, starts the Klipspringer
 step, and performs the steer and stop. The one exception is the Eland-owned
@@ -871,8 +871,11 @@ verification command.
 ## Configuration files
 
 Eland reads configuration files from the operator's config directory; every
-other input is a flag. `registry.json` may be replaced with `--registry-config`
-and the assistant configuration with `--assistant-config`.
+other input is a flag. Eland-owned configuration lives under
+`$XDG_CONFIG_HOME/eland/` (default `~/.config/eland/`); Hartebeest's local
+configuration and runtime policy live under `$XDG_CONFIG_HOME/hartebeest/`
+(default `~/.config/hartebeest/`). `registry.json` may be replaced with
+`--registry-config` and the assistant configuration with `--assistant-config`.
 
 | File | Read by | Purpose |
 |---|---|---|
@@ -880,7 +883,7 @@ and the assistant configuration with `--assistant-config`.
 | `~/.config/eland/assistant.json` | Eland | optional assistant sessions: `version` (must be 1) and an `assistant` object (`enabled`, `role`, `model`, `effort`, `agents`, `report`, `roleDocument`, `access`, `turnTimeout`, `maxTurns`, `klipspringer`). Disabled when absent; invalid or read-only configuration is refused. |
 | `~/.config/eland/agent-dispatcher/config.json` | Eland designation | operator-owned dispatcher role package: `version` (1), `role`, explicit `specialAgent` (`dispatcher`), and relative `instructions` path. The referenced document must be a non-empty regular file inside `~/.config/eland/agent-dispatcher/`. |
 | `~/.config/eland/opencode/config.json` | `eland-notify` | designated OpenCode notification session: `version` (1), `enabled`, `sessionId`, loopback `serverUrl`, `passwordFile` and `updatedAt`; written by the `designate_opencode_session` MCP tool. |
-| `~/.config/eland/runtime.json` | Hartebeest, from the same operator directory | the local runtime policy: `tmpRoot`, a `binaries` block (`klipspringer`, `blesbok`, `opencode`) and ordered `childEnvironment` entries. Optional; absent means the built-in defaults. |
+| `~/.config/hartebeest/runtime.json` | Hartebeest | the local runtime policy: `tmpRoot`, a `binaries` block (`klipspringer`, `blesbok`, `opencode`) and ordered `childEnvironment` entries. Optional; absent means the built-in defaults. |
 
 `runtime.json` belongs to this host and is never committed to a repository:
 

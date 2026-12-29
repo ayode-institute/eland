@@ -66,8 +66,7 @@ type MountConfig struct {
 	LogPath       string `json:"logPath,omitempty"`
 }
 
-// defaultRegistryConfigPath is the operator's Eland configuration directory,
-// beside runtime.json.
+// DefaultRegistryConfigPath is the operator's Eland configuration directory.
 func DefaultRegistryConfigPath() string {
 	if base := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); base != "" {
 		return filepath.Join(base, "eland", "registry.json")
