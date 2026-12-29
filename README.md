@@ -482,9 +482,15 @@ reloads when it changes), sends each JSON packet to the OpenCode session's
 `POST /api/session/{sessionId}/synthetic` endpoint using Basic auth from
 `passwordFile`, removes the packet after a 2xx response, drops packets older
 than the designation or `--max-age` (default 1h), and retries transient
-failures without blocking the daemon. Eland strips inherited `OPENCODE_*`
-environment markers from its process and never uses `OPENCODE_SESSION_ID` to
-choose the recipient.
+failures without blocking the daemon. When the launch queue and notification
+directory are enabled, the Eland daemon starts `eland-notify` itself (default
+sibling `eland-notify` beside the `eland` binary, override with
+`--notify-binary`), records its pid under `<storage-root>/notify/`, adopts an
+already-running relay, and reasserts it on every monitor scan. Eland strips
+inherited `OPENCODE_*` environment markers from its process and never uses
+`OPENCODE_SESSION_ID` to choose the recipient.
+
+The relay can also be run standalone for diagnosis:
 
 ```sh
 ./bin/eland-notify \
@@ -801,6 +807,8 @@ verification command.
 | `--registry-config` | `~/.config/eland/registry.json` (honors `$XDG_CONFIG_HOME`) | registry mount configuration path |
 | `--storage-root` | `~/eland` | clean absolute storage root holding `<project>/<issue>/state`; empty disables the derived path but keeps `@session.storage.stateDir` |
 | `--notification-dir` | `<storage-root>/daemon-notification` | directory for transient JSON notification packets; requires a clean absolute path; empty storage-root disables it |
+| `--notify-binary` | sibling `eland-notify` beside the `eland` binary, else `eland-notify` on PATH | executable the daemon starts and reasserts for notification delivery |
+| `--notify-config` | `~/.config/eland/opencode/config.json` | designation config passed to the supervised `eland-notify` relay |
 | `--listen` | `127.0.0.1:18090` | MCP HTTP listener; empty disables MCP |
 | `--interval` | `30s` | scan cadence |
 | `--stale-after` | `40s` | age after which a liveness/supervision row is unobservable |
