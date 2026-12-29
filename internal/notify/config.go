@@ -126,15 +126,10 @@ func LoadConfig(path string) (Config, error) {
 	return config, nil
 }
 
-// WriteConfig writes the designation config atomically with 0600 permissions.
-func WriteConfig(path string, config Config) (Config, error) {
-	if strings.TrimSpace(path) == "" {
-		defaultPath, err := DefaultConfigPath()
-		if err != nil {
-			return Config{}, err
-		}
-		path = defaultPath
-	}
+// PrepareConfig applies defaults (version, default password file, current
+// updated timestamp when empty) and validates the result before any write or
+// designation side effect.
+func PrepareConfig(config Config) (Config, error) {
 	if config.Version == 0 {
 		config.Version = 1
 	}
@@ -149,6 +144,22 @@ func WriteConfig(path string, config Config) (Config, error) {
 		config.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	}
 	if err := config.Validate(); err != nil {
+		return Config{}, err
+	}
+	return config, nil
+}
+
+// WriteConfig writes the designation config atomically with 0600 permissions.
+func WriteConfig(path string, config Config) (Config, error) {
+	if strings.TrimSpace(path) == "" {
+		defaultPath, err := DefaultConfigPath()
+		if err != nil {
+			return Config{}, err
+		}
+		path = defaultPath
+	}
+	config, err := PrepareConfig(config)
+	if err != nil {
 		return Config{}, err
 	}
 	encoded, err := json.MarshalIndent(config, "", "  ")

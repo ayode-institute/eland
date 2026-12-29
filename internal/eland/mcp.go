@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/ayode-institute/eland/internal/notify"
 	viewpkg "github.com/ayode-institute/eland/internal/view"
@@ -611,19 +612,26 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 		return toolResult(renderHartebeestStops(results), map[string]any{"results": results}), nil
 	case "designate_opencode_session":
 		var arguments struct {
-			SessionID    string `json:"session_id"`
-			ServerURL    string `json:"server_url"`
-			PasswordFile string `json:"password_file"`
-			Enabled      *bool  `json:"enabled"`
-			UpdatedBy    string `json:"updated_by"`
+			SessionID      string `json:"session_id"`
+			ServerURL      string `json:"server_url"`
+			PasswordFile   string `json:"password_file"`
+			Enabled        *bool  `json:"enabled"`
+			UpdatedBy      string `json:"updated_by"`
+			ForceBootstrap bool   `json:"force_bootstrap"`
 		}
 		if err := decodeStrict(call.Arguments, &arguments); err != nil {
 			return mcpToolResult{}, err
+		}
+		role, err := notify.LoadDispatcherRole("")
+		if err != nil {
+			return toolResultError("designate_opencode_session failed: dispatcher role: " + err.Error()), nil
 		}
 		path, err := notify.DefaultConfigPath()
 		if err != nil {
 			return mcpToolResult{}, err
 		}
+		previous, previousErr := notify.LoadConfig(path)
+		previousLoaded := previousErr == nil
 		config := notify.Config{
 			Version: 1, Enabled: true,
 			SessionID: strings.TrimSpace(arguments.SessionID), ServerURL: strings.TrimSpace(arguments.ServerURL),
@@ -632,13 +640,69 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 		if arguments.Enabled != nil {
 			config.Enabled = *arguments.Enabled
 		}
+		changed := !previousLoaded || previous.SessionID != config.SessionID || previous.Enabled != config.Enabled
+		if !changed && previous.UpdatedAt != "" {
+			config.UpdatedAt = previous.UpdatedAt
+		}
+		config, err = notify.PrepareConfig(config)
+		if err != nil {
+			return toolResultError("designate_opencode_session failed: " + err.Error()), nil
+		}
+		bootstrap := config.Enabled && (changed || arguments.ForceBootstrap)
+		if bootstrap {
+			if server.launchQueue == nil {
+				return toolResultError("designate_opencode_session failed: launch queue is disabled; dispatcher bootstrap cannot be published"), nil
+			}
+			if strings.TrimSpace(server.launchQueue.NotificationDir()) == "" {
+				return toolResultError("designate_opencode_session failed: notification directory is disabled; dispatcher bootstrap cannot be published"), nil
+			}
+		}
+		// Clear the old session's pending packets before the new designation is
+		// visible to the relay, so it can never deliver them to the new session.
+		if changed && server.launchQueue != nil && server.launchQueue.NotificationDir() != "" {
+			if err := server.launchQueue.ClearPendingNotifications(); err != nil {
+				return toolResultError("designate_opencode_session failed: clear pending notifications: " + err.Error()), nil
+			}
+		}
 		written, err := notify.WriteConfig(path, config)
 		if err != nil {
 			return toolResultError("designate_opencode_session failed: " + err.Error()), nil
 		}
+		bootstrapEventID := ""
+		if bootstrap {
+			occurred := time.Now().UTC()
+			if designated, parseErr := time.Parse(time.RFC3339Nano, written.UpdatedAt); parseErr == nil && occurred.Before(designated) {
+				occurred = designated
+			}
+			event := notify.Event{
+				Version: notify.EventVersion, OccurredAt: occurred.Format(time.RFC3339Nano), Type: notify.EventSessionDesignated,
+				Summary:        fmt.Sprintf("You are the designated Eland dispatcher (%s). Read %s before handling issue notifications.", role.Role, role.InstructionsPath),
+				RequiresAction: true,
+				Details: map[string]any{
+					"sessionId":        written.SessionID,
+					"role":             role.Role,
+					"specialAgent":     role.SpecialAgent,
+					"instructionsPath": role.InstructionsPath,
+					"roleConfigPath":   role.ConfigPath,
+					"configPath":       path,
+				},
+				Refs: map[string]string{
+					"instructions": role.InstructionsPath,
+					"roleConfig":   role.ConfigPath,
+					"designation":  path,
+				},
+			}
+			packetPath, publishErr := server.launchQueue.PublishNotification(event)
+			if publishErr != nil {
+				return toolResultError(fmt.Sprintf("designate_opencode_session failed: config written at %s but dispatcher bootstrap could not be published: %v; retry with force_bootstrap=true", path, publishErr)), nil
+			}
+			bootstrapEventID = strings.TrimSuffix(filepath.Base(packetPath), ".json")
+		}
 		return toolResult("designated OpenCode session", map[string]any{
 			"configPath": path, "enabled": written.Enabled, "sessionId": written.SessionID,
 			"serverUrl": written.ServerURL, "passwordFile": written.PasswordFile, "updatedAt": written.UpdatedAt,
+			"role": role.Role, "specialAgent": role.SpecialAgent, "instructionsPath": role.InstructionsPath,
+			"bootstrap": bootstrap, "bootstrapEventId": bootstrapEventID,
 		}), nil
 	default:
 		if result, handled, err := server.callViewTool(call.Name, call.Arguments); handled {
@@ -941,15 +1005,16 @@ func mcpTools() []mcpTool {
 		},
 		{
 			Name:        "designate_opencode_session",
-			Description: "Write or update ~/.config/eland/opencode/config.json to designate the OpenCode session that receives Eland notification packets. The config records the session id, OpenCode server URL, password file reference, enabled flag and updated timestamp; no inherited OPENCODE environment is used.",
+			Description: "Write or update ~/.config/eland/opencode/config.json to designate the OpenCode session that receives Eland notification packets. Validates the operator dispatcher role in ~/.config/eland/agent-dispatcher, clears pending packets and emits a dispatcher.session_designated bootstrap when the designated session changes, and records the session id, OpenCode server URL, password file reference, enabled flag and updated timestamp; no inherited OPENCODE environment is used.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"session_id":    map[string]any{"type": "string", "description": "OpenCode session id (ses_...)"},
-					"server_url":    map[string]any{"type": "string", "description": "Loopback OpenCode server URL, for example http://127.0.0.1:49374"},
-					"password_file": map[string]any{"type": "string", "description": "Optional absolute path to the OpenCode service password file; defaults to ~/.config/opencode/service.json"},
-					"enabled":       map[string]any{"type": "boolean", "description": "Enable notifications for this session (default true)"},
-					"updated_by":    map[string]any{"type": "string", "description": "Optional human or operator identity recorded with the designation"},
+					"session_id":      map[string]any{"type": "string", "description": "OpenCode session id (ses_...)"},
+					"server_url":      map[string]any{"type": "string", "description": "Loopback OpenCode server URL, for example http://127.0.0.1:49374"},
+					"password_file":   map[string]any{"type": "string", "description": "Optional absolute path to the OpenCode service password file; defaults to ~/.config/opencode/service.json"},
+					"enabled":         map[string]any{"type": "boolean", "description": "Enable notifications for this session (default true)"},
+					"updated_by":      map[string]any{"type": "string", "description": "Optional human or operator identity recorded with the designation"},
+					"force_bootstrap": map[string]any{"type": "boolean", "description": "Publish another dispatcher.session_designated bootstrap even when the session is already designated"},
 				},
 				"required":             []string{"session_id", "server_url"},
 				"additionalProperties": false,

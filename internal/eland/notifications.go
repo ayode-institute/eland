@@ -32,6 +32,47 @@ func (q *LaunchQueue) SetNotificationDir(dir string) error {
 	return nil
 }
 
+// NotificationDir returns the configured notification directory, or an empty
+// string when notifications are disabled.
+func (q *LaunchQueue) NotificationDir() string {
+	if q == nil {
+		return ""
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.notifications == nil {
+		return ""
+	}
+	return q.notifications.Dir()
+}
+
+// ClearPendingNotifications removes every pending packet under the queue lock.
+func (q *LaunchQueue) ClearPendingNotifications() error {
+	if q == nil {
+		return fmt.Errorf("launch queue is disabled")
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.notifications == nil {
+		return fmt.Errorf("notifications are disabled")
+	}
+	return notify.ClearPending(q.notifications.Dir())
+}
+
+// PublishNotification writes one event packet through the queue's notification
+// writer.
+func (q *LaunchQueue) PublishNotification(event notify.Event) (string, error) {
+	if q == nil {
+		return "", fmt.Errorf("launch queue is disabled")
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.notifications == nil {
+		return "", fmt.Errorf("notifications are disabled")
+	}
+	return q.notifications.Write(event)
+}
+
 // notifyTransitionLocked writes one transient event for a meaningful queue
 // transition. Repeated lease renewals and position-only refreshes do not write.
 func (q *LaunchQueue) notifyTransitionLocked(previous, next LaunchEntry) {
