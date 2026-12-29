@@ -548,25 +548,44 @@ An absent file means zero jobs.
 ```json
 {
   "version": 1,
-  "jobs": [
-    {
-      "schedule": "*/5 * * * *",
-      "path": "/home/operator/bin/example-job.sh",
-      "logPath": "/home/operator/eland/logs/example-job.log"
-    }
-  ]
+  "jobs": {
+    "logPath": "/home/operator/eland/logs/jobs.jsonl",
+    "jobs": [
+      {
+        "schedule": "*/5 * * * *",
+        "executable": "/home/operator/bin/example-job.sh",
+        "arguments": ["--at", "${utcTimestamp}"],
+        "logPath": "/home/operator/eland/logs/example-${utcTimestamp}.log"
+      }
+    ]
+  }
 }
 ```
 
-`jobs` may contain any number of entries, including none. Each entry declares:
+The `jobs` node is an object with a required `logPath` and a `jobs` array that
+may contain any number of entries, including none:
 
-- `schedule` — a standard five-field crontab expression
+- `jobs.logPath` — a clean absolute path to a JSONL lifecycle log. Eland appends
+  one JSON row when each job starts and one when it completes; completion rows
+  include `exitCode` (and `pid`, plus `error` when non-zero). Each row also
+  carries `event` (`started` or `completed`), `time`, `schedule`, `executable`,
+  `arguments` and the expanded job `logPath`.
+- `jobs.jobs[].schedule` — a standard five-field crontab expression
   (`minute hour day-of-month month day-of-week`), supporting `*`, comma lists,
   inclusive ranges, steps and month/weekday names;
-- `path` — a clean absolute path to the executable script or program (a leading
-  `~/` is expanded);
-- `logPath` — a clean absolute path where the job's stdout and stderr are both
-  appended (a leading `~/` is expanded; missing parent directories are created).
+- `jobs.jobs[].executable` — a clean absolute path to an executable regular
+  file (a leading `~/` is expanded). A missing or non-executable target is
+  refused and never launched;
+- `jobs.jobs[].arguments` — an array of literal arguments passed to the
+  executable (optional/empty allowed);
+- `jobs.jobs[].logPath` — a clean absolute path where the job's stdout and
+  stderr are both appended (a leading `~/` is expanded; missing parent
+  directories are created).
+
+Both `jobs.jobs[].logPath` and every entry in `jobs.jobs[].arguments` accept the
+`${utcTimestamp}` placeholder. It is resolved at invocation time (not at config
+load time) as RFC 3339 in UTC with exactly six digits of microsecond precision,
+for example `2026-12-29T20:35:01.123456Z`.
 
 The daemon reads the file at startup and watches it while running. When the
 file changes it re-reads it and replaces the job set, so additions, edits and
@@ -921,7 +940,7 @@ configuration and runtime policy live under `$XDG_CONFIG_HOME/hartebeest/`
 | `~/.config/eland/registry.json` | Eland | the Sassaby registry: `version` (must be 1), `registryDirectory`, optional `storageRoot` and `projects[]`, an optional `mount` block (`ensure`, `sassaby`, `sourceDirectory`, `controlSocket`, `maxPadding`, `maxBytes`, `waitSeconds`, `logPath`) and an optional `queue` block (`ensure`, `binary`, `storeRoot`, `concurrency`, `pidFile`, `logPath`, `waitMillis`). With `mount.ensure`, Eland starts the mount and waits for the kernel to report `fuse.sassaby`; without it, a non-mounted root is reported and Eland continues only when the operator manages the mount elsewhere. `queue.ensure` requires at least one project handler and a Sassaby control socket (`mount.controlSocket`, or derived when `mount.ensure` is true), which Eland passes to the Nyala worker as `--sassaby-socket`. |
 | `~/.config/eland/assistant.json` | Eland | optional assistant sessions: `version` (must be 1) and an `assistant` object (`enabled`, `role`, `model`, `effort`, `agents`, `report`, `roleDocument`, `access`, `turnTimeout`, `maxTurns`, `klipspringer`). Disabled when absent; invalid or read-only configuration is refused. |
 | `~/.config/eland/agent-dispatcher/config.json` | Eland designation | operator-owned dispatcher role package: `version` (1), `role`, explicit `specialAgent` (`dispatcher`), and relative `instructions` path. The referenced document must be a non-empty regular file inside `~/.config/eland/agent-dispatcher/`. |
-| `~/.config/eland/jobs/config.json` | Eland | scheduled jobs: `version` (must be 1) and a `jobs` array (possibly empty), each with a crontab-format `schedule`, an executable `path`, and a `logPath` destination for stdout and stderr. Missing means zero jobs; changes are watched and re-read without restarting the daemon. |
+| `~/.config/eland/jobs/config.json` | Eland | scheduled jobs: `version` (must be 1) and a `jobs` object with a `logPath` for the JSONL start/completion lifecycle log (completion rows include `exitCode`) and a `jobs` array (possibly empty) of entries with a crontab-format `schedule`, executable `executable` path, `arguments` array, and job `logPath` for stdout and stderr; `${utcTimestamp}` is interpolated at invocation time in job `logPath` and `arguments`. Missing means zero jobs; changes are watched and re-read without restarting the daemon. |
 | `~/.config/eland/opencode/config.json` | `eland-notify` | designated OpenCode notification session: `version` (1), `enabled`, `sessionId`, loopback `serverUrl`, `passwordFile` and `updatedAt`; written by the `designate_opencode_session` MCP tool. |
 | `~/.config/hartebeest/runtime.json` | Hartebeest | the local runtime policy: `tmpRoot`, a `binaries` block (`klipspringer`, `blesbok`, `opencode`) and ordered `childEnvironment` entries. Optional; absent means the built-in defaults. |
 

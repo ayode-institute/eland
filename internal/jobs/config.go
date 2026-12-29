@@ -16,25 +16,39 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // ConfigVersion is the supported scheduled-jobs config version.
 const ConfigVersion = 1
 
+// TimestampVariable is the invocation-time placeholder expanded in a job's
+// logPath and arguments.
+const TimestampVariable = "${utcTimestamp}"
+
 // ErrConfig classifies every scheduled-jobs configuration Eland refuses.
 var ErrConfig = errors.New("jobs configuration refused")
 
-// Config is the operator's scheduled-jobs configuration. Jobs may be empty.
+// Config is the operator's scheduled-jobs configuration.
 type Config struct {
-	Version int   `json:"version"`
-	Jobs    []Job `json:"jobs"`
+	Version int        `json:"version"`
+	Jobs    JobsConfig `json:"jobs"`
 }
 
-// Job is one scheduled script, its crontab expression and its log destination.
+// JobsConfig is the top-level jobs node: the lifecycle JSONL log destination
+// and the job definitions. Jobs may be empty.
+type JobsConfig struct {
+	LogPath string `json:"logPath"`
+	Jobs    []Job  `json:"jobs"`
+}
+
+// Job is one scheduled script, its crontab expression, arguments and log
+// destination.
 type Job struct {
-	Schedule string `json:"schedule"`
-	Path     string `json:"path"`
-	LogPath  string `json:"logPath"`
+	Schedule   string   `json:"schedule"`
+	Executable string   `json:"executable"`
+	Arguments  []string `json:"arguments"`
+	LogPath    string   `json:"logPath"`
 }
 
 // DefaultConfigPath returns the operator's scheduled-jobs config file, honoring
@@ -78,30 +92,50 @@ func ParseConfig(raw []byte, path string) (Config, error) {
 	if config.Version != ConfigVersion {
 		return Config{}, fmt.Errorf("%w: %s: version must be %d", ErrConfig, path, ConfigVersion)
 	}
-	if config.Jobs == nil {
-		config.Jobs = []Job{}
+	logPath, err := cleanConfiguredPath(config.Jobs.LogPath)
+	if err != nil {
+		return Config{}, fmt.Errorf("%w: %s: jobs.logPath %v", ErrConfig, path, err)
 	}
-	for index := range config.Jobs {
-		job := &config.Jobs[index]
+	config.Jobs.LogPath = logPath
+	if config.Jobs.Jobs == nil {
+		config.Jobs.Jobs = []Job{}
+	}
+	for index := range config.Jobs.Jobs {
+		job := &config.Jobs.Jobs[index]
 		job.Schedule = strings.TrimSpace(job.Schedule)
 		if job.Schedule == "" {
-			return Config{}, fmt.Errorf("%w: %s: jobs[%d].schedule is required", ErrConfig, path, index)
+			return Config{}, fmt.Errorf("%w: %s: jobs.jobs[%d].schedule is required", ErrConfig, path, index)
 		}
 		if _, err := ParseSchedule(job.Schedule); err != nil {
-			return Config{}, fmt.Errorf("%w: %s: jobs[%d].schedule: %v", ErrConfig, path, index, err)
+			return Config{}, fmt.Errorf("%w: %s: jobs.jobs[%d].schedule: %v", ErrConfig, path, index, err)
 		}
-		pathValue, err := cleanConfiguredPath(job.Path)
+		executable, err := cleanConfiguredPath(job.Executable)
 		if err != nil {
-			return Config{}, fmt.Errorf("%w: %s: jobs[%d].path %v", ErrConfig, path, index, err)
+			return Config{}, fmt.Errorf("%w: %s: jobs.jobs[%d].executable %v", ErrConfig, path, index, err)
 		}
-		job.Path = pathValue
-		logValue, err := cleanConfiguredPath(job.LogPath)
+		job.Executable = executable
+		if job.Arguments == nil {
+			job.Arguments = []string{}
+		}
+		jobLogPath, err := cleanConfiguredPath(job.LogPath)
 		if err != nil {
-			return Config{}, fmt.Errorf("%w: %s: jobs[%d].logPath %v", ErrConfig, path, index, err)
+			return Config{}, fmt.Errorf("%w: %s: jobs.jobs[%d].logPath %v", ErrConfig, path, index, err)
 		}
-		job.LogPath = logValue
+		job.LogPath = jobLogPath
 	}
 	return config, nil
+}
+
+// FormatUTCTimestamp formats an instant as RFC 3339 in UTC with exactly six
+// digits of microsecond precision.
+func FormatUTCTimestamp(t time.Time) string {
+	return t.UTC().Format("2006-01-02T15:04:05.000000Z07:00")
+}
+
+// InterpolateTimestamp replaces every ${utcTimestamp} occurrence with the
+// invocation timestamp.
+func InterpolateTimestamp(value string, at time.Time) string {
+	return strings.ReplaceAll(value, TimestampVariable, FormatUTCTimestamp(at))
 }
 
 // cleanConfiguredPath requires a clean absolute path, expanding a leading ~/.

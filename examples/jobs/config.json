@@ -1,10 +1,14 @@
 {
   "version": 1,
-  "jobs": [
-    {
-      "schedule": "*/5 * * * *",
-      "path": "/home/operator/bin/example-job.sh",
-      "logPath": "/home/operator/eland/logs/example-job.log"
-    }
-  ]
+  "jobs": {
+    "logPath": "/home/operator/eland/logs/jobs.jsonl",
+    "jobs": [
+      {
+        "schedule": "*/5 * * * *",
+        "executable": "/home/operator/bin/example-job.sh",
+        "arguments": ["--at", "${utcTimestamp}"],
+        "logPath": "/home/operator/eland/logs/example-${utcTimestamp}.log"
+      }
+    ]
+  }
 }
