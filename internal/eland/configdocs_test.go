@@ -28,9 +28,17 @@ func TestReadmeNamesEveryConfigurationFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	readme := string(raw)
-	for _, name := range []string{"runtime.json", "registry.json"} {
+	for _, name := range []string{
+		"runtime.json",
+		"registry.json",
+		"~/.config/eland/registry.json",
+		"~/.config/hartebeest/runtime.json",
+	} {
 		if !strings.Contains(readme, name) {
 			t.Errorf("README does not name the configuration %q", name)
 		}
+	}
+	if strings.Contains(readme, "~/.config/eland/runtime.json") {
+		t.Error("README still documents the deprecated ~/.config/eland/runtime.json path")
 	}
 }
