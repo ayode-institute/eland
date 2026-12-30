@@ -789,6 +789,8 @@ and storage root.
 | `list_instances` | none | Running Klipspringer list: `liveKey`, issue, step, instance, agent, `targetPid`/`supervisorPid`, verdict (including `paused`), leaf, `readyFile`, `stateDir`/`stateSource`, `paused`, Sassaby `controlState`/`controlPendingOn`, route `routeState`/`routeOutcome`, and the fresh nested `status` collected through Hartebeest from Klipspringer and Blesbok |
 | `start_instance` | `run` or `route`; optional `log_path`, `queue`, `issue`, `priority`, `requiredResources`, `operation`, `dependsOn`, `wakeWhen`, `decision_file`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Starts one **Hartebeest** run (or resumes it with `decision_file`), or enqueues it when `queue` is true |
 | `list_queue` | none | Every ticket with `status` (`queued`, `running`, `suspended`, `terminal`), machine `state` and `stateKind`, nested `suspension` or `terminal`, issue, required resources, blockers, position and attempts; unfinished entries come first and terminal rows stay visible |
+| `list_queues` | none | Read-only list of every queue in use by this Eland instance: the launch queue, Nyala work queues and Nyala dead-letter queues, with depth, inflight/live-lease counts, dead-letter count, availability and oldest enqueue time |
+| `get_queue_messages` | `queue` | Every message in the selected queue in queue order (head first for work queues, stored order for dead-letter queues, ticket order for launch), with state/lease/attempt metadata and the complete stored JSON document |
 | `enqueue_run` | `run`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation`, `dependsOn`, `wakeWhen`, `decision_file`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Enqueues a run resume, or resumes a suspended ticket in place with `decision_file`; a duplicate unfinished request for the issue returns the existing ticket, and an explicit new attempt supersedes it |
 | `enqueue_route` | `route`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation`, `dependsOn`, `wakeWhen`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Enqueues a new accepted route; a duplicate unfinished request for the issue returns the existing ticket, and an explicit new attempt supersedes it |
 | `enqueue_issue` | `issue`, `prompt_file`, `cwd`, `config`, `machine`, `state_root`; optional `title`, `description`, `context_file`, `surface_manifest`, `provider_id`, `report`, `max_duration`, `priority`, `log_path`, `operation`, `dependsOn`, `wakeWhen`, `newAttempt`, `reopen` | Admits one issue for route authoring; on an accepted route it creates the route ticket for the same issue, and on a refusal it suspends the authoring ticket with `reason: decision`. Optional `title` and `description` are recorded on the authoring ticket as issue metadata |
@@ -904,7 +906,8 @@ JSON `structuredContent`, with `view_schemas` serving the JSON Schemas that Orib
 validates against. The tools cover the live fleet view, one issue's full view,
 liveness checks, current and historical questions, agent/run indexes,
 interventions, per-row records/logs/history/journal/analysis/graph, the
-suspended answer context, and scheduled jobs with their execution logs. `remove_terminal_link` is the only registry mutation
+suspended answer context, scheduled jobs with their execution logs, and
+read-only queue/dead-letter inspection. `remove_terminal_link` is the only registry mutation
 exposed to Oribi; it removes a terminal acknowledgement link (`_succeeded` or
 `_closed`) and, when that link is absent for a terminal leaf, clears the leaf's
 stale `_attention` or `_waiting` link. Legacy verify flags are retired: `eland

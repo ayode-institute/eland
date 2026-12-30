@@ -9,4 +9,7 @@ require (
 	golang.org/x/term v0.28.0
 )
 
-require golang.org/x/sys v0.29.0 // indirect
+require (
+	github.com/ayode-institute/nyala v0.0.0-20261230031352-faedcd85a5d5 // indirect
+	golang.org/x/sys v0.29.0 // indirect
+)

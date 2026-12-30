@@ -27,7 +27,7 @@ func viewTools() []string {
 		"list_interventions", "get_issue_record", "get_log", "get_history_stat",
 		"get_journal_entry", "get_issue_analysis", "get_issue_graph", "get_mcp_servers",
 		"get_answer_context", "remove_terminal_link",
-		"get_scheduled_jobs", "get_scheduled_job_logs",
+		"get_scheduled_jobs", "get_scheduled_job_logs", "list_queues", "get_queue_messages",
 	}
 }
 
