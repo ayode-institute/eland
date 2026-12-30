@@ -111,6 +111,19 @@ func viewSchemas() map[string]any {
 			"get_mcp_servers":      objectSchema([]string{"servers"}, map[string]any{"servers": map[string]any{"type": "array"}}),
 			"get_answer_context":   objectSchema([]string{"entry", "escalation"}, map[string]any{"entry": map[string]any{"type": "object"}, "escalation": varSchema, "reference": map[string]any{"type": "string"}}),
 			"remove_terminal_link": objectSchema([]string{"removed", "bucket", "key"}, map[string]any{"removed": map[string]any{"type": "boolean"}, "bucket": map[string]any{"type": "string"}, "key": map[string]any{"type": "string"}}),
+			"get_scheduled_jobs": objectSchema([]string{"enabled", "jobs", "executions", "offset", "limit", "total", "hasMore"}, map[string]any{
+				"enabled": map[string]any{"type": "boolean"}, "configPath": map[string]any{"type": "string"}, "eventLogPath": map[string]any{"type": "string"},
+				"readAt": map[string]any{"type": "string"}, "job": map[string]any{"type": "string"},
+				"jobs": map[string]any{"type": "array"}, "executions": map[string]any{"type": "array"},
+				"offset": map[string]any{"type": "number"}, "limit": map[string]any{"type": "number"}, "total": map[string]any{"type": "number"}, "hasMore": map[string]any{"type": "boolean"},
+			}),
+			"get_scheduled_job_logs": objectSchema([]string{"jobId", "jobIndex", "executionId", "running", "stdout", "stderr"}, map[string]any{
+				"jobId": map[string]any{"type": "string"}, "jobIndex": map[string]any{"type": "number"}, "executionId": map[string]any{"type": "string"},
+				"startedAt": map[string]any{"type": "string"}, "completedAt": map[string]any{"type": "string"}, "running": map[string]any{"type": "boolean"},
+				"exitCode": map[string]any{"type": "number"}, "error": map[string]any{"type": "string"},
+				"logPath": map[string]any{"type": "string"}, "stdoutPath": map[string]any{"type": "string"}, "stderrPath": map[string]any{"type": "string"},
+				"stdout": map[string]any{"type": "string"}, "stderr": map[string]any{"type": "string"}, "combined": map[string]any{"type": "string"},
+			}),
 		},
 	}
 }

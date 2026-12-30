@@ -568,8 +568,9 @@ may contain any number of entries, including none:
 - `jobs.logPath` — a clean absolute path to a JSONL lifecycle log. Eland appends
   one JSON row when each job starts and one when it completes; completion rows
   include `exitCode` (and `pid`, plus `error` when non-zero). Each row also
-  carries `event` (`started` or `completed`), `time`, `schedule`, `executable`,
-  `arguments` and the expanded job `logPath`.
+  carries `event` (`started` or `completed`), `time`, `jobId`, `executionId`,
+  `schedule`, `executable`, `arguments`, the expanded job `logPath`, and the
+  execution's `stdoutPath` and `stderrPath` sidecars.
 - `jobs.jobs[].schedule` — a standard five-field crontab expression
   (`minute hour day-of-month month day-of-week`), supporting `*`, comma lists,
   inclusive ranges, steps and month/weekday names;
@@ -580,7 +581,9 @@ may contain any number of entries, including none:
   executable (optional/empty allowed);
 - `jobs.jobs[].logPath` — a clean absolute path where the job's stdout and
   stderr are both appended (a leading `~/` is expanded; missing parent
-  directories are created).
+  directories are created). The same invocation also writes separate
+  `<logPath>.stdout` and `<logPath>.stderr` sidecar files so one execution's
+  streams can be reviewed independently.
 
 Both `jobs.jobs[].logPath` and every entry in `jobs.jobs[].arguments` accept the
 `${utcTimestamp}` placeholder. It is resolved at invocation time (not at config
@@ -594,6 +597,15 @@ malformed file is refused and logged while the last valid job set stays active.
 A matching job fires at most once per minute. Schedules are matched in the
 daemon's local time. Job start, completion and exit errors are also recorded in
 the Eland daemon log; `--once` runs do not start scheduled jobs.
+
+The MCP tool `get_scheduled_jobs` queries the configured jobs with each job's
+`id`, `index`, `schedule`, `executable`, `arguments`, `logPath` template,
+`mostRecentRun`, `nextScheduledRun` and `mostRecentExitCode`; it returns the
+executions list newest first and pages it with `limit` (default 20, maximum
+200) and `offset`, optionally narrowed by `job` (id, 1-based index or executable
+path). `get_scheduled_job_logs` takes `job` and `execution` and returns that
+execution's `stdout` and `stderr` (or `combined` for an older execution without
+sidecar files).
 
 ## Local state and fallback
 
@@ -888,8 +900,8 @@ Eland is the human-facing read API for the fleet registry and storage tree. The
 JSON `structuredContent`, with `view_schemas` serving the JSON Schemas that Oribi
 validates against. The tools cover the live fleet view, one issue's full view,
 liveness checks, current and historical questions, agent/run indexes,
-interventions, per-row records/logs/history/journal/analysis/graph, and the
-suspended answer context. `remove_terminal_link` is the only registry mutation
+interventions, per-row records/logs/history/journal/analysis/graph, the
+suspended answer context, and scheduled jobs with their execution logs. `remove_terminal_link` is the only registry mutation
 exposed to Oribi; it removes a terminal acknowledgement link (`_succeeded` or
 `_closed`) and, when that link is absent for a terminal leaf, clears the leaf's
 stale `_attention` or `_waiting` link. Legacy verify flags are retired: `eland
