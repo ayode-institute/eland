@@ -117,6 +117,13 @@ func viewSchemas() map[string]any {
 				"jobs": map[string]any{"type": "array"}, "executions": map[string]any{"type": "array"},
 				"offset": map[string]any{"type": "number"}, "limit": map[string]any{"type": "number"}, "total": map[string]any{"type": "number"}, "hasMore": map[string]any{"type": "boolean"},
 			}),
+			"list_queues": objectSchema([]string{"enabled", "readAt", "queues"}, map[string]any{
+				"enabled": map[string]any{"type": "boolean"}, "storeRoot": map[string]any{"type": "string"}, "readAt": map[string]any{"type": "string"},
+				"error": map[string]any{"type": "string"}, "queues": map[string]any{"type": "array"},
+			}),
+			"get_queue_messages": objectSchema([]string{"queue", "readAt", "messages"}, map[string]any{
+				"queue": map[string]any{"type": "object"}, "readAt": map[string]any{"type": "string"}, "messages": map[string]any{"type": "array"},
+			}),
 			"get_scheduled_job_logs": objectSchema([]string{"jobId", "jobIndex", "executionId", "running", "stdout", "stderr"}, map[string]any{
 				"jobId": map[string]any{"type": "string"}, "jobIndex": map[string]any{"type": "number"}, "executionId": map[string]any{"type": "string"},
 				"startedAt": map[string]any{"type": "string"}, "completedAt": map[string]any{"type": "string"}, "running": map[string]any{"type": "boolean"},
