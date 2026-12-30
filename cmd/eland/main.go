@@ -186,8 +186,10 @@ func run() int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	var jobsScheduler *jobs.Scheduler
 	if !*once && strings.TrimSpace(*jobsConfigPath) != "" {
-		jobsScheduler, jobsErr := jobs.NewScheduler(jobs.Options{
+		var jobsErr error
+		jobsScheduler, jobsErr = jobs.NewScheduler(jobs.Options{
 			ConfigPath: *jobsConfigPath,
 			Logger:     log.Default(),
 		})
@@ -328,7 +330,7 @@ func run() int {
 			return 2
 		}
 		server = &http.Server{
-			Handler:           eland.NewMCPHandlerWithAssistant(controller, hartebeestController, queue, assistantService),
+			Handler:           eland.NewMCPHandlerWithJobs(controller, hartebeestController, queue, assistantService, jobsScheduler),
 			ReadHeaderTimeout: 15 * time.Second,
 		}
 		go func() {

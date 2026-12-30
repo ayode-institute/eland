@@ -90,6 +90,23 @@ func (s Schedule) Matches(t time.Time) bool {
 	}
 }
 
+// Next returns the earliest matching minute strictly after after. The schedule
+// is evaluated in after's location, the same location the daemon uses for its
+// matching. A schedule that cannot match within five years returns the zero
+// time.
+func (s Schedule) Next(after time.Time) time.Time {
+	location := after.Location()
+	current := time.Date(after.Year(), after.Month(), after.Day(), after.Hour(), after.Minute(), 0, 0, location).Add(time.Minute)
+	limit := current.AddDate(5, 0, 0)
+	for !current.After(limit) {
+		if s.Matches(current) {
+			return current
+		}
+		current = current.Add(time.Minute)
+	}
+	return time.Time{}
+}
+
 var monthNames = map[string]int{
 	"JAN": 1, "FEB": 2, "MAR": 3, "APR": 4, "MAY": 5, "JUN": 6,
 	"JUL": 7, "AUG": 8, "SEP": 9, "OCT": 10, "NOV": 11, "DEC": 12,

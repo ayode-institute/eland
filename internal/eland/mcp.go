@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	jobspkg "github.com/ayode-institute/eland/internal/jobs"
 	"github.com/ayode-institute/eland/internal/notify"
 	viewpkg "github.com/ayode-institute/eland/internal/view"
 )
@@ -37,6 +38,7 @@ type mcpHandler struct {
 	launchQueue *LaunchQueue
 	assistant   *AssistantService
 	view        *viewpkg.Service
+	jobs        *jobspkg.Scheduler
 }
 
 type jsonRPCRequest struct {
@@ -88,7 +90,13 @@ func NewMCPHandler(controller *Controller, hartebeest *HartebeestController, lau
 // NewMCPHandlerWithAssistant returns the MCP handler with the optional
 // Eland-owned assistant session service attached.
 func NewMCPHandlerWithAssistant(controller *Controller, hartebeest *HartebeestController, launchQueue *LaunchQueue, assistant *AssistantService) http.Handler {
-	server := &mcpHandler{controller: controller, hartebeest: hartebeest, launchQueue: launchQueue, assistant: assistant}
+	return NewMCPHandlerWithJobs(controller, hartebeest, launchQueue, assistant, nil)
+}
+
+// NewMCPHandlerWithJobs returns the MCP handler with the optional assistant
+// service and operator-scheduled-jobs scheduler attached.
+func NewMCPHandlerWithJobs(controller *Controller, hartebeest *HartebeestController, launchQueue *LaunchQueue, assistant *AssistantService, jobs *jobspkg.Scheduler) http.Handler {
+	server := &mcpHandler{controller: controller, hartebeest: hartebeest, launchQueue: launchQueue, assistant: assistant, jobs: jobs}
 	if controller != nil && controller.monitor != nil {
 		server.view = viewpkg.NewService(controller.monitor.cfg.Root, controller.monitor.cfg.StorageRoot)
 	}
@@ -705,6 +713,9 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 			"bootstrap": bootstrap, "bootstrapEventId": bootstrapEventID,
 		}), nil
 	default:
+		if result, handled, err := server.callJobTool(call.Name, call.Arguments); handled {
+			return result, err
+		}
 		if result, handled, err := server.callViewTool(call.Name, call.Arguments); handled {
 			return result, err
 		}
@@ -1021,7 +1032,8 @@ func mcpTools() []mcpTool {
 			},
 		},
 	}
-	return append(tools, viewToolDefinitions()...)
+	tools = append(tools, viewToolDefinitions()...)
+	return append(tools, jobToolDefinitions()...)
 }
 
 func emptySchema() map[string]any {

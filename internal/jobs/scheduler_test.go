@@ -289,11 +289,31 @@ func TestSchedulerWritesStdoutAndStderrAndJSONLEvents(t *testing.T) {
 	if started.PID <= 0 || started.ExitCode != nil {
 		t.Fatalf("started event pid/exitCode = %+v", started)
 	}
+	if started.JobID == "" || started.ExecutionID == "" || started.StdoutPath != jobLogPath+".stdout" || started.StderrPath != jobLogPath+".stderr" {
+		t.Fatalf("started event stream identity = %+v", started)
+	}
+	stdout, err := os.ReadFile(started.StdoutPath)
+	if err != nil {
+		t.Fatalf("read stdout sidecar: %v", err)
+	}
+	if !strings.Contains(string(stdout), "stdout-line") || strings.Contains(string(stdout), "stderr-line") {
+		t.Fatalf("stdout sidecar = %q, want only stdout", stdout)
+	}
+	stderr, err := os.ReadFile(started.StderrPath)
+	if err != nil {
+		t.Fatalf("read stderr sidecar: %v", err)
+	}
+	if !strings.Contains(string(stderr), "stderr-line") || strings.Contains(string(stderr), "stdout-line") {
+		t.Fatalf("stderr sidecar = %q, want only stderr", stderr)
+	}
 	if completed.Event != "completed" {
 		t.Fatalf("second event = %+v, want completed", completed)
 	}
 	if completed.Executable != script || completed.LogPath != jobLogPath || completed.PID != started.PID {
 		t.Fatalf("completed event = %+v", completed)
+	}
+	if completed.JobID != started.JobID || completed.ExecutionID != started.ExecutionID || completed.StdoutPath != started.StdoutPath || completed.StderrPath != started.StderrPath {
+		t.Fatalf("completed event identity = %+v, want %+v", completed, started)
 	}
 	if completed.ExitCode == nil || *completed.ExitCode != 0 {
 		t.Fatalf("completed exitCode = %v, want 0", completed.ExitCode)

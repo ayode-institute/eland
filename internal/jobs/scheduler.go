@@ -12,10 +12,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -37,6 +39,7 @@ type Options struct {
 // Invocation is one due job prepared for execution at a specific instant.
 // LogPath and Arguments have already had ${utcTimestamp} expanded.
 type Invocation struct {
+	JobID        string
 	Schedule     string
 	Executable   string
 	Arguments    []string
@@ -47,18 +50,23 @@ type Invocation struct {
 
 // Event is one JSONL row written to the jobs node's logPath.
 type Event struct {
-	Event      string   `json:"event"`
-	Time       string   `json:"time"`
-	Schedule   string   `json:"schedule"`
-	Executable string   `json:"executable"`
-	Arguments  []string `json:"arguments"`
-	LogPath    string   `json:"logPath"`
-	PID        int      `json:"pid,omitempty"`
-	ExitCode   *int     `json:"exitCode,omitempty"`
-	Error      string   `json:"error,omitempty"`
+	Event       string   `json:"event"`
+	Time        string   `json:"time"`
+	JobID       string   `json:"jobId,omitempty"`
+	ExecutionID string   `json:"executionId,omitempty"`
+	Schedule    string   `json:"schedule"`
+	Executable  string   `json:"executable"`
+	Arguments   []string `json:"arguments"`
+	LogPath     string   `json:"logPath"`
+	StdoutPath  string   `json:"stdoutPath,omitempty"`
+	StderrPath  string   `json:"stderrPath,omitempty"`
+	PID         int      `json:"pid,omitempty"`
+	ExitCode    *int     `json:"exitCode,omitempty"`
+	Error       string   `json:"error,omitempty"`
 }
 
 type scheduledJob struct {
+	id       string
 	job      Job
 	schedule Schedule
 	key      string
@@ -142,6 +150,7 @@ func (s *Scheduler) Run(ctx context.Context) {
 
 type dueJob struct {
 	job          Job
+	jobID        string
 	eventLogPath string
 }
 
@@ -164,7 +173,7 @@ func (s *Scheduler) Tick(ctx context.Context) {
 			continue
 		}
 		s.lastFired[entry.key] = minute
-		due = append(due, dueJob{job: entry.job, eventLogPath: s.eventLogPath})
+		due = append(due, dueJob{job: entry.job, jobID: entry.id, eventLogPath: s.eventLogPath})
 	}
 	s.mu.Unlock()
 	for _, item := range due {
@@ -172,22 +181,19 @@ func (s *Scheduler) Tick(ctx context.Context) {
 			return
 		}
 		invokedAt := s.now().UTC()
-		invocation := prepareInvocation(item.job, item.eventLogPath, invokedAt)
+		invocation := prepareInvocation(item.job, item.jobID, item.eventLogPath, invokedAt)
 		if err := s.launch(ctx, invocation); err != nil {
 			s.logger.Printf("eland: scheduled job %s: %v", invocation.Executable, err)
 		}
 	}
 }
 
-func prepareInvocation(job Job, eventLogPath string, at time.Time) Invocation {
-	arguments := make([]string, len(job.Arguments))
-	for index, argument := range job.Arguments {
-		arguments[index] = InterpolateTimestamp(argument, at)
-	}
+func prepareInvocation(job Job, jobID, eventLogPath string, at time.Time) Invocation {
 	return Invocation{
+		JobID:        jobID,
 		Schedule:     job.Schedule,
 		Executable:   job.Executable,
-		Arguments:    arguments,
+		Arguments:    InterpolateArguments(job.Arguments, at),
 		LogPath:      InterpolateTimestamp(job.LogPath, at),
 		InvokedAt:    at,
 		EventLogPath: eventLogPath,
@@ -238,6 +244,7 @@ func (s *Scheduler) reloadLocked() {
 			return
 		}
 		loaded = append(loaded, scheduledJob{
+			id:       JobID(job),
 			job:      job,
 			schedule: schedule,
 			key:      job.Schedule + "\x00" + job.Executable + "\x00" + job.LogPath + "\x00" + strings.Join(job.Arguments, "\x1f"),
@@ -261,27 +268,50 @@ func launchCommand(ctx context.Context, invocation Invocation, logger *log.Logge
 	if err != nil {
 		return fmt.Errorf("open log %s: %w", invocation.LogPath, err)
 	}
-	command := exec.CommandContext(ctx, invocation.Executable, invocation.Arguments...)
-	command.Stdout = logFile
-	command.Stderr = logFile
-	if err := command.Start(); err != nil {
+	stdoutPath := invocation.LogPath + ".stdout"
+	stderrPath := invocation.LogPath + ".stderr"
+	stdoutFile, err := os.OpenFile(stdoutPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
 		_ = logFile.Close()
+		return fmt.Errorf("open stdout log %s: %w", stdoutPath, err)
+	}
+	stderrFile, err := os.OpenFile(stderrPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		_ = logFile.Close()
+		_ = stdoutFile.Close()
+		return fmt.Errorf("open stderr log %s: %w", stderrPath, err)
+	}
+	closeLogs := func() {
+		_ = logFile.Close()
+		_ = stdoutFile.Close()
+		_ = stderrFile.Close()
+	}
+	command := exec.CommandContext(ctx, invocation.Executable, invocation.Arguments...)
+	command.Stdout = io.MultiWriter(logFile, stdoutFile)
+	command.Stderr = io.MultiWriter(logFile, stderrFile)
+	if err := command.Start(); err != nil {
+		closeLogs()
 		return fmt.Errorf("start %s: %w", invocation.Executable, err)
 	}
 	pid := command.Process.Pid
+	executionID := FormatUTCTimestamp(invocation.InvokedAt) + "-" + strconv.Itoa(pid)
 	appendJobEvent(invocation.EventLogPath, Event{
-		Event:      "started",
-		Time:       FormatUTCTimestamp(invocation.InvokedAt),
-		Schedule:   invocation.Schedule,
-		Executable: invocation.Executable,
-		Arguments:  append([]string{}, invocation.Arguments...),
-		LogPath:    invocation.LogPath,
-		PID:        pid,
+		Event:       "started",
+		Time:        FormatUTCTimestamp(invocation.InvokedAt),
+		JobID:       invocation.JobID,
+		ExecutionID: executionID,
+		Schedule:    invocation.Schedule,
+		Executable:  invocation.Executable,
+		Arguments:   append([]string{}, invocation.Arguments...),
+		LogPath:     invocation.LogPath,
+		StdoutPath:  stdoutPath,
+		StderrPath:  stderrPath,
+		PID:         pid,
 	}, logger)
 	logger.Printf("eland: started scheduled job %s (pid %d, log %s)", invocation.Executable, pid, invocation.LogPath)
 	go func() {
 		waitErr := command.Wait()
-		_ = logFile.Close()
+		closeLogs()
 		exitCode := 0
 		errorText := ""
 		if waitErr != nil {
@@ -293,15 +323,19 @@ func launchCommand(ctx context.Context, invocation Invocation, logger *log.Logge
 			}
 		}
 		completed := Event{
-			Event:      "completed",
-			Time:       FormatUTCTimestamp(now()),
-			Schedule:   invocation.Schedule,
-			Executable: invocation.Executable,
-			Arguments:  append([]string{}, invocation.Arguments...),
-			LogPath:    invocation.LogPath,
-			PID:        pid,
-			ExitCode:   &exitCode,
-			Error:      errorText,
+			Event:       "completed",
+			Time:        FormatUTCTimestamp(now()),
+			JobID:       invocation.JobID,
+			ExecutionID: executionID,
+			Schedule:    invocation.Schedule,
+			Executable:  invocation.Executable,
+			Arguments:   append([]string{}, invocation.Arguments...),
+			LogPath:     invocation.LogPath,
+			StdoutPath:  stdoutPath,
+			StderrPath:  stderrPath,
+			PID:         pid,
+			ExitCode:    &exitCode,
+			Error:       errorText,
 		}
 		appendJobEvent(invocation.EventLogPath, completed, logger)
 		if waitErr != nil {
