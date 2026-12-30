@@ -13,7 +13,7 @@ not people: one agent or one operator may hold more than one of them, but each
 step produces an artifact that lets the next step begin. Nothing advances on a
 promise; it advances on the named artifact.
 
-The machine in `machine.json` is the authority for the edges. This file explains
+The machine in `state-machines/repository-change.json` is the authority for the edges. This file explains
 what the artifacts mean and what a reviewer may conclude from them.
 
 The only terminal state is `closed`. `merged` is a step, never a terminal.
@@ -46,7 +46,7 @@ then the route resumes. It never becomes terminal merely because it is waiting.
 ## 0. Route planning
 
 The repository-owned `route-planner` turns the operator request into a route
-through `machine.json`. It reads the machine, the agents and roles, this
+through `state-machines/repository-change.json`. It reads the machine, the agents and roles, this
 workflow and `repository.md`. It never acts in a step. Its route starts at
 `planned`; the five steps below are the walk it plans.
 
@@ -187,4 +187,4 @@ document; do not infer them from this one.
    overrides.
 2. `.agents/repository.md` — this repository's layout, commands, and
    prerequisites.
-3. This file, then `machine.json`, then the role you are acting in.
+3. This file, then `state-machines/repository-change.json`, then the role you are acting in.

@@ -11,7 +11,7 @@ https://ayode.institute
 If any condition below is unmet, stop and name the unmet condition.
 
 - P1 The operator prompt is supplied verbatim.
-- P2 `.agents/machine.json` is present and validates.
+- P2 `.agents/state-machines/repository-change.json` is present and validates.
 - P3 `.agents/agents.json` defines every agent a state admits, including this
   repository's `route-planner`.
 - P4 `.agents/roles/` holds a role directory for every defined agent.

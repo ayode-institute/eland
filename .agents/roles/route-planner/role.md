@@ -17,7 +17,7 @@ not execute a step, change the code, or move board status.
 
 - Read the operator prompt verbatim. Never plan from a paraphrase, a summary or
   an inferred intent.
-- Read `.agents/machine.json` as the only source of states and edges. A state it
+- Read `.agents/state-machines/repository-change.json` as the only source of states and edges. A state it
   does not declare does not exist; an edge it does not declare cannot be walked.
 - Read `.agents/agents.json` and `.agents/roles/` as the only source of who may
   act. Every step names an agent the state admits and the repository defines.
