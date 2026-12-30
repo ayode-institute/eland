@@ -46,8 +46,8 @@ func TestLoadConfigParsesJobsAndExpandsHome(t *testing.T) {
 		"jobs": {
 			"logPath": "/tmp/jobs.jsonl",
 			"jobs": [
-				{"schedule": "*/5 * * * *", "executable": "~/bin/first.sh", "arguments": ["--at", "${utcTimestamp}"], "logPath": "~/logs/first-${utcTimestamp}.log"},
-				{"schedule": "0 3 * * SUN", "executable": "/usr/local/bin/second", "arguments": [], "logPath": "/var/log/second.log"}
+				{"name": "first job", "schedule": "*/5 * * * *", "executable": "~/bin/first.sh", "arguments": ["--at", "${utcTimestamp}"], "logPath": "~/logs/first-${utcTimestamp}.log"},
+				{"name": "second job", "schedule": "0 3 * * SUN", "executable": "/usr/local/bin/second", "arguments": [], "logPath": "/var/log/second.log"}
 			]
 		}
 	}`)
@@ -59,6 +59,9 @@ func TestLoadConfigParsesJobsAndExpandsHome(t *testing.T) {
 		t.Fatalf("config = %+v", config)
 	}
 	first := config.Jobs.Jobs[0]
+	if first.Name != "first job" {
+		t.Errorf("name = %q, want first job", first.Name)
+	}
 	if first.Executable != filepath.Join(home, "bin/first.sh") {
 		t.Errorf("executable = %q, want expanded home path", first.Executable)
 	}
@@ -69,7 +72,7 @@ func TestLoadConfigParsesJobsAndExpandsHome(t *testing.T) {
 		t.Errorf("arguments = %+v, want explicit arguments with placeholder preserved", first.Arguments)
 	}
 	second := config.Jobs.Jobs[1]
-	if second.Schedule != "0 3 * * SUN" || second.Executable != "/usr/local/bin/second" || second.LogPath != "/var/log/second.log" || len(second.Arguments) != 0 {
+	if second.Name != "second job" || second.Schedule != "0 3 * * SUN" || second.Executable != "/usr/local/bin/second" || second.LogPath != "/var/log/second.log" || len(second.Arguments) != 0 {
 		t.Errorf("second job = %+v", second)
 	}
 }
@@ -110,15 +113,17 @@ func TestLoadConfigRefusesInvalidDocuments(t *testing.T) {
 		{"jobs must be an object", `{"version":1,"jobs":[]}`, "unmarshal"},
 		{"missing jobs logPath", `{"version":1,"jobs":{"jobs":[]}}`, "jobs.logPath"},
 		{"relative jobs logPath", `{"version":1,"jobs":{"logPath":"jobs.jsonl","jobs":[]}}`, "absolute"},
-		{"old path field", `{"version":1,"jobs":{"logPath":"/tmp/jobs.jsonl","jobs":[{"schedule":"* * * * *","path":"/bin/true","executable":"/bin/true","logPath":"/tmp/a.log"}]}}`, "unknown"},
-		{"missing schedule", `{"version":1,"jobs":{"logPath":"/tmp/jobs.jsonl","jobs":[{"executable":"/bin/true","logPath":"/tmp/a.log"}]}}`, "schedule"},
-		{"invalid cron", `{"version":1,"jobs":{"logPath":"/tmp/jobs.jsonl","jobs":[{"schedule":"bad","executable":"/bin/true","logPath":"/tmp/a.log"}]}}`, "crontab"},
-		{"missing executable", `{"version":1,"jobs":{"logPath":"/tmp/jobs.jsonl","jobs":[{"schedule":"* * * * *","logPath":"/tmp/a.log"}]}}`, "executable"},
-		{"relative executable", `{"version":1,"jobs":{"logPath":"/tmp/jobs.jsonl","jobs":[{"schedule":"* * * * *","executable":"bin/job","logPath":"/tmp/a.log"}]}}`, "absolute"},
-		{"unclean executable", `{"version":1,"jobs":{"logPath":"/tmp/jobs.jsonl","jobs":[{"schedule":"* * * * *","executable":"/tmp/a/../job","logPath":"/tmp/a.log"}]}}`, "clean"},
-		{"missing logPath", `{"version":1,"jobs":{"logPath":"/tmp/jobs.jsonl","jobs":[{"schedule":"* * * * *","executable":"/bin/true"}]}}`, "logPath"},
-		{"relative logPath", `{"version":1,"jobs":{"logPath":"/tmp/jobs.jsonl","jobs":[{"schedule":"* * * * *","executable":"/bin/true","logPath":"logs/job.log"}]}}`, "absolute"},
-		{"arguments not strings", `{"version":1,"jobs":{"logPath":"/tmp/jobs.jsonl","jobs":[{"schedule":"* * * * *","executable":"/bin/true","arguments":"--flag","logPath":"/tmp/a.log"}]}}`, "unmarshal"},
+		{"old path field", `{"version":1,"jobs":{"logPath":"/tmp/jobs.jsonl","jobs":[{"name":"job","schedule":"* * * * *","path":"/bin/true","executable":"/bin/true","logPath":"/tmp/a.log"}]}}`, "unknown"},
+		{"missing name", `{"version":1,"jobs":{"logPath":"/tmp/jobs.jsonl","jobs":[{"schedule":"* * * * *","executable":"/bin/true","logPath":"/tmp/a.log"}]}}`, "name"},
+		{"blank name", `{"version":1,"jobs":{"logPath":"/tmp/jobs.jsonl","jobs":[{"name":"  ","schedule":"* * * * *","executable":"/bin/true","logPath":"/tmp/a.log"}]}}`, "name"},
+		{"missing schedule", `{"version":1,"jobs":{"logPath":"/tmp/jobs.jsonl","jobs":[{"name":"job","executable":"/bin/true","logPath":"/tmp/a.log"}]}}`, "schedule"},
+		{"invalid cron", `{"version":1,"jobs":{"logPath":"/tmp/jobs.jsonl","jobs":[{"name":"job","schedule":"bad","executable":"/bin/true","logPath":"/tmp/a.log"}]}}`, "crontab"},
+		{"missing executable", `{"version":1,"jobs":{"logPath":"/tmp/jobs.jsonl","jobs":[{"name":"job","schedule":"* * * * *","logPath":"/tmp/a.log"}]}}`, "executable"},
+		{"relative executable", `{"version":1,"jobs":{"logPath":"/tmp/jobs.jsonl","jobs":[{"name":"job","schedule":"* * * * *","executable":"bin/job","logPath":"/tmp/a.log"}]}}`, "absolute"},
+		{"unclean executable", `{"version":1,"jobs":{"logPath":"/tmp/jobs.jsonl","jobs":[{"name":"job","schedule":"* * * * *","executable":"/tmp/a/../job","logPath":"/tmp/a.log"}]}}`, "clean"},
+		{"missing logPath", `{"version":1,"jobs":{"logPath":"/tmp/jobs.jsonl","jobs":[{"name":"job","schedule":"* * * * *","executable":"/bin/true"}]}}`, "logPath"},
+		{"relative logPath", `{"version":1,"jobs":{"logPath":"/tmp/jobs.jsonl","jobs":[{"name":"job","schedule":"* * * * *","executable":"/bin/true","logPath":"logs/job.log"}]}}`, "absolute"},
+		{"arguments not strings", `{"version":1,"jobs":{"logPath":"/tmp/jobs.jsonl","jobs":[{"name":"job","schedule":"* * * * *","executable":"/bin/true","arguments":"--flag","logPath":"/tmp/a.log"}]}}`, "unmarshal"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "config.json")

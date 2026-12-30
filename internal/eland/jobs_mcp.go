@@ -17,7 +17,7 @@ func jobToolDefinitions() []mcpTool {
 	return []mcpTool{
 		{
 			Name:        "get_scheduled_jobs",
-			Description: "Query Eland's operator-scheduled jobs. Each job carries its id, schedule, executable, arguments, log path template, most recent run, next scheduled run in daemon local-time schedule semantics, and most recent recorded exit code. Executions are listed newest first and paged with limit and offset; an optional job selector narrows the result to one job by id, 1-based index or executable path.",
+			Description: "Query Eland's operator-scheduled jobs. Each job carries its id, configured name, schedule, executable, arguments, log path template, most recent run, next scheduled run in daemon local-time schedule semantics, and most recent recorded exit code. Executions are listed newest first and paged with limit and offset; an optional job selector narrows the result to one job by id, 1-based index or executable path.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{

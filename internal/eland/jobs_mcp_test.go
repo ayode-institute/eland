@@ -44,7 +44,7 @@ func (testDiscard) Write(p []byte) (int, error) { return len(p), nil }
 func TestMCPGetScheduledJobsAndLogs(t *testing.T) {
 	dir := t.TempDir()
 	eventLogPath := filepath.Join(dir, "jobs.jsonl")
-	job := jobspkg.Job{Schedule: "* * * * *", Executable: "/tmp/job", Arguments: []string{}, LogPath: filepath.Join(dir, "job-${utcTimestamp}.log")}
+	job := jobspkg.Job{Name: "mcp job", Schedule: "* * * * *", Executable: "/tmp/job", Arguments: []string{}, LogPath: filepath.Join(dir, "job-${utcTimestamp}.log")}
 	rawJob, err := json.Marshal(job)
 	if err != nil {
 		t.Fatal(err)
@@ -93,7 +93,7 @@ func TestMCPGetScheduledJobsAndLogs(t *testing.T) {
 	if !ok {
 		t.Fatalf("structured content = %T", result.StructuredContent)
 	}
-	if len(view.Jobs) != 1 || view.Jobs[0].ID != jobID || view.Total != 1 || len(view.Executions) != 1 {
+	if len(view.Jobs) != 1 || view.Jobs[0].ID != jobID || view.Jobs[0].Name != "mcp job" || view.Total != 1 || len(view.Executions) != 1 {
 		t.Fatalf("scheduled jobs view = %+v", view)
 	}
 	if view.Jobs[0].NextScheduledRun != "2027-01-01T10:08:00.000000Z" {
