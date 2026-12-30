@@ -324,7 +324,19 @@ umbrella's leaf, because that is the leaf a reader follows `@pointer` to.
 The projection is deliberately separate from the leaf's `@state` history: a
 reader uses `@attempts` for the current attempt and `@state` for the last
 completed step, so a new ticket is never masked by the previous attempt's
-terminal record. It is a convenience for readers, not the durable queue:
+terminal record.
+
+Issue identity is canonical: `IssueID` compares owner, registry project and
+number, while the canonical display spelling is taken from the leaf's writer
+records (dots in a repository name are reduced to hyphens only for the leaf
+path, never for identity). Admission normalizes a project-equivalent issue
+spelling to that canonical spelling before writing a queue row, attempt
+projection or issue metadata. The reader resolves one canonical current state
+from the leaf snapshot, the newest active queue ticket and the current attempt
+by their writer timestamps (attempt > queue > snapshot only on a tie); the
+losing snapshot is retained only as `previousWorkflow` history and can never
+drive status, questions or decision actions. There is no second legacy
+precedence path. It is a convenience for readers, not the durable queue:
 `_index/@pendingLeases` remains the recoverable admission log. A leaf that does
 not exist yet is skipped without a projection attempt or log line, and is
 written on a later pass once the launcher creates it; any other failed

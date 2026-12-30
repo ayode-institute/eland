@@ -127,7 +127,6 @@ func (s liveState) questionsOfWith(includePlaceholders bool) []render.Question {
 			Step:  questionInstanceStep(instance),
 			At:    questionInstanceAt(instance),
 		}
-		addedSuspension := false
 		if instance.Queue != nil {
 			queue := *instance.Queue
 			base.Ticket = queue.Ticket
@@ -135,11 +134,6 @@ func (s liveState) questionsOfWith(includePlaceholders bool) []render.Question {
 				base.State = queue.State
 			}
 			base.RunDir = queue.RunDir
-
-			if queue.Suspension != nil && humanSuspensionReason(queue.Suspension.Reason) {
-				add(questionFromSuspension(base, workflowFromPendingLease(queue), queue.Suspension))
-				addedSuspension = true
-			}
 
 			if queue.DecisionFile != "" {
 				question := base
@@ -197,21 +191,12 @@ func (s liveState) questionsOfWith(includePlaceholders bool) []render.Question {
 			base.Ticket = instance.Attempt.Ticket
 		}
 
-		// The queue row is not the only writer record that can suspend for a
-		// human. A workflow snapshot or current-attempt projection with a human
-		// suspension still makes the Workflows row require attention, so it must
-		// produce the same question/decision row even when the queue row has no
-		// suspension yet.
-		if !addedSuspension {
-			switch {
-			case instance.Workflow != nil && instance.Workflow.Status == records.StatusSuspended &&
-				instance.Workflow.Suspension != nil && humanSuspensionReason(instance.Workflow.Suspension.Reason):
-				add(questionFromSuspension(base, instance.Workflow, instance.Workflow.Suspension))
-			case instance.Attempt != nil && instance.Attempt.Status == records.StatusSuspended &&
-				instance.Attempt.Suspension != nil && humanSuspensionReason(instance.Attempt.Suspension.Reason):
-				workflow := workflowFromAttempt(*instance.Attempt)
-				add(questionFromSuspension(base, workflow, instance.Attempt.Suspension))
-			}
+		// The canonical current workflow is the only source of a current human
+		// suspension. Queue and attempt rows are inputs to that resolver, not
+		// parallel question sources.
+		if instance.Workflow != nil && instance.Workflow.Status == records.StatusSuspended &&
+			instance.Workflow.Suspension != nil && humanSuspensionReason(instance.Workflow.Suspension.Reason) {
+			add(questionFromSuspension(base, instance.Workflow, instance.Workflow.Suspension))
 		}
 
 		runDir := base.RunDir
@@ -1547,6 +1532,7 @@ func finishQuestion(question *render.Question) {
 	if question.Status != "OPEN" || question.CorrelationID == "" || question.DecisionRef == "" {
 		question.Answerable = false
 	}
+	question.Actionable = question.Kind == "decision" && question.Status == "OPEN" && question.Ticket > 0
 }
 
 func questionInstant(value string) (time.Time, bool) {
