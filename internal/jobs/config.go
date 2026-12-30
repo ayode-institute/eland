@@ -45,6 +45,7 @@ type JobsConfig struct {
 // Job is one scheduled script, its crontab expression, arguments and log
 // destination.
 type Job struct {
+	Name       string   `json:"name"`
 	Schedule   string   `json:"schedule"`
 	Executable string   `json:"executable"`
 	Arguments  []string `json:"arguments"`
@@ -102,6 +103,10 @@ func ParseConfig(raw []byte, path string) (Config, error) {
 	}
 	for index := range config.Jobs.Jobs {
 		job := &config.Jobs.Jobs[index]
+		job.Name = strings.TrimSpace(job.Name)
+		if job.Name == "" {
+			return Config{}, fmt.Errorf("%w: %s: jobs.jobs[%d].name is required", ErrConfig, path, index)
+		}
 		job.Schedule = strings.TrimSpace(job.Schedule)
 		if job.Schedule == "" {
 			return Config{}, fmt.Errorf("%w: %s: jobs.jobs[%d].schedule is required", ErrConfig, path, index)

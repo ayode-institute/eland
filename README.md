@@ -552,6 +552,7 @@ An absent file means zero jobs.
     "logPath": "/home/operator/eland/logs/jobs.jsonl",
     "jobs": [
       {
+        "name": "example job",
         "schedule": "*/5 * * * *",
         "executable": "/home/operator/bin/example-job.sh",
         "arguments": ["--at", "${utcTimestamp}"],
@@ -571,6 +572,8 @@ may contain any number of entries, including none:
   carries `event` (`started` or `completed`), `time`, `jobId`, `executionId`,
   `schedule`, `executable`, `arguments`, the expanded job `logPath`, and the
   execution's `stdoutPath` and `stderrPath` sidecars.
+- `jobs.jobs[].name` — the human-readable job name shown by readers such as
+  Oribi; required and trimmed;
 - `jobs.jobs[].schedule` — a standard five-field crontab expression
   (`minute hour day-of-month month day-of-week`), supporting `*`, comma lists,
   inclusive ranges, steps and month/weekday names;
@@ -599,7 +602,7 @@ daemon's local time. Job start, completion and exit errors are also recorded in
 the Eland daemon log; `--once` runs do not start scheduled jobs.
 
 The MCP tool `get_scheduled_jobs` queries the configured jobs with each job's
-`id`, `index`, `schedule`, `executable`, `arguments`, `logPath` template,
+`id`, `index`, `name`, `schedule`, `executable`, `arguments`, `logPath` template,
 `mostRecentRun`, `nextScheduledRun` and `mostRecentExitCode`; it returns the
 executions list newest first and pages it with `limit` (default 20, maximum
 200) and `offset`, optionally narrowed by `job` (id, 1-based index or executable

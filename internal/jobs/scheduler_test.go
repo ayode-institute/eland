@@ -62,8 +62,8 @@ func TestSchedulerFiresMatchingJobsAtMostOncePerMinute(t *testing.T) {
 		"jobs": {
 			"logPath": "/tmp/jobs.jsonl",
 			"jobs": [
-				{"schedule": "*/5 * * * *", "executable": "/tmp/job-a", "arguments": [], "logPath": "/tmp/a.log"},
-				{"schedule": "7 9 * * *", "executable": "/tmp/job-b", "arguments": ["--flag"], "logPath": "/tmp/b.log"}
+				{"name": "job-a", "schedule": "*/5 * * * *", "executable": "/tmp/job-a", "arguments": [], "logPath": "/tmp/a.log"},
+				{"name": "job-b", "schedule": "7 9 * * *", "executable": "/tmp/job-b", "arguments": ["--flag"], "logPath": "/tmp/b.log"}
 			]
 		}
 	}`)
@@ -128,7 +128,7 @@ func TestSchedulerWatchesConfigChanges(t *testing.T) {
 	}
 
 	// Creating the file loads its jobs without a restart.
-	writeJobsConfig(t, configPath, `{"version":1,"jobs":{"logPath":"/tmp/jobs.jsonl","jobs":[{"schedule":"* * * * *","executable":"/tmp/job-a","arguments":[],"logPath":"/tmp/a.log"}]}}`)
+	writeJobsConfig(t, configPath, `{"version":1,"jobs":{"logPath":"/tmp/jobs.jsonl","jobs":[{"name":"job-a","schedule":"* * * * *","executable":"/tmp/job-a","arguments":[],"logPath":"/tmp/a.log"}]}}`)
 	scheduler.Tick(ctx)
 	if len(launched) != 1 || launched[0].Executable != "/tmp/job-a" {
 		t.Fatalf("after create launched=%+v, want job-a", launched)
@@ -139,7 +139,7 @@ func TestSchedulerWatchesConfigChanges(t *testing.T) {
 	}
 
 	// Editing the file replaces the job set immediately.
-	writeJobsConfig(t, configPath, `{"version":1,"jobs":{"logPath":"/tmp/jobs.jsonl","jobs":[{"schedule":"* * * * *","executable":"/tmp/job-b","arguments":[],"logPath":"/tmp/b.log"}]}}`)
+	writeJobsConfig(t, configPath, `{"version":1,"jobs":{"logPath":"/tmp/jobs.jsonl","jobs":[{"name":"job-b","schedule":"* * * * *","executable":"/tmp/job-b","arguments":[],"logPath":"/tmp/b.log"}]}}`)
 	now = time.Date(2027, 1, 1, 12, 0, 30, 0, time.UTC)
 	scheduler.Tick(ctx)
 	if len(launched) != 2 || launched[1].Executable != "/tmp/job-b" {
@@ -152,7 +152,7 @@ func TestSchedulerWatchesConfigChanges(t *testing.T) {
 	}
 
 	// A malformed edit is refused and the last valid job set remains active.
-	writeJobsConfig(t, configPath, `{"version":1,"jobs":{"logPath":"/tmp/jobs.jsonl","jobs":[{"schedule":"bad","executable":"/tmp/job-b","logPath":"/tmp/b.log"}]}}`)
+	writeJobsConfig(t, configPath, `{"version":1,"jobs":{"logPath":"/tmp/jobs.jsonl","jobs":[{"name":"job-b","schedule":"bad","executable":"/tmp/job-b","logPath":"/tmp/b.log"}]}}`)
 	now = time.Date(2027, 1, 1, 12, 2, 0, 0, time.UTC)
 	scheduler.Tick(ctx)
 	if len(launched) != 4 || launched[3].Executable != "/tmp/job-b" {
@@ -171,7 +171,7 @@ func TestSchedulerWatchesConfigChanges(t *testing.T) {
 	}
 
 	// Recreating a job then removing the file clears it again.
-	writeJobsConfig(t, configPath, `{"version":1,"jobs":{"logPath":"/tmp/jobs.jsonl","jobs":[{"schedule":"* * * * *","executable":"/tmp/job-c","arguments":[],"logPath":"/tmp/c.log"}]}}`)
+	writeJobsConfig(t, configPath, `{"version":1,"jobs":{"logPath":"/tmp/jobs.jsonl","jobs":[{"name":"job-c","schedule":"* * * * *","executable":"/tmp/job-c","arguments":[],"logPath":"/tmp/c.log"}]}}`)
 	now = time.Date(2027, 1, 1, 12, 4, 0, 0, time.UTC)
 	scheduler.Tick(ctx)
 	if len(launched) != 5 || launched[4].Executable != "/tmp/job-c" {
@@ -195,6 +195,7 @@ func TestSchedulerInterpolatesTimestampAtInvocation(t *testing.T) {
 			"logPath": "/tmp/jobs.jsonl",
 			"jobs": [
 				{
+					"name": "timestamp job",
 					"schedule": "* * * * *",
 					"executable": "/tmp/job",
 					"arguments": ["--at", "${utcTimestamp}", "literal"],
@@ -248,7 +249,7 @@ func TestSchedulerWritesStdoutAndStderrAndJSONLEvents(t *testing.T) {
 	logTemplate := filepath.Join(dir, "logs", "job-${utcTimestamp}.log")
 	eventLogPath := filepath.Join(dir, "events", "jobs.jsonl")
 	configPath := filepath.Join(dir, "config.json")
-	body := fmt.Sprintf(`{"version":1,"jobs":{"logPath":%q,"jobs":[{"schedule":"* * * * *","executable":%q,"arguments":["--at","${utcTimestamp}"],"logPath":%q}]}}`,
+	body := fmt.Sprintf(`{"version":1,"jobs":{"logPath":%q,"jobs":[{"name":"timestamp job","schedule":"* * * * *","executable":%q,"arguments":["--at","${utcTimestamp}"],"logPath":%q}]}}`,
 		eventLogPath, script, logTemplate)
 	writeJobsConfig(t, configPath, body)
 	now := time.Date(2027, 1, 1, 10, 5, 0, 123456000, time.UTC)
@@ -329,7 +330,7 @@ func TestSchedulerRefusesNonExecutableTarget(t *testing.T) {
 	eventLogPath := filepath.Join(dir, "events", "jobs.jsonl")
 	jobLogPath := filepath.Join(dir, "logs", "job.log")
 	configPath := filepath.Join(dir, "config.json")
-	body := fmt.Sprintf(`{"version":1,"jobs":{"logPath":%q,"jobs":[{"schedule":"* * * * *","executable":%q,"arguments":[],"logPath":%q}]}}`,
+	body := fmt.Sprintf(`{"version":1,"jobs":{"logPath":%q,"jobs":[{"name":"job","schedule":"* * * * *","executable":%q,"arguments":[],"logPath":%q}]}}`,
 		eventLogPath, script, jobLogPath)
 	writeJobsConfig(t, configPath, body)
 	now := time.Date(2027, 1, 1, 10, 5, 0, 0, time.UTC)
@@ -363,7 +364,7 @@ func TestSchedulerCompletionRecordsNonZeroExitCode(t *testing.T) {
 	eventLogPath := filepath.Join(dir, "events", "jobs.jsonl")
 	jobLogPath := filepath.Join(dir, "logs", "job.log")
 	configPath := filepath.Join(dir, "config.json")
-	body := fmt.Sprintf(`{"version":1,"jobs":{"logPath":%q,"jobs":[{"schedule":"* * * * *","executable":%q,"arguments":[],"logPath":%q}]}}`,
+	body := fmt.Sprintf(`{"version":1,"jobs":{"logPath":%q,"jobs":[{"name":"job","schedule":"* * * * *","executable":%q,"arguments":[],"logPath":%q}]}}`,
 		eventLogPath, script, jobLogPath)
 	writeJobsConfig(t, configPath, body)
 	now := time.Date(2027, 1, 1, 10, 5, 0, 0, time.UTC)

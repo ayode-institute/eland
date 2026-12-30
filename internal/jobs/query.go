@@ -54,6 +54,7 @@ type ExecutionView struct {
 type JobView struct {
 	ID                 string         `json:"id"`
 	Index              int            `json:"index"`
+	Name               string         `json:"name"`
 	Schedule           string         `json:"schedule"`
 	Executable         string         `json:"executable"`
 	Arguments          []string       `json:"arguments"`
@@ -160,6 +161,7 @@ func (s *Scheduler) ScheduledJobs(options QueryOptions) (ScheduledJobsView, erro
 		jobView := JobView{
 			ID:         definition.id,
 			Index:      index,
+			Name:       definition.job.Name,
 			Schedule:   definition.job.Schedule,
 			Executable: definition.job.Executable,
 			Arguments:  append([]string{}, definition.job.Arguments...),

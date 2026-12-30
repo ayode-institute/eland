@@ -66,8 +66,8 @@ func TestScheduledJobsQueryPagesNewestFirst(t *testing.T) {
 	dir := t.TempDir()
 	eventLogPath := filepath.Join(dir, "jobs.jsonl")
 	configPath := filepath.Join(dir, "config.json")
-	jobA := Job{Schedule: "*/5 * * * *", Executable: "/tmp/job-a", Arguments: []string{"--a"}, LogPath: filepath.Join(dir, "a-${utcTimestamp}.log")}
-	jobB := Job{Schedule: "0 3 * * *", Executable: "/tmp/job-b", Arguments: []string{}, LogPath: filepath.Join(dir, "b.log")}
+	jobA := Job{Name: "job a", Schedule: "*/5 * * * *", Executable: "/tmp/job-a", Arguments: []string{"--a"}, LogPath: filepath.Join(dir, "a-${utcTimestamp}.log")}
+	jobB := Job{Name: "job b", Schedule: "0 3 * * *", Executable: "/tmp/job-b", Arguments: []string{}, LogPath: filepath.Join(dir, "b.log")}
 	writeJobsConfig(t, configPath, fmt.Sprintf(`{"version":1,"jobs":{"logPath":%q,"jobs":[%s,%s]}}`,
 		eventLogPath, mustJobJSON(t, jobA), mustJobJSON(t, jobB)))
 	now := time.Date(2027, 1, 1, 10, 7, 30, 0, time.UTC)
@@ -111,8 +111,8 @@ func TestScheduledJobsQueryPagesNewestFirst(t *testing.T) {
 		t.Fatalf("paged executions = %+v, want e1 then e3", view.Executions)
 	}
 	jobView := view.Jobs[0]
-	if jobView.ID != idA || jobView.NextScheduledRun != "2027-01-01T10:10:00.000000Z" {
-		t.Fatalf("job A next run = %q id=%q", jobView.NextScheduledRun, jobView.ID)
+	if jobView.ID != idA || jobView.Name != "job a" || jobView.NextScheduledRun != "2027-01-01T10:10:00.000000Z" {
+		t.Fatalf("job A name/next run = %q/%q id=%q", jobView.Name, jobView.NextScheduledRun, jobView.ID)
 	}
 	if jobView.MostRecentRun == nil || jobView.MostRecentRun.ID != "e2" || !jobView.MostRecentRun.Running {
 		t.Fatalf("job A most recent run = %+v", jobView.MostRecentRun)
@@ -144,7 +144,7 @@ func TestScheduledJobExecutionLogsReturnStreamsAndLegacyCombined(t *testing.T) {
 	dir := t.TempDir()
 	eventLogPath := filepath.Join(dir, "jobs.jsonl")
 	configPath := filepath.Join(dir, "config.json")
-	job := Job{Schedule: "* * * * *", Executable: "/tmp/job", Arguments: []string{}, LogPath: filepath.Join(dir, "job.log")}
+	job := Job{Name: "job", Schedule: "* * * * *", Executable: "/tmp/job", Arguments: []string{}, LogPath: filepath.Join(dir, "job.log")}
 	writeJobsConfig(t, configPath, fmt.Sprintf(`{"version":1,"jobs":{"logPath":%q,"jobs":[%s]}}`, eventLogPath, mustJobJSON(t, job)))
 	now := time.Date(2027, 1, 1, 10, 7, 30, 0, time.UTC)
 	scheduler, err := NewScheduler(Options{ConfigPath: configPath, Logger: log.New(ioDiscard{}, "", 0), Now: func() time.Time { return now }, Launch: func(_ context.Context, _ Invocation) error { return nil }})
@@ -204,7 +204,7 @@ func TestScheduledJobsQueryReadsOldEventsWithoutIds(t *testing.T) {
 	dir := t.TempDir()
 	eventLogPath := filepath.Join(dir, "jobs.jsonl")
 	configPath := filepath.Join(dir, "config.json")
-	job := Job{Schedule: "* * * * *", Executable: "/tmp/old-job", Arguments: []string{"--at", "${utcTimestamp}"}, LogPath: filepath.Join(dir, "old-${utcTimestamp}.log")}
+	job := Job{Name: "old job", Schedule: "* * * * *", Executable: "/tmp/old-job", Arguments: []string{"--at", "${utcTimestamp}"}, LogPath: filepath.Join(dir, "old-${utcTimestamp}.log")}
 	writeJobsConfig(t, configPath, fmt.Sprintf(`{"version":1,"jobs":{"logPath":%q,"jobs":[%s]}}`, eventLogPath, mustJobJSON(t, job)))
 	now := time.Date(2027, 1, 1, 10, 7, 30, 0, time.UTC)
 	scheduler, err := NewScheduler(Options{ConfigPath: configPath, Logger: log.New(ioDiscard{}, "", 0), Now: func() time.Time { return now }, Launch: func(_ context.Context, _ Invocation) error { return nil }})
