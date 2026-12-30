@@ -2613,16 +2613,87 @@ func (q *LaunchQueue) entryByTicket(ticket uint64) (LaunchEntry, bool) {
 }
 
 // applyLiveSnapshot records what the live writer's workflow record says. A
-// missing record leaves the live ticket running: absence is not a suspension.
+// missing or stale record leaves the live ticket running: absence and history
+// are never a current suspension.
 func (s *LaunchScheduler) applyLiveSnapshot(entry LaunchEntry, pid int, now time.Time) {
+	if entry.Kind == LaunchKindAuthor {
+		// An authoring ticket has no route workflow of its own; its leaf state
+		// belongs to a previous route and must never suspend this ticket.
+		return
+	}
 	snapshot, ok := readWorkflowSnapshot(entry.RunDir, entry.Issue, s.queue.storageRoot)
-	if !ok {
+	if !ok || !workflowSnapshotBelongsToEntry(entry, snapshot) {
 		if entry.Status != LaunchStatusRunning {
 			s.queue.MarkRunning(entry.Ticket, pid, entry.State, entry.StateKind)
 		}
 		return
 	}
 	s.applyWorkflowSnapshot(entry, snapshot, pid, now)
+}
+
+// ticketAttemptBoundary is the later of a ticket's request time and its latest
+// claim or requeue time. A workflow record older than this boundary belongs to
+// an earlier attempt.
+func ticketAttemptBoundary(entry LaunchEntry) (time.Time, bool) {
+	var boundary time.Time
+	found := false
+	for _, raw := range []string{entry.RequestedAt, entry.LastAttemptAt} {
+		at, ok := parseInstant(raw)
+		if ok && (!found || at.After(boundary)) {
+			boundary, found = at, true
+		}
+	}
+	return boundary, found
+}
+
+// workflowSnapshotBelongsToEntry reports whether a writer snapshot is current
+// for this ticket rather than history from a superseded route or run.
+func workflowSnapshotBelongsToEntry(entry LaunchEntry, snapshot workflowSnapshot) bool {
+	if snapshot.DecodeError != "" || entry.Kind == LaunchKindAuthor {
+		return false
+	}
+	if expected := ticketRunIdentity(entry); expected != "" && snapshot.Run != expected {
+		return false
+	}
+	boundary, ok := ticketAttemptBoundary(entry)
+	if !ok {
+		return true
+	}
+	if at, has := parseInstant(snapshot.TS); has && at.Before(boundary) {
+		return false
+	}
+	if snapshot.Suspension != nil {
+		if since, has := parseInstant(snapshot.Suspension.Since); has && since.Before(boundary) {
+			return false
+		}
+	}
+	return true
+}
+
+// ticketRunIdentity is the run name a route/run ticket owns.
+func ticketRunIdentity(entry LaunchEntry) string {
+	if entry.Kind == LaunchKindAuthor {
+		return ""
+	}
+	runDir := strings.TrimSpace(entry.RunDir)
+	if runDir == "" {
+		runDir = launchRunDir(entry.Kind, entry.Path)
+	}
+	if strings.TrimSpace(runDir) == "" {
+		return ""
+	}
+	return filepath.Base(filepath.Clean(runDir))
+}
+
+// suspensionFreshForEntry reports whether a suspension belongs to the ticket's
+// current attempt rather than being inherited from superseded history.
+func suspensionFreshForEntry(entry LaunchEntry, suspension LaunchSuspension) bool {
+	boundary, ok := ticketAttemptBoundary(entry)
+	if !ok {
+		return true
+	}
+	since, has := parseInstant(suspension.Since)
+	return !has || !since.Before(boundary)
 }
 
 // settleTerminalIssues settles the unfinished tickets of every issue whose leaf
@@ -2972,6 +3043,15 @@ func (s *LaunchScheduler) settleExited(entry LaunchEntry, now time.Time) {
 		s.queue.MarkSuspended(entry.Ticket, 0, entry.State, entry.StateKind, LaunchSuspension{
 			Reason:  SuspensionFailure,
 			Finding: snapshot.DecodeError,
+		})
+		return
+	}
+	if !workflowSnapshotBelongsToEntry(entry, snapshot) {
+		// A stale record from a superseded route/run is history, not this
+		// ticket's suspension.
+		s.queue.MarkSuspended(entry.Ticket, 0, entry.State, entry.StateKind, LaunchSuspension{
+			Reason:  SuspensionFailure,
+			Finding: fmt.Sprintf("Hartebeest exited without a current workflow record for run %s", runDir),
 		})
 		return
 	}
