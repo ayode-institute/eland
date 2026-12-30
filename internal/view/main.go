@@ -339,13 +339,18 @@ func scanLive(root *registry.Root) (render.Live, map[string]*registry.Leaf, erro
 		if !entry.Active() || strings.TrimSpace(entry.Issue) == "" {
 			continue
 		}
-		if _, exists := queueByIssue[entry.Issue]; !exists {
-			queueByIssue[entry.Issue] = entry
+		key := issueIdentityKey(entry.Issue)
+		if key == "" {
+			continue
+		}
+		if existing, exists := queueByIssue[key]; !exists || entry.Ticket > existing.Ticket {
+			queueByIssue[key] = entry
 		}
 		if parsed, err := address.Parse(entry.Issue); err == nil {
 			if leaf, found, err := root.Leaf(parsed); err == nil && found {
-				if _, exists := queueByKey[filepath.Base(leaf.Path)]; !exists {
-					queueByKey[filepath.Base(leaf.Path)] = entry
+				leafKey := filepath.Base(leaf.Path)
+				if existing, exists := queueByKey[leafKey]; !exists || entry.Ticket > existing.Ticket {
+					queueByKey[leafKey] = entry
 				}
 			}
 		}
@@ -374,6 +379,8 @@ func scanLive(root *registry.Root) (render.Live, map[string]*registry.Leaf, erro
 	// version-2 workflow record is the authority for its state, status and
 	// outcome. A live claim always wins; then attention before waiting before
 	// succeeded before closed, so a stale link cannot mask a more urgent one.
+	bucketTracked := map[string]bool{}
+	bucketCounted := map[string]bool{}
 	for _, bucket := range []struct {
 		name  string
 		links []registry.Live
@@ -390,31 +397,19 @@ func scanLive(root *registry.Root) (render.Live, map[string]*registry.Leaf, erro
 			leaves[link.Key] = link.Leaf
 			instance, counted := workflowBucketInstance(link.Key, bucket.name, link.Leaf, queueFor(queueByKey, link.Key))
 			document.Instances = append(document.Instances, instance)
+			bucketTracked[link.Key] = true
+			bucketCounted[link.Key] = counted
 			if !counted {
 				document.Stale++
-				continue
-			}
-			switch instance.Verdict {
-			case render.SuspendedVerdict:
-				document.Suspended++
-				document.Attention++
-				if instance.Workflow != nil && instance.Workflow.Suspension != nil &&
-					suspensionIsWaiting(instance.Workflow.Suspension.Reason) {
-					document.Attention--
-					document.Waiting++
-				}
-			case render.SucceededVerdict:
-				document.Succeeded++
-			case render.ClosedVerdict:
-				document.Closed++
 			}
 		}
 	}
-	// Attach the queue's newest row to the live or finished issue it describes.
+	// Attach the newest active queue row to the live or finished issue it
+	// describes. Matching is by canonical IssueID, never by the raw spelling.
 	matched := map[string]bool{}
 	for index := range document.Instances {
 		instance := &document.Instances[index]
-		entry, ok := queueByIssue[instance.Issue]
+		entry, ok := queueByIssue[issueIdentityKey(instance.Issue)]
 		if !ok && instance.Issue == "" {
 			// A leaf can be live before its liveness row names the issue. The
 			// leaf's own key still identifies the queue entry's row, so attach
@@ -429,32 +424,29 @@ func scanLive(root *registry.Root) (render.Live, map[string]*registry.Leaf, erro
 		if instance.Issue == "" {
 			instance.Issue = entry.Issue
 		}
-		matched[entry.Issue] = true
-		if instance.WorkflowSource != "snapshot" {
-			instance.Workflow = workflowFromPendingLease(entry)
-			instance.WorkflowSource = "queue"
-		}
+		matched[issueIdentityKey(entry.Issue)] = true
 	}
 	// A queued issue with no live or finished row still belongs on the board: it
 	// is waiting for a resource, not absent. The synthetic row cites Eland's row
 	// and carries no liveness claim.
 	for _, entry := range pendingLeases {
-		if matched[entry.Issue] || strings.TrimSpace(entry.Issue) == "" {
+		identity := issueIdentityKey(entry.Issue)
+		if matched[identity] || identity == "" {
 			continue
 		}
 		if !entry.Active() {
 			continue
 		}
-		key := fmt.Sprintf("queue-%d", entry.Ticket)
+		rowKey := fmt.Sprintf("queue-%d", entry.Ticket)
 		if parsed, err := address.Parse(entry.Issue); err == nil {
 			if leaf, found, err := root.Leaf(parsed); err == nil && found {
-				key = filepath.Base(leaf.Path)
-				leaves[key] = leaf
+				rowKey = filepath.Base(leaf.Path)
+				leaves[rowKey] = leaf
 			}
 		}
 		duplicateKey := false
 		for _, instance := range document.Instances {
-			if instance.Key == key {
+			if instance.Key == rowKey {
 				duplicateKey = true
 				break
 			}
@@ -464,7 +456,7 @@ func scanLive(root *registry.Root) (render.Live, map[string]*registry.Leaf, erro
 		}
 		copy := entry
 		document.Instances = append(document.Instances, render.Instance{
-			Key: key, Issue: entry.Issue, Verdict: string(records.VerdictUnmeasured),
+			Key: rowKey, Issue: entry.Issue, Verdict: string(records.VerdictUnmeasured),
 			State: entry.State, Idle: "-",
 			Reason:         fmt.Sprintf("queue ticket %d · %s", entry.Ticket, entry.Status),
 			Queue:          &copy,
@@ -472,9 +464,30 @@ func scanLive(root *registry.Root) (render.Live, map[string]*registry.Leaf, erro
 			WorkflowSource: "queue",
 		})
 		// A queued issue owns exactly one synthetic row.
-		matched[entry.Issue] = true
+		matched[identity] = true
 	}
 	attachCurrentAttempts(document.Instances, leaves)
+	for index := range document.Instances {
+		instance := &document.Instances[index]
+		if !bucketTracked[instance.Key] || !bucketCounted[instance.Key] {
+			continue
+		}
+		applyBucketWorkflow(instance)
+		switch instance.Verdict {
+		case render.SuspendedVerdict:
+			document.Suspended++
+			document.Attention++
+			if instance.Workflow != nil && instance.Workflow.Suspension != nil &&
+				suspensionIsWaiting(instance.Workflow.Suspension.Reason) {
+				document.Attention--
+				document.Waiting++
+			}
+		case render.SucceededVerdict:
+			document.Succeeded++
+		case render.ClosedVerdict:
+			document.Closed++
+		}
+	}
 	attachIssueMetadata(document.Instances, leaves)
 	attachControls(document.Instances, leaves)
 	return document, leaves, nil
@@ -667,6 +680,37 @@ func workflowBucketInstance(key, bucket string, leaf *registry.Leaf, queue *reco
 	return instance, false
 }
 
+// applyBucketWorkflow updates a bucket-enumerated instance's display verdict and
+// reason from the canonical current workflow after queue/attempt resolution.
+func applyBucketWorkflow(instance *render.Instance) {
+	workflow := instance.Workflow
+	if workflow == nil {
+		return
+	}
+	instance.State = workflow.State
+	instance.Step = workflow.Step
+	instance.Instance = workflow.Instance
+	instance.LastProgress = workflow.TS
+	switch workflow.Status {
+	case records.StatusSuspended:
+		instance.Verdict = render.SuspendedVerdict
+		instance.Reason = records.SuspensionSummary(workflow.Suspension)
+	case records.StatusTerminal:
+		if workflow.Terminal == nil {
+			return
+		}
+		instance.Reason = workflow.Terminal.Reason
+		if instance.Reason == "" {
+			instance.Reason = string(workflow.Terminal.Outcome)
+		}
+		if workflow.Terminal.Delivered {
+			instance.Verdict = render.SucceededVerdict
+		} else {
+			instance.Verdict = render.ClosedVerdict
+		}
+	}
+}
+
 // queueFor returns the active queue row keyed to a leaf, or nil.
 func queueFor(rows map[string]records.PendingLease, key string) *records.PendingLease {
 	entry, ok := rows[key]
@@ -714,61 +758,35 @@ func suspensionIsWaiting(reason records.SuspensionReason) bool {
 func attachCurrentAttempts(instances []render.Instance, leaves map[string]*registry.Leaf) {
 	for index := range instances {
 		instance := &instances[index]
-		if instance.Issue == "" {
-			continue
+		if instance.Issue == "" && instance.Queue != nil {
+			instance.Issue = instance.Queue.Issue
+		}
+		var snapshot *records.Workflow
+		if instance.WorkflowSource == "snapshot" || (instance.Workflow != nil && instance.WorkflowSource == "") {
+			snapshot = instance.Workflow
 		}
 		leaf := leaves[instance.Key]
 		if leaf == nil {
+			state := resolveCurrentState(snapshot, instance.Queue, nil)
+			instance.Workflow = state.Workflow
+			instance.WorkflowSource = state.Source
+			instance.PreviousWorkflow = state.PreviousWorkflow
+			instance.PreviousWorkflowSource = state.PreviousSource
 			continue
 		}
-		workflow, source, attempt, err := resolveCurrentAttempt(leaf, instance.Issue, instance.Workflow)
-		instance.Attempt = attempt
-		if err != nil {
-			instance.AttemptError = err.Error()
-			continue
+		resolved := resolveLeafCurrent(leaf, instance.Issue, snapshot, instance.Queue)
+		instance.Attempt = resolved.Attempt
+		if resolved.AttemptError != "" {
+			instance.AttemptError = resolved.AttemptError
 		}
-		if source != "" {
-			instance.Workflow = workflow
-			instance.WorkflowSource = source
+		instance.Workflow = resolved.State.Workflow
+		instance.WorkflowSource = resolved.State.Source
+		instance.PreviousWorkflow = resolved.State.PreviousWorkflow
+		instance.PreviousWorkflowSource = resolved.State.PreviousSource
+		if resolved.State.PreviousWorkflow != nil {
+			applyBucketWorkflow(instance)
 		}
 	}
-}
-
-// resolveCurrentAttempt reads one leaf's projection and decides whether it
-// outranks the workflow record already held. A projection with an unparseable or
-// absent timestamp is the current attempt by definition; a leaf record with no
-// timestamp loses to it. The returned source is empty when the existing record
-// stays.
-func resolveCurrentAttempt(leaf *registry.Leaf, issue string, workflow *records.Workflow) (*records.Workflow, string, *records.Attempt, error) {
-	attempt, err := leaf.CurrentAttempt()
-	if err != nil {
-		return workflow, "", nil, err
-	}
-	if attempt == nil {
-		return workflow, "", nil, nil
-	}
-	if attempt.Issue != "" && attempt.Issue != issue {
-		return workflow, "", attempt, fmt.Errorf(
-			"attempt row names issue %s, but the leaf serves %s", attempt.Issue, issue)
-	}
-	if !attemptOutranksWorkflow(workflow, *attempt) {
-		return workflow, "", attempt, nil
-	}
-	return workflowFromAttempt(*attempt), "attempt", attempt, nil
-}
-
-// attemptOutranksWorkflow compares two writer records. A missing timestamp is
-// not a later one: the projection is the current attempt, so it wins the doubt.
-func attemptOutranksWorkflow(workflow *records.Workflow, attempt records.Attempt) bool {
-	if workflow == nil || strings.TrimSpace(workflow.TS) == "" {
-		return true
-	}
-	attemptAt, attemptErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(attempt.TS))
-	workflowAt, workflowErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(workflow.TS))
-	if attemptErr != nil || workflowErr != nil {
-		return true
-	}
-	return !workflowAt.After(attemptAt)
 }
 
 // workflowFromAttempt renders the projection as the workflow record the rest of
@@ -785,8 +803,12 @@ func workflowFromAttempt(attempt records.Attempt) *records.Workflow {
 // writer-read workflow record. The queue row is a writer record; it is not
 // inferred from the leaf or from Kudu.
 func workflowFromPendingLease(entry records.PendingLease) *records.Workflow {
+	ts := strings.TrimSpace(entry.UpdatedAt)
+	if ts == "" {
+		ts = entry.RequestedAt
+	}
 	return &records.Workflow{
-		V: entry.Version, TS: entry.UpdatedAt, Issue: entry.Issue,
+		V: entry.Version, TS: ts, Issue: entry.Issue,
 		State: entry.State, StateKind: entry.StateKind, Status: entry.Status,
 		Suspension: entry.Suspension, Terminal: entry.Terminal,
 	}
@@ -1091,12 +1113,6 @@ func instanceSuspensionReason(instance render.Instance) string {
 	if instance.Workflow != nil && instance.Workflow.Suspension != nil {
 		return string(instance.Workflow.Suspension.Reason)
 	}
-	if instance.Queue != nil && instance.Queue.Suspension != nil {
-		return string(instance.Queue.Suspension.Reason)
-	}
-	if instance.Attempt != nil && instance.Attempt.Suspension != nil {
-		return string(instance.Attempt.Suspension.Reason)
-	}
 	return ""
 }
 
@@ -1121,7 +1137,7 @@ func (s liveState) rowsOf() []tui.Row {
 			RouteProgress: routeProgress(leaf, instance),
 		}
 		if instance.Queue != nil && instance.Queue.Ticket > 0 {
-			if escalation, reference, escalationErr := escalationFor(workflowFromPendingLease(*instance.Queue)); escalationErr == nil && escalation != nil {
+			if escalation, reference, escalationErr := escalationFor(instance.Workflow); escalationErr == nil && escalation != nil {
 				row.Escalation = &tui.Escalation{
 					Ticket: instance.Queue.Ticket, CorrelationID: escalation.CorrelationID,
 					Owner: escalation.Owner, Question: escalation.Question,
@@ -1369,6 +1385,13 @@ func (s liveState) recordsOf(key string) tui.Record {
 	if instance.WorkflowError != "" {
 		workflow = append(workflow, "workflow   refused: "+instance.WorkflowError)
 	}
+	if instance.PreviousWorkflow != nil {
+		previous := render.WorkflowLines(instance.PreviousWorkflow, time.Now())
+		if len(previous) > 0 {
+			previous[0] = "superseded " + strings.TrimPrefix(previous[0], "workflow   ")
+		}
+		workflow = append(workflow, previous...)
+	}
 	whole = append(whole, blesbok...)
 	whole = append(whole, hartebeest...)
 	whole = append(whole, arbiter...)
@@ -1403,13 +1426,9 @@ func suspensionExplanation(instance render.Instance) string {
 			valueOr(instance.State), valueOr(instance.Agent), instance.Reason)
 	}
 	suspension := workflow.Suspension
-	// The queue row is the authority Eland answers from. The route snapshot is
-	// the fallback when no active ticket is attached.
-	authority := workflow
-	if instance.Queue != nil && instance.Queue.Suspension != nil {
-		authority = workflowFromPendingLease(*instance.Queue)
-	}
-	escalation, _, escalationErr := escalationFor(authority)
+	// The resolved current workflow is the one writer authority. The previous
+	// snapshot and queue row cannot introduce a second suspension explanation.
+	escalation, _, escalationErr := escalationFor(workflow)
 	var note strings.Builder
 	fmt.Fprintf(&note, "The route is %s at %s", render.DisplayWorkflow(workflow, time.Now()), valueOr(workflow.State))
 	if instance.Agent != "" {
@@ -2076,13 +2095,7 @@ func showCommand(args []string) error {
 	if pending, queueErr := root.PendingLeases(); queueErr != nil {
 		document.QueueError = queueErr.Error()
 	} else {
-		for index := range pending {
-			if pending[index].Issue == issue.String() && pending[index].Active() {
-				entry := pending[index]
-				document.Queue = &entry
-				break
-			}
-		}
+		document.Queue = pendingLeaseForIssue(pending, issue.String())
 	}
 	leaf, found, err := root.Leaf(issue)
 	if err != nil {
@@ -2102,16 +2115,18 @@ func showCommand(args []string) error {
 		if document.Workflow != nil {
 			document.WorkflowSource = "snapshot"
 		}
-		workflow, source, attempt, attemptErr := resolveCurrentAttempt(leaf, issue.String(), document.Workflow)
-		document.Attempt = attempt
-		if attemptErr != nil {
-			document.AttemptError = attemptErr.Error()
-		}
-		if source != "" {
-			document.Workflow = workflow
-			document.WorkflowSource = source
-			instance.Workflow = workflow
-			instance.WorkflowSource = source
+		resolved := resolveLeafCurrent(leaf, issue.String(), document.Workflow, document.Queue)
+		document.Attempt = resolved.Attempt
+		document.AttemptError = resolved.AttemptError
+		if resolved.State.Workflow != nil {
+			document.Workflow = resolved.State.Workflow
+			document.WorkflowSource = resolved.State.Source
+			document.PreviousWorkflow = resolved.State.PreviousWorkflow
+			document.PreviousWorkflowSource = resolved.State.PreviousSource
+			instance.Workflow = resolved.State.Workflow
+			instance.WorkflowSource = resolved.State.Source
+			instance.PreviousWorkflow = resolved.State.PreviousWorkflow
+			instance.PreviousWorkflowSource = resolved.State.PreviousSource
 		}
 		document.WorkflowError = current.WorkflowError
 		document.Arbiter = arbiterLinesForShow(leaf, instance)

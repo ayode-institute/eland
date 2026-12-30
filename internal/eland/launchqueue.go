@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/ayode-institute/eland/internal/notify"
+	"github.com/ayode-institute/eland/internal/view/records"
 	"github.com/ayode-institute/kudu"
 )
 
@@ -460,6 +461,7 @@ func OpenLaunchQueue(registryRoot, storageRoot string, now func() time.Time, log
 		}
 		return nil, fmt.Errorf("read launch queue %s: %w", queue.path, err)
 	}
+	canonicalIssues := map[string]string{}
 	lines := strings.Split(string(body), "\n")
 	for index, line := range lines {
 		line = strings.TrimSpace(line)
@@ -477,6 +479,14 @@ func OpenLaunchQueue(registryRoot, storageRoot string, now func() time.Time, log
 		}
 		if err := validateLaunchEntry(entry); err != nil {
 			return nil, fmt.Errorf("launch queue %s line %d: %w", queue.path, index+1, err)
+		}
+		if canonical, ok := canonicalIssues[entry.Issue]; ok {
+			entry.Issue = canonical
+		} else {
+			rawIssue := entry.Issue
+			canonical := canonicalIssueForLeaf(queue.registryRoot, queue.storageRoot, rawIssue)
+			canonicalIssues[rawIssue] = canonical
+			entry.Issue = canonical
 		}
 		entry.RequiredResources = normalizeResources(entry.RequiredResources)
 		queue.entries[entry.Ticket] = entry
@@ -789,6 +799,7 @@ func (q *LaunchQueue) Enqueue(request LaunchRequest) (LaunchEntry, bool, error) 
 	if issue == "" && kind != LaunchKindAuthor {
 		issue, _ = readHartebeestLeaf(runDir)
 	}
+	issue = canonicalIssueForLeaf(q.registryRoot, q.storageRoot, issue)
 	title, description := request.Title, request.Description
 	if kind == LaunchKindAuthor {
 		if issue == "" {
@@ -1039,7 +1050,7 @@ func (q *LaunchQueue) AcceptAuthoredRoute(ticket uint64, routePath string, at ti
 	if terminalLaunchStatus(author.Status) {
 		return LaunchEntry{}, fmt.Errorf("authoring ticket %d is already terminal", ticket)
 	}
-	if issue, _ := readHartebeestLeaf(filepath.Dir(routePath)); issue != "" && issue != author.Issue {
+	if issue, _ := readHartebeestLeaf(filepath.Dir(routePath)); issue != "" && !records.SameIssue(issue, author.Issue) {
 		return LaunchEntry{}, fmt.Errorf("accepted route names issue %s, but ticket %d is for %s", issue, ticket, author.Issue)
 	}
 	resources, err := deriveLaunchResources(LaunchKindRoute, routePath, author.Issue, q.storageRoot)

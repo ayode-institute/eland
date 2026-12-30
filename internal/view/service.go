@@ -143,13 +143,7 @@ func (s *Service) Show(issueText string) (render.Show, error) {
 	if pending, queueErr := root.PendingLeases(); queueErr != nil {
 		document.QueueError = queueErr.Error()
 	} else {
-		for index := range pending {
-			if pending[index].Issue == issue.String() && pending[index].Active() {
-				entry := pending[index]
-				document.Queue = &entry
-				break
-			}
-		}
+		document.Queue = pendingLeaseForIssue(pending, issue.String())
 	}
 	leaf, found, err := root.Leaf(issue)
 	if err != nil {
@@ -171,17 +165,21 @@ func (s *Service) Show(issueText string) (render.Show, error) {
 	if document.Workflow != nil {
 		document.WorkflowSource = "snapshot"
 	}
-	workflow, source, attempt, attemptErr := resolveCurrentAttempt(leaf, issue.String(), document.Workflow)
-	document.Attempt = attempt
-	document.AttemptError = ""
-	if attemptErr != nil {
-		document.AttemptError = attemptErr.Error()
-	}
-	if source != "" {
-		document.Workflow = workflow
-		document.WorkflowSource = source
-		instance.Workflow = workflow
-		instance.WorkflowSource = source
+	resolved := resolveLeafCurrent(leaf, issue.String(), document.Workflow, document.Queue)
+	document.Attempt = resolved.Attempt
+	document.AttemptError = resolved.AttemptError
+	if resolved.State.Workflow != nil {
+		document.Workflow = resolved.State.Workflow
+		document.WorkflowSource = resolved.State.Source
+		document.PreviousWorkflow = resolved.State.PreviousWorkflow
+		document.PreviousWorkflowSource = resolved.State.PreviousSource
+		instance.Workflow = resolved.State.Workflow
+		instance.WorkflowSource = resolved.State.Source
+		instance.PreviousWorkflow = resolved.State.PreviousWorkflow
+		instance.PreviousWorkflowSource = resolved.State.PreviousSource
+		if resolved.State.PreviousWorkflow != nil {
+			applyBucketWorkflow(&instance)
+		}
 	}
 	document.WorkflowError = current.WorkflowError
 	document.Arbiter = arbiterLinesForShow(leaf, instance)
@@ -632,14 +630,11 @@ func terminalLeaf(leaf *registry.Leaf) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	workflow := current.Workflow
 	attempt, err := leaf.CurrentAttempt()
 	if err != nil {
 		return false, err
 	}
-	if attempt != nil && attemptOutranksWorkflow(workflow, *attempt) {
-		workflow = workflowFromAttempt(*attempt)
-	}
+	workflow := resolveCurrentState(current.Workflow, nil, attempt).Workflow
 	return workflow != nil && workflow.Status == records.StatusTerminal && workflow.Terminal != nil, nil
 }
 

@@ -51,6 +51,14 @@ func TestQuestionsIncludeAttemptQuestionSuspensionWithoutQueueSuspension(t *test
 				Question: "Which path should the route take?",
 			},
 		},
+		Workflow: &records.Workflow{
+			V: 2, Issue: "o/proj#2", TS: "2026-12-30T01:01:00Z", Run: "run-2", State: "disposition", StateKind: records.StateKindHolding,
+			Status: records.StatusSuspended,
+			Suspension: &records.Suspension{
+				Reason: records.ReasonQuestion, Since: "2026-12-30T01:01:00Z",
+				Question: "Which path should the route take?",
+			},
+		},
 	}}}}
 	rows := state.questionsOf()
 	if len(rows) != 1 {
