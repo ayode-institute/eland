@@ -127,6 +127,7 @@ func (s liveState) questionsOfWith(includePlaceholders bool) []render.Question {
 			Step:  questionInstanceStep(instance),
 			At:    questionInstanceAt(instance),
 		}
+		addedSuspension := false
 		if instance.Queue != nil {
 			queue := *instance.Queue
 			base.Ticket = queue.Ticket
@@ -135,40 +136,9 @@ func (s liveState) questionsOfWith(includePlaceholders bool) []render.Question {
 			}
 			base.RunDir = queue.RunDir
 
-			if queue.Suspension != nil && (queue.Suspension.Reason == records.ReasonQuestion || queue.Suspension.Reason == records.ReasonDecision) {
-				question := base
-				question.Kind = "question"
-				question.Open = true
-				question.Actor = "human"
-				question.Answerable = queue.Ticket > 0
-				question.Question = queue.Suspension.Question
-				question.Finding = queue.Suspension.Finding
-				question.DecisionRef = queue.Suspension.DecisionRef
-				question.Record = queue.Suspension.DecisionRef
-				question.At = queue.Suspension.Since
-				escalation, reference, err := escalationFor(workflowFromPendingLease(queue))
-				switch {
-				case err != nil:
-					question.Error = err.Error()
-					if reference != "" {
-						question.Record = reference
-						question.DecisionRef = reference
-					}
-				case escalation != nil:
-					question.CorrelationID = escalation.CorrelationID
-					question.At = escalation.At
-					question.Question = escalation.Question
-					question.Decision = escalation.Decision
-					question.Reason = escalation.Reason
-					question.Owner = escalation.Owner
-					question.Record = reference
-					question.DecisionRef = reference
-				}
-				if queue.Suspension.Reason == records.ReasonDecision && escalation == nil {
-					question.Kind = "decision"
-					question.Answerable = false
-				}
-				add(question)
+			if queue.Suspension != nil && humanSuspensionReason(queue.Suspension.Reason) {
+				add(questionFromSuspension(base, workflowFromPendingLease(queue), queue.Suspension))
+				addedSuspension = true
 			}
 
 			if queue.DecisionFile != "" {
@@ -222,6 +192,25 @@ func (s liveState) questionsOfWith(includePlaceholders bool) []render.Question {
 					question.Status = "resolved"
 				}
 				add(question)
+			}
+		} else if instance.Attempt != nil {
+			base.Ticket = instance.Attempt.Ticket
+		}
+
+		// The queue row is not the only writer record that can suspend for a
+		// human. A workflow snapshot or current-attempt projection with a human
+		// suspension still makes the Workflows row require attention, so it must
+		// produce the same question/decision row even when the queue row has no
+		// suspension yet.
+		if !addedSuspension {
+			switch {
+			case instance.Workflow != nil && instance.Workflow.Status == records.StatusSuspended &&
+				instance.Workflow.Suspension != nil && humanSuspensionReason(instance.Workflow.Suspension.Reason):
+				add(questionFromSuspension(base, instance.Workflow, instance.Workflow.Suspension))
+			case instance.Attempt != nil && instance.Attempt.Status == records.StatusSuspended &&
+				instance.Attempt.Suspension != nil && humanSuspensionReason(instance.Attempt.Suspension.Reason):
+				workflow := workflowFromAttempt(*instance.Attempt)
+				add(questionFromSuspension(base, workflow, instance.Attempt.Suspension))
 			}
 		}
 
@@ -387,6 +376,49 @@ func questionInstanceAt(instance render.Instance) string {
 		return instance.Attempt.TS
 	}
 	return ""
+}
+
+func humanSuspensionReason(reason records.SuspensionReason) bool {
+	return reason == records.ReasonQuestion || reason == records.ReasonDecision
+}
+
+// questionFromSuspension builds the current question/decision row for one
+// recorded human suspension, using the escalation record its decisionRef names
+// when readable.
+func questionFromSuspension(base render.Question, workflow *records.Workflow, suspension *records.Suspension) render.Question {
+	question := base
+	question.Kind = "question"
+	question.Open = true
+	question.Actor = "human"
+	question.Answerable = question.Ticket > 0
+	question.Question = suspension.Question
+	question.Finding = suspension.Finding
+	question.DecisionRef = suspension.DecisionRef
+	question.Record = suspension.DecisionRef
+	question.At = suspension.Since
+	escalation, reference, err := escalationFor(workflow)
+	switch {
+	case err != nil:
+		question.Error = err.Error()
+		if reference != "" {
+			question.Record = reference
+			question.DecisionRef = reference
+		}
+	case escalation != nil:
+		question.CorrelationID = escalation.CorrelationID
+		question.At = escalation.At
+		question.Question = escalation.Question
+		question.Decision = escalation.Decision
+		question.Reason = escalation.Reason
+		question.Owner = escalation.Owner
+		question.Record = reference
+		question.DecisionRef = reference
+	}
+	if suspension.Reason == records.ReasonDecision && escalation == nil {
+		question.Kind = "decision"
+		question.Answerable = false
+	}
+	return question
 }
 
 func questionPlaceholder(instance render.Instance, issue string) render.Question {
