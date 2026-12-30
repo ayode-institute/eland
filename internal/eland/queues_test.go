@@ -94,30 +94,16 @@ func TestQueuesListWorkAndDeadLetterAndMessagesInHeadOrder(t *testing.T) {
 	}
 }
 
-func TestQueuesLaunchRowAndMessages(t *testing.T) {
-	launch := &LaunchQueue{
-		entries: map[uint64]LaunchEntry{
-			2: {Ticket: 2, Kind: "route", Status: LaunchStatusRunning, RequestedAt: "2026-12-30T01:00:00Z", UpdatedAt: "2026-12-30T01:01:00Z", Attempts: 1},
-			1: {Ticket: 1, Kind: "run", Status: LaunchStatusQueued, RequestedAt: "2026-12-30T00:59:00Z", Attempts: 0},
-		},
-		nextTicket: 3,
-	}
-	inspector := &QueueInspector{now: time.Now, launchQueue: launch}
+func TestQueuesExcludeElandLaunchQueue(t *testing.T) {
+	inspector, _, _ := testQueueInspector(t)
 	list, err := inspector.Queues(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(list.Queues) != 1 || list.Queues[0].ID != "launch" || list.Queues[0].Depth != 2 || list.Queues[0].Inflight != 1 {
-		t.Fatalf("launch queues = %+v", list.Queues)
+	if len(list.Queues) != 0 {
+		t.Fatalf("queues = %+v, want no Nyala queues", list.Queues)
 	}
-	messages, err := inspector.QueueMessages(context.Background(), "launch")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(messages.Messages) != 2 || messages.Messages[0].Seq != 1 || messages.Messages[1].Seq != 2 {
-		t.Fatalf("launch messages = %+v", messages.Messages)
-	}
-	if messages.Messages[1].State != LaunchStatusRunning {
-		t.Fatalf("launch running message = %+v", messages.Messages[1])
+	if _, err := inspector.QueueMessages(context.Background(), "launch"); err == nil {
+		t.Fatal("Eland launch queue was accepted by the Nyala queue inspector")
 	}
 }
