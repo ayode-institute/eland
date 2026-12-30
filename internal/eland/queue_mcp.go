@@ -16,16 +16,16 @@ func queueToolDefinitions() []mcpTool {
 	return []mcpTool{
 		{
 			Name:        "list_queues",
-			Description: "List every queue in use by this Eland instance: the Eland launch queue, Nyala work queues, and Nyala dead-letter queues. Each queue carries its stable id, kind, name, partition, depth, inflight count, expiring leases, dead-letter count, availability and oldest enqueue time. Reads are read-only and report store errors explicitly.",
+			Description: "List every Nyala queue in use by this Eland instance: Nyala work queues and their dead-letter queues. Each queue carries its stable id, kind, name, partition, depth, inflight count, expiring leases, dead-letter count, availability and oldest enqueue time. Reads are read-only and report store errors explicitly. The Eland launch queue is served separately by list_queue.",
 			InputSchema: emptySchema(),
 		},
 		{
 			Name:        "get_queue_messages",
-			Description: "Return every message in one queue in order (head first for Nyala work queues, stored order for dead-letter queues, ticket order for the launch queue), with display metadata and the complete stored JSON document for each message.",
+			Description: "Return every message in one Nyala queue in queue order (head first for work queues, stored order for dead-letter queues), with display metadata and the complete stored JSON document for each message.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"queue": map[string]any{"type": "string", "description": "Queue id from list_queues (launch, queue:<partition>, or deadletter:<partition>)"},
+					"queue": map[string]any{"type": "string", "description": "Nyala queue id from list_queues (queue:<partition> or deadletter:<partition>)"},
 				},
 				"required":             []string{"queue"},
 				"additionalProperties": false,

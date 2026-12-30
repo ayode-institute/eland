@@ -329,7 +329,7 @@ func run() int {
 			log.Printf("eland: listen %q: %v", *listen, listenErr)
 			return 2
 		}
-		queueInspector := eland.NewQueueInspector(registryConfig, queue, time.Now)
+		queueInspector := eland.NewQueueInspector(registryConfig, time.Now)
 		server = &http.Server{
 			Handler:           eland.NewMCPHandlerWithQueues(controller, hartebeestController, queue, assistantService, jobsScheduler, queueInspector),
 			ReadHeaderTimeout: 15 * time.Second,

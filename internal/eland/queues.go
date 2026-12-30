@@ -19,8 +19,8 @@ import (
 	"github.com/ayode-institute/nyala"
 )
 
-// QueueSummary is one queue visible to a reader: Eland's launch queue, one
-// Nyala work partition, or one Nyala dead-letter queue.
+// QueueSummary is one Nyala queue visible to a reader: a work partition or its
+// dead-letter queue.
 type QueueSummary struct {
 	ID               string `json:"id"`
 	Kind             string `json:"kind"`
@@ -77,18 +77,17 @@ type QueueMessages struct {
 	Messages []QueueMessage `json:"messages"`
 }
 
-// QueueInspector reads Eland's launch queue and the Nyala queue store without
-// mutating either.
+// QueueInspector reads the Nyala queue store without mutating it.
 type QueueInspector struct {
 	storeRoot     string
 	controlSocket string
-	launchQueue   *LaunchQueue
 	now           func() time.Time
 	openStore     func(root, socket string) (nyala.Store, error)
 }
 
-// NewQueueInspector builds the read-only queue reader for one Eland instance.
-func NewQueueInspector(config RegistryConfig, launchQueue *LaunchQueue, now func() time.Time) *QueueInspector {
+// NewQueueInspector builds the read-only Nyala queue reader for one Eland
+// instance.
+func NewQueueInspector(config RegistryConfig, now func() time.Time) *QueueInspector {
 	if now == nil {
 		now = time.Now
 	}
@@ -99,7 +98,6 @@ func NewQueueInspector(config RegistryConfig, launchQueue *LaunchQueue, now func
 	return &QueueInspector{
 		storeRoot:     storeRoot,
 		controlSocket: RegistryControlSocket(config),
-		launchQueue:   launchQueue,
 		now:           now,
 		openStore:     openNyalaStore,
 	}
@@ -123,15 +121,13 @@ func (q *QueueInspector) readAt() string {
 	return q.now().UTC().Format(time.RFC3339Nano)
 }
 
-// Queues returns every queue in use by this Eland instance.
+// Queues returns every Nyala work queue and dead-letter queue in use by this
+// Eland instance.
 func (q *QueueInspector) Queues(ctx context.Context) (QueueList, error) {
 	if q == nil {
 		return QueueList{Enabled: false, ReadAt: time.Now().UTC().Format(time.RFC3339Nano), Queues: []QueueSummary{}}, nil
 	}
 	view := QueueList{Enabled: true, StoreRoot: q.storeRoot, ReadAt: q.readAt(), Queues: []QueueSummary{}}
-	if q.launchQueue != nil {
-		view.Queues = append(view.Queues, q.launchSummary())
-	}
 	if strings.TrimSpace(q.storeRoot) == "" || q.openStore == nil {
 		return view, nil
 	}
@@ -191,25 +187,6 @@ func (q *QueueInspector) Queues(ctx context.Context) (QueueList, error) {
 	return view, nil
 }
 
-func (q *QueueInspector) launchSummary() QueueSummary {
-	status := q.launchQueue.Status()
-	summary := QueueSummary{ID: "launch", Kind: "launch", Name: "launch", Depth: len(status.Entries)}
-	if status.LastError != "" {
-		summary.Error = status.LastError
-	}
-	var oldest string
-	for _, entry := range status.Entries {
-		if entry.Status == LaunchStatusRunning {
-			summary.Inflight++
-		}
-		if entry.Status != LaunchStatusTerminal && oldest == "" {
-			oldest = entry.RequestedAt
-		}
-	}
-	summary.OldestEnqueuedAt = oldest
-	return summary
-}
-
 // QueueMessages returns every message in one queue in its queue order.
 func (q *QueueInspector) QueueMessages(ctx context.Context, queueID string) (QueueMessages, error) {
 	if q == nil {
@@ -220,11 +197,6 @@ func (q *QueueInspector) QueueMessages(ctx context.Context, queueID string) (Que
 		return QueueMessages{}, errors.New("queue is required")
 	}
 	switch {
-	case queueID == "launch":
-		if q.launchQueue == nil {
-			return QueueMessages{}, errors.New("the launch queue is not enabled")
-		}
-		return q.launchMessages(), nil
 	case strings.HasPrefix(queueID, "queue:"):
 		return q.nyalaMessages(ctx, "work", strings.TrimPrefix(queueID, "queue:"))
 	case strings.HasPrefix(queueID, "deadletter:"):
@@ -232,28 +204,6 @@ func (q *QueueInspector) QueueMessages(ctx context.Context, queueID string) (Que
 	default:
 		return QueueMessages{}, fmt.Errorf("unknown queue %q", queueID)
 	}
-}
-
-func (q *QueueInspector) launchMessages() QueueMessages {
-	status := q.launchQueue.Status()
-	view := QueueMessages{Queue: q.launchSummary(), ReadAt: q.readAt(), Messages: []QueueMessage{}}
-	for index, entry := range status.Entries {
-		raw, err := json.Marshal(entry)
-		if err != nil {
-			raw = json.RawMessage("null")
-		}
-		message := QueueMessage{
-			Index: index, Seq: entry.Ticket, ID: fmt.Sprintf("ticket:%d", entry.Ticket),
-			Kind: entry.Kind, State: entry.Status, Attempts: entry.Attempts,
-			EnqueuedAt: entry.RequestedAt, At: entry.UpdatedAt, Error: entry.LastError,
-			Message: raw,
-		}
-		if entry.Suspension != nil {
-			message.Reason = string(entry.Suspension.Reason)
-		}
-		view.Messages = append(view.Messages, message)
-	}
-	return view
 }
 
 type nyalaState struct {
