@@ -96,6 +96,11 @@ func (q *LaunchQueue) notifyTransitionLocked(previous, next LaunchEntry) {
 		details["action"] = next.Action
 	case next.Status == LaunchStatusSuspended && next.Suspension != nil:
 		suspension := next.Suspension
+		if !suspensionFreshForEntry(next, *suspension) {
+			// A suspension older than this ticket's attempt is inherited
+			// history, not a new human or agent attention event.
+			return
+		}
 		material := previous.Status != LaunchStatusSuspended || previous.Suspension == nil || previous.Suspension.Reason != suspension.Reason
 		if !material && suspension.Reason != SuspensionLease && suspension.Reason != SuspensionDependency {
 			material = previous.Suspension.Question != suspension.Question ||

@@ -406,9 +406,16 @@ of the ticket's request time and its latest claim or requeue time. A Hartebeest
 process that started before that boundary is neither adopted as the ticket's
 run nor read as its result. Claiming refreshes the boundary, as do a decision
 resume, a lease re-acquire, a dependency wake and a start-failure retry, so a
-previous exit cannot settle the requeued ticket. A recovered ticket still
-adopts or settles against its own run; an adopted run carries no start time,
-and an old row without `lastAttemptAt` keeps its request-time boundary.
+previous exit cannot settle the requeued ticket. A workflow snapshot belongs
+only to the ticket whose run wrote it: authoring tickets never read a route
+workflow snapshot from the issue leaf, and a route/run snapshot whose run
+identity differs from the ticket's run directory, or whose timestamp or
+suspension predates the attempt boundary, is ignored as history. A missing or
+stale snapshot leaves a live ticket running; on exit it suspends with
+`reason: failure` rather than inheriting a superseded route's suspension. A
+recovered ticket still adopts or settles against its own run; an adopted run
+carries no start time, and an old row without `lastAttemptAt` keeps its
+request-time boundary.
 
 An authorised decision is carried by `decision_file` (absolute) on a resume. An
 `enqueue_run` request naming it (or a queued `start_instance`) resumes the
@@ -468,6 +475,8 @@ named by `--notification-dir`) on meaningful queue transitions:
 - `issue.agent_attention` for `failure` suspensions;
 - `issue.blocked` for `lease` and `dependency` suspensions;
 - `issue.resumed` when a suspended ticket is requeued or resumed;
+- a suspension whose `since` predates the current ticket attempt is inherited
+  history and emits no notification;
 - `dispatcher.session_designated` as a bootstrap event when a new session is
   designated (or an explicit `force_bootstrap` is requested), pointing the
   session at its dispatcher role instructions.
