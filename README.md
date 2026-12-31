@@ -365,11 +365,17 @@ announcement selects it.
 
 An entry admitted with `dependsOn` is suspended with `reason: dependency` and is
 not started. It carries the dependency reference and the terminal condition that
-wakes it (`wakeWhen`, default `terminal`, or one terminal outcome). The scheduler
-evaluates the dependency on each scan and on terminal transitions, never
-continuously: a dependency that reaches a terminal the wait accepts requeues the
-entry; one that closes with a different outcome suspends the entry with
-`reason: decision` and names both outcomes. A dependency with no recorded
+wakes it (`wakeWhen`, default `terminal`, or one terminal outcome). Before
+suspending on a canonical-issue dependency that has no active or runnable
+producer ticket (no queue ticket and no recorded workflow snapshot), Eland
+auto-enqueues a producer authoring ticket from the request's
+`dependency_producer` template (or a route/run producer for an absolute path
+dependency). If no template is supplied for a missing issue producer, admission
+is refused with a named missing-producer error instead of parking forever. The
+scheduler evaluates the dependency on each scan and on terminal transitions,
+never continuously: a dependency that reaches a terminal the wait accepts
+requeues the entry; one that closes with a different outcome suspends the entry
+with `reason: decision` and names both outcomes. A dependency with no recorded
 workflow record stays parked; Eland never infers a status it did not read.
 
 A lease suspension is resumed by the queue once its pending keys are free, as
@@ -895,14 +901,14 @@ and storage root.
 |---|---|---|
 | `list_state` | none | Full monitor state: daemon configuration including storage root, last scan, every Klipspringer `_live` instance with its state dir/source and fresh component status collected through Hartebeest, and every Hartebeest run Eland started or adopted (`adopted: true`); a managed exited run is retired only once a ticket settles from it, so a resumed ticket's stale exit remains until its next successful start replaces it; includes the launch-queue status when `--launch-queue` is enabled |
 | `list_instances` | none | Running Klipspringer list: `liveKey`, issue, step, instance, agent, `targetPid`/`supervisorPid`, verdict (including `paused`), leaf, `readyFile`, `stateDir`/`stateSource`, `paused`, Sassaby `controlState`/`controlPendingOn`, route `routeState`/`routeOutcome`, and the fresh nested `status` collected through Hartebeest from Klipspringer and Blesbok |
-| `start_instance` | `run` or `route`; optional `log_path`, `queue`, `issue`, `priority`, `requiredResources`, `operation`, `dependsOn`, `wakeWhen`, `decision_file`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Starts one **Hartebeest** run (or resumes it with `decision_file`), or enqueues it when `queue` is true |
+| `start_instance` | `run` or `route`; optional `log_path`, `queue`, `issue`, `priority`, `requiredResources`, `operation`, `dependsOn`, `wakeWhen`, `dependency_producer`, `decision_file`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Starts one **Hartebeest** run (or resumes it with `decision_file`), or enqueues it when `queue` is true |
 | `get_server_limits` | none | Current server-limits configuration for Oribi: `present`/`enabled`, `configPath`, `version`, `host` (`cgroup` memory limits and `minAvailableMemory`), `workloadCGroups` (named profiles including memory and CPU/tasks limits), `concurrency` (`maxActiveRoutes` and `limitGroups` with their `maxActive` caps), `hostSlice` and `hostScopeActive`; read-only and always schema-validated through `view_schemas` |
 | `list_queue` | none | Every ticket with `status` (`queued`, `running`, `suspended`, `terminal`), machine `state` and `stateKind`, nested `suspension` or `terminal`, issue, required resources, blockers, position and attempts; unfinished entries come first and terminal rows stay visible |
 | `list_queues` | none | Read-only list of every Nyala queue in use by this Eland instance: Nyala work queues and their dead-letter queues, with depth, inflight/live-lease counts, dead-letter count, availability and oldest enqueue time. The Eland launch queue remains available through `list_queue`. |
 | `get_queue_messages` | `queue` | Every message in the selected Nyala queue in queue order (head first for work queues, stored order for dead-letter queues), with state/lease/attempt metadata and the complete stored JSON document |
-| `enqueue_run` | `run`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation`, `dependsOn`, `wakeWhen`, `decision_file`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Enqueues a run resume, or resumes a suspended ticket in place with `decision_file`; a duplicate unfinished request for the issue returns the existing ticket, and an explicit new attempt supersedes it |
-| `enqueue_route` | `route`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation`, `dependsOn`, `wakeWhen`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Enqueues a new accepted route; a duplicate unfinished request for the issue returns the existing ticket, and an explicit new attempt supersedes it |
-| `enqueue_issue` | `issue`, `prompt_file`, `cwd`, `config`, `machine`, `state_root`; optional `title`, `description`, `context_file`, `surface_manifest`, `provider_id`, `report`, `max_duration`, `priority`, `log_path`, `operation`, `dependsOn`, `wakeWhen`, `newAttempt`, `reopen` | Admits one issue for route authoring; on an accepted route it creates the route ticket for the same issue, and on a refusal it suspends the authoring ticket with `reason: decision`. Optional `title` and `description` are recorded on the authoring ticket as issue metadata |
+| `enqueue_run` | `run`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation`, `dependsOn`, `wakeWhen`, `dependency_producer`, `decision_file`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Enqueues a run resume, or resumes a suspended ticket in place with `decision_file`; a duplicate unfinished request for the issue returns the existing ticket, and an explicit new attempt supersedes it |
+| `enqueue_route` | `route`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation`, `dependsOn`, `wakeWhen`, `dependency_producer`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Enqueues a new accepted route; a duplicate unfinished request for the issue returns the existing ticket, and an explicit new attempt supersedes it |
+| `enqueue_issue` | `issue`, `prompt_file`, `cwd`, `config`, `machine`, `state_root`; optional `title`, `description`, `context_file`, `surface_manifest`, `provider_id`, `report`, `max_duration`, `priority`, `log_path`, `operation`, `dependsOn`, `wakeWhen`, `dependency_producer`, `newAttempt`, `reopen` | Admits one issue for route authoring; on an accepted route it creates the route ticket for the same issue, and on a refusal it suspends the authoring ticket with `reason: decision`. Optional `title` and `description` are recorded on the authoring ticket as issue metadata |
 | `answer_queue_entry` | `ticket`, `decision` (`answer`, `revise`, `repair`, `disposition`); optional `answer`, `outcome`, `authorized_by`, `reason`, `decided_at`, `correlation_id` | Answers a suspended human escalation: reads `escalation.json` at `decisionRef`, binds the question and correlation, writes the decision Hartebeest accepts, and requeues the ticket with that decision file |
 | `decide_queue_entry` | `ticket`, `action` (`accept`, `cut`, `abandon`), `authorized_by`, `reason`; optional `decided_at`, `outcome`, `instructions` | Acts on a bare decision suspension (no escalation record): `accept` writes an `authorize` decision waiving `route-cycle-budget` for the current suspension and resumes; `abandon` writes an authorised `disposition` decision with a non-delivery outcome and resumes; `cut` writes a new route-authoring prompt from the current planning record, supersedes the ticket and enqueues route authoring |
 | `cancel_queue_entry` | `ticket`, `actor`, `reason` | Makes one entry terminal with `outcome: cancelled` and an authorized decision; a live Hartebeest process must be stopped first |

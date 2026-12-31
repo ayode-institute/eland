@@ -437,6 +437,37 @@ func TestMCPEnqueueIssueCreatesAnAuthoringTicket(t *testing.T) {
 	}
 }
 
+func TestMCPEnqueueDependencyProducerTemplate(t *testing.T) {
+	root, _ := newRoot(t)
+	clock, now := launchClock(t)
+	controller := testController(t, root, clock, &fakeSteer{}, &fakeRegistry{}, time.Second)
+	storage := t.TempDir()
+	queue := openTestQueue(t, storage, now)
+	server := httptest.NewServer(testHandlerWithQueue(t, controller, nil, queue))
+	defer server.Close()
+	cwd, prompt, config, machine, stateRoot := authorFixture(t)
+	waitingPath := writeLaunchRoute(t, filepath.Join(t.TempDir(), "waiting.json"), "planned", []string{"delivered"}, nil)
+	result := toolCall(t, server.URL, "enqueue_route", map[string]any{
+		"route": waitingPath, "issue": "owner/project#2", "dependsOn": "owner/project#1",
+		"dependency_producer": map[string]any{
+			"prompt_file": prompt, "cwd": cwd, "config": config, "machine": machine, "state_root": stateRoot,
+		},
+	})
+	if result.IsError {
+		t.Fatalf("enqueue_route failed: %s", string(result.Content[0].Text))
+	}
+	var producer *LaunchEntry
+	for _, entry := range queue.Entries() {
+		if entry.Issue == "owner/project#1" {
+			copy := entry
+			producer = &copy
+		}
+	}
+	if producer == nil || producer.Kind != LaunchKindAuthor || producer.Author == nil || producer.Author.PromptFile != prompt {
+		t.Fatalf("auto-enqueued producer = %+v, entries=%+v", producer, queue.Entries())
+	}
+}
+
 func TestAuthoringTicketRecoversIssueTitleAndDescription(t *testing.T) {
 	storage := t.TempDir()
 	_, now := launchClock(t)

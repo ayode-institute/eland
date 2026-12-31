@@ -264,6 +264,122 @@ func TestDependencySuspensionAndWakeConditions(t *testing.T) {
 	}
 }
 
+func TestEnqueueDependencyAutoEnqueuesProducerFromTemplate(t *testing.T) {
+	storage := t.TempDir()
+	clock, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	cwd, prompt, config, machine, stateRoot := authorFixture(t)
+	waitingPath := writeLaunchRoute(t, filepath.Join(t.TempDir(), "waiting.json"), "planned", []string{"delivered"}, nil)
+	waiting, created, err := queue.Enqueue(LaunchRequest{
+		Kind: LaunchKindRoute, Path: waitingPath, Issue: "owner/project#2",
+		RequiredResources: []string{}, DependsOn: "owner/project#1",
+		DependencyProducer: &AuthorRequest{
+			Title: "dependency title", Description: "dependency description",
+			PromptFile: prompt, Cwd: cwd, Config: config, Machine: machine, StateRoot: stateRoot,
+		},
+	})
+	if err != nil || !created {
+		t.Fatalf("enqueue waiting ticket: %+v created=%v err=%v", waiting, created, err)
+	}
+	if waiting.Status != LaunchStatusSuspended || waiting.Suspension == nil ||
+		waiting.Suspension.Reason != SuspensionDependency || waiting.Suspension.Dependency == nil ||
+		waiting.Suspension.Dependency.DependsOn != "owner/project#1" {
+		t.Fatalf("waiting ticket = %+v", waiting)
+	}
+	var producer *LaunchEntry
+	for _, entry := range queue.Entries() {
+		if entry.Issue == "owner/project#1" {
+			copy := entry
+			producer = &copy
+		}
+	}
+	if producer == nil {
+		t.Fatalf("producer ticket was not auto-enqueued: %+v", queue.Entries())
+	}
+	if producer.Kind != LaunchKindAuthor || producer.Status != LaunchStatusQueued || producer.Author == nil ||
+		producer.Author.Issue != "owner/project#1" || producer.Author.Cwd != cwd ||
+		producer.Author.Title != "dependency title" || producer.Author.Description != "dependency description" {
+		t.Fatalf("producer ticket = %+v", *producer)
+	}
+	claimed, ok, err := queue.ClaimNext(*clock, map[string]bool{})
+	if err != nil || !ok || claimed.Ticket != producer.Ticket {
+		t.Fatalf("claim = %+v ok=%v err=%v, want producer ticket %d", claimed, ok, err, producer.Ticket)
+	}
+}
+
+func TestEnqueueDependencyUsesExistingActiveProducer(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	cwd, prompt, config, machine, stateRoot := authorFixture(t)
+	producer := authorEntry(t, queue, cwd, prompt, config, machine, stateRoot, "owner/project#1")
+	waitingPath := writeLaunchRoute(t, filepath.Join(t.TempDir(), "waiting.json"), "planned", []string{"delivered"}, nil)
+	if _, _, err := queue.Enqueue(LaunchRequest{
+		Kind: LaunchKindRoute, Path: waitingPath, Issue: "owner/project#2",
+		RequiredResources: []string{}, DependsOn: "owner/project#1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	entries := queue.Entries()
+	if len(entries) != 2 {
+		t.Fatalf("entries = %+v, want existing producer plus waiting ticket", entries)
+	}
+	var found bool
+	for _, entry := range entries {
+		if entry.Ticket == producer.Ticket && entry.Status == LaunchStatusQueued {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("existing producer was not preserved: %+v", entries)
+	}
+}
+
+func TestEnqueueDependencyRefusesParkWithoutProducerTemplate(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	waitingPath := writeLaunchRoute(t, filepath.Join(t.TempDir(), "waiting.json"), "planned", []string{"delivered"}, nil)
+	_, _, err := queue.Enqueue(LaunchRequest{
+		Kind: LaunchKindRoute, Path: waitingPath, Issue: "owner/project#2",
+		RequiredResources: []string{}, DependsOn: "owner/project#1",
+	})
+	if err == nil || !strings.Contains(err.Error(), "no active or runnable producer ticket") {
+		t.Fatalf("missing-producer error = %v", err)
+	}
+	if entries := queue.Entries(); len(entries) != 0 {
+		t.Fatalf("a ticket was parked without a producer: %+v", entries)
+	}
+}
+
+func TestEnqueueDependencyAutoEnqueuesRoutePathProducer(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	dependencyPath := writeLaunchRoute(t, filepath.Join(t.TempDir(), "dependency.json"), "planned", []string{"delivered"}, nil)
+	waitingPath := writeLaunchRoute(t, filepath.Join(t.TempDir(), "waiting.json"), "planned", []string{"delivered"}, nil)
+	waiting, created, err := queue.Enqueue(LaunchRequest{
+		Kind: LaunchKindRoute, Path: waitingPath, Issue: "owner/project#2",
+		RequiredResources: []string{}, DependsOn: dependencyPath,
+	})
+	if err != nil || !created {
+		t.Fatalf("enqueue waiting ticket: %+v created=%v err=%v", waiting, created, err)
+	}
+	var producer *LaunchEntry
+	for _, entry := range queue.Entries() {
+		if entry.Path == dependencyPath {
+			copy := entry
+			producer = &copy
+		}
+	}
+	if producer == nil || producer.Kind != LaunchKindRoute || producer.Status != LaunchStatusQueued {
+		t.Fatalf("producer ticket = %+v, entries=%+v", producer, queue.Entries())
+	}
+	if waiting.Status != LaunchStatusSuspended || waiting.Suspension == nil || waiting.Suspension.Reason != SuspensionDependency {
+		t.Fatalf("waiting ticket = %+v", waiting)
+	}
+}
+
 func TestDependencyOutcomeMismatchAsksForADecision(t *testing.T) {
 	storage := t.TempDir()
 	_, now := launchClock(t)

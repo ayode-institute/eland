@@ -359,6 +359,10 @@ type LaunchRequest struct {
 	// of queued. WakeWhen defaults to terminal.
 	DependsOn string `json:"dependsOn,omitempty"`
 	WakeWhen  string `json:"wakeWhen,omitempty"`
+	// DependencyProducer is the authoring template Eland uses to auto-enqueue a
+	// producer ticket for a canonical-issue dependency that has no active or
+	// runnable producer ticket. Its Issue is replaced with the dependency issue.
+	DependencyProducer *AuthorRequest `json:"dependencyProducer,omitempty"`
 	// DecisionFile is the authorised decision record that resumes a suspended
 	// run. It is passed to `hartebeest resume --decision-file`.
 	DecisionFile string `json:"decisionFile,omitempty"`
@@ -941,6 +945,24 @@ func (q *LaunchQueue) Enqueue(request LaunchRequest) (LaunchEntry, bool, error) 
 	if decisionFile != "" && kind == LaunchKindAuthor {
 		return LaunchEntry{}, false, fmt.Errorf("a decision file applies to a suspended run or route, not an authoring ticket")
 	}
+	if dependsOn != "" {
+		producer, err := q.dependencyProducerRequestLocked(dependsOn, request)
+		if err != nil {
+			return LaunchEntry{}, false, err
+		}
+		if producer != nil {
+			// Auto-enqueue runs through the same validated Enqueue path. Release
+			// the queue lock during that call and take it again before creating the
+			// waiting ticket so both transitions share one idempotent admission
+			// mechanism without a re-entrant lock.
+			q.mu.Unlock()
+			_, _, enqueueErr := q.Enqueue(*producer)
+			q.mu.Lock()
+			if enqueueErr != nil {
+				return LaunchEntry{}, false, fmt.Errorf("auto-enqueue dependency producer %s: %w", dependsOn, enqueueErr)
+			}
+		}
+	}
 	now := q.now().UTC().Format(time.RFC3339Nano)
 	ticket := q.nextTicket
 	if kind == LaunchKindAuthor && logPath == "" {
@@ -979,6 +1001,68 @@ func (q *LaunchQueue) Enqueue(request LaunchRequest) (LaunchEntry, bool, error) 
 	q.entries[entry.Ticket] = entry
 	q.nextTicket++
 	return entry, true, nil
+}
+
+// dependencyProducerRequestLocked returns an authoring or route/run request
+// that auto-enqueues a producer for a dependency which has no active or
+// runnable queue ticket. A canonical-issue dependency needs a supplied
+// authoring template because Eland never invents consumer-specific route
+// configuration; a path dependency carries its own launch target. A nil result
+// means the dependency already has a queue record or a recorded workflow
+// snapshot, so the caller may park normally.
+func (q *LaunchQueue) dependencyProducerRequestLocked(dependsOn string, request LaunchRequest) (*LaunchRequest, error) {
+	dependsOn = strings.TrimSpace(dependsOn)
+	if dependsOn == "" {
+		return nil, nil
+	}
+	if _, _, ok := splitIssueRef(dependsOn); ok {
+		canonical := canonicalIssueForLeaf(q.registryRoot, q.storageRoot, dependsOn)
+		for _, entry := range q.entries {
+			if entry.Issue != "" && records.SameIssue(entry.Issue, canonical) {
+				return nil, nil
+			}
+		}
+		if stateDir := derivedStateDir(q.storageRoot, canonical); stateDir != "" {
+			if snapshot, ok := readWorkflowSnapshotFile(stateDir); ok && snapshot.DecodeError == "" {
+				return nil, nil
+			}
+		}
+		if request.DependencyProducer == nil {
+			return nil, fmt.Errorf("dependency %s has no active or runnable producer ticket and no dependency producer authoring template to auto-enqueue one", canonical)
+		}
+		template := *request.DependencyProducer
+		template.Issue = canonical
+		return &LaunchRequest{
+			Kind: LaunchKindAuthor, Path: template.Cwd, Issue: canonical,
+			Author: &template, Title: template.Title, Description: template.Description,
+			ProviderID: template.ProviderID, Report: template.Report,
+			MaxDuration: template.MaxDuration, Priority: request.Priority,
+			Operation: "dependency-producer:" + canonical,
+		}, nil
+	}
+	if filepath.IsAbs(dependsOn) {
+		for _, entry := range q.entries {
+			if entry.Path == dependsOn || entry.RunDir == dependsOn {
+				return nil, nil
+			}
+		}
+		info, err := os.Stat(dependsOn)
+		if err != nil {
+			return nil, fmt.Errorf("dependency %s has no active or runnable producer ticket: %v", dependsOn, err)
+		}
+		kind := LaunchKindRun
+		if info.Mode().IsRegular() {
+			kind = LaunchKindRoute
+		}
+		return &LaunchRequest{
+			Kind: kind, Path: dependsOn, Priority: request.Priority,
+			Operation: "dependency-producer:" + dependsOn,
+		}, nil
+	}
+	// ticket:<n> and other references have no authoring context to enqueue;
+	// the scheduler evaluates their recorded terminal state and wakes or asks
+	// for a decision.
+	return nil, nil
 }
 
 func terminalLaunchRefusal(issue, state, outcome, recordedBy string) error {
