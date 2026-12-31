@@ -117,8 +117,12 @@ type HartebeestController struct {
 	storageRoot  string
 	registryRoot string
 	leases       LeaseInspector
-	mu           sync.Mutex
-	runs         map[string]*managedHartebeest
+	limits       *ServerLimits
+	// systemdRunLookup resolves the systemd-run executable when step cgroup
+	// limits are configured. Tests replace it with a fake or a failure.
+	systemdRunLookup func() (string, error)
+	mu               sync.Mutex
+	runs             map[string]*managedHartebeest
 }
 
 // NewHartebeestController returns the controller for the configured binaries.
@@ -130,7 +134,25 @@ func NewHartebeestController(monitor *Monitor, registry Registry, binary, host, 
 		monitor: monitor, registry: registry, binary: binary,
 		host: host, run: run, startGrace: startGrace, stopTimeout: stopTimeout,
 		logger: logger, runs: map[string]*managedHartebeest{},
+		systemdRunLookup: func() (string, error) { return exec.LookPath("systemd-run") },
 	}
+}
+
+// SetServerLimits attaches the optional server-limits configuration. When step
+// cgroup limits are configured, every launch is wrapped in a systemd-run user
+// scope so the Hartebeest process itself is tracked with the configured limits.
+func (c *HartebeestController) SetServerLimits(limits *ServerLimits) {
+	c.limits = limits
+}
+
+// SetSystemdRunLookup replaces the systemd-run executable resolver. It is the
+// test seam for faking or disabling systemd-run; a nil lookup restores the
+// default exec.LookPath("systemd-run").
+func (c *HartebeestController) SetSystemdRunLookup(lookup func() (string, error)) {
+	if lookup == nil {
+		lookup = func() (string, error) { return exec.LookPath("systemd-run") }
+	}
+	c.systemdRunLookup = lookup
 }
 
 // SetLeaseInspector attaches the store that answers whether a stopped run's
@@ -174,6 +196,7 @@ func (c *HartebeestController) Start(ctx context.Context, request HartebeestStar
 	mode := "run"
 	target := ""
 	runDir := ""
+	routePath := ""
 	issue, leaf := "", ""
 	var args []string
 	switch {
@@ -210,6 +233,7 @@ func (c *HartebeestController) Start(ctx context.Context, request HartebeestStar
 			return HartebeestResult{}, fmt.Errorf("route %q is not a regular file", route)
 		}
 		target = route
+		routePath = route
 		runDir = filepath.Dir(route)
 	}
 	if !hasPlan {
@@ -265,7 +289,32 @@ func (c *HartebeestController) Start(ctx context.Context, request HartebeestStar
 			args = append(args, "--decision-file", decisionFile)
 		}
 	}
-	command := exec.Command(c.binary, args...)
+	commandLine := c.binary
+	argv := args
+	wrappedInScope := false
+	if c.limits != nil {
+		cgroup := c.launchCgroup(hasPlan, runDir, routePath, issue)
+		if cgroup.HasLimits() {
+			systemdRun, lookupErr := c.systemdRunLookup()
+			if lookupErr != nil || strings.TrimSpace(systemdRun) == "" {
+				logFile.Close()
+				if lookupErr == nil {
+					lookupErr = fmt.Errorf("executable was not found")
+				}
+				return HartebeestResult{}, fmt.Errorf("server limits are configured but systemd-run is unavailable: %v", lookupErr)
+			}
+			unit := newHartebeestSystemdUnit(mode, target, time.Now())
+			commandLine, argv = wrapCgroupCommand(systemdRun, c.binary, args, cgroup, unit)
+			wrappedInScope = true
+		}
+	}
+	command := exec.Command(commandLine, argv...)
+	if wrappedInScope {
+		// The route already runs inside its bounded scope; nested stack-build
+		// isolation must exec inside it instead of creating a sibling scope that
+		// would escape the route's memory/CPU limits.
+		command.Env = append(os.Environ(), "AYODE_BUILD_ISOLATION_ACTIVE=1")
+	}
 	if hasPlan {
 		command.Dir = request.Plan.Cwd
 	}
@@ -347,6 +396,109 @@ func (c *HartebeestController) Start(ctx context.Context, request HartebeestStar
 		LogPath: managed.logPath, StartedAt: formatInstant(managed.startedAt),
 		Issue: managed.issue, Leaf: managed.leaf,
 	}, nil
+}
+
+// launchCgroup selects the cgroup profile for one Hartebeest launch. A plan
+// launch always uses step.cgroup; a run/route uses step.builder only when its
+// current or snapshot state clearly belongs to a building/deploying state and
+// builder limits are configured. Otherwise step.cgroup applies.
+func (c *HartebeestController) launchCgroup(hasPlan bool, runDir, routePath, issue string) CgroupLimits {
+	if c == nil || c.limits == nil {
+		return CgroupLimits{}
+	}
+	if !c.limits.Step.Cgroup.HasLimits() && !c.limits.Step.Builder.HasLimits() {
+		return CgroupLimits{}
+	}
+	state := ""
+	if !hasPlan {
+		if snapshot, ok := readWorkflowSnapshot(runDir, issue, c.storageRoot); ok && snapshot.DecodeError == "" {
+			state = snapshot.State
+		}
+		if state == "" && strings.TrimSpace(routePath) != "" {
+			if document, err := readRouteLeaseDocument(routePath); err == nil {
+				state = strings.TrimSpace(document.Entry)
+			}
+		}
+		if state == "" && strings.TrimSpace(runDir) != "" {
+			if document, err := readRouteLeaseDocument(filepath.Join(runDir, "route.accepted.json")); err == nil {
+				state = strings.TrimSpace(document.Entry)
+			}
+		}
+		if state == "" && strings.TrimSpace(runDir) != "" {
+			state, _, _, _ = latestHartebeestState(runDir)
+		}
+	}
+	if IsBuilderLaunchState(state) && c.limits.Step.Builder.HasLimits() {
+		return c.limits.Step.Builder
+	}
+	return c.limits.Step.Cgroup
+}
+
+// wrapCgroupCommand builds the systemd-run --user --scope invocation that
+// executes binary in place with the configured cgroup properties. --scope
+// execs the command rather than forking a daemon, so exec.Cmd's PID remains the
+// Hartebeest PID; stdout/stderr, working directory, environment and arguments
+// are preserved.
+func wrapCgroupCommand(systemdRun, binary string, args []string, cgroup CgroupLimits, unit string) (string, []string) {
+	argv := []string{"--user", "--scope", "--quiet"}
+	if name := strings.TrimSpace(unit); name != "" {
+		argv = append(argv, "--unit="+name)
+	}
+	for _, property := range cgroupProperties(cgroup) {
+		argv = append(argv, "--property="+property)
+	}
+	argv = append(argv, "--", binary)
+	argv = append(argv, args...)
+	return systemdRun, argv
+}
+
+func cgroupProperties(cgroup CgroupLimits) []string {
+	properties := make([]string, 0, 5)
+	if value := strings.TrimSpace(cgroup.MemoryHigh); value != "" {
+		properties = append(properties, "MemoryHigh="+value)
+	}
+	if value := strings.TrimSpace(cgroup.MemoryMax); value != "" {
+		properties = append(properties, "MemoryMax="+value)
+	}
+	if value := strings.TrimSpace(cgroup.MemorySwapMax); value != "" {
+		properties = append(properties, "MemorySwapMax="+value)
+	}
+	if cgroup.CPUQuotaPercent > 0 {
+		properties = append(properties, fmt.Sprintf("CPUQuota=%d%%", cgroup.CPUQuotaPercent))
+	}
+	if cgroup.TasksMax > 0 {
+		properties = append(properties, fmt.Sprintf("TasksMax=%d", cgroup.TasksMax))
+	}
+	return properties
+}
+
+// newHartebeestSystemdUnit returns a sanitized, collision-resistant scope unit
+// name for one launch.
+func newHartebeestSystemdUnit(mode, target string, at time.Time) string {
+	return fmt.Sprintf("eland-hartebeest-%s-%s-%d-%d",
+		systemdUnitComponent(mode), systemdUnitComponent(filepath.Base(target)), os.Getpid(), at.UnixNano())
+}
+
+func systemdUnitComponent(value string) string {
+	var builder strings.Builder
+	for _, character := range strings.ToLower(strings.TrimSpace(value)) {
+		switch {
+		case character >= 'a' && character <= 'z',
+			character >= '0' && character <= '9',
+			character == '-', character == '_', character == '.':
+			builder.WriteRune(character)
+		default:
+			builder.WriteByte('-')
+		}
+	}
+	component := strings.Trim(builder.String(), "-.")
+	if len(component) > 32 {
+		component = component[:32]
+	}
+	if component == "" {
+		return "launch"
+	}
+	return component
 }
 
 // planArgs validates one authoring request and builds the Hartebeest plan

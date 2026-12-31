@@ -88,6 +88,12 @@ func run() int {
 		return 2
 	}
 	jobsConfigPath := flag.String("jobs-config", jobsDefault, "scheduled jobs configuration path; empty disables")
+	serverLimitsDefault, serverLimitsDefaultErr := eland.DefaultServerLimitsPath()
+	if serverLimitsDefaultErr != nil {
+		log.Printf("eland: server limits config path: %v", serverLimitsDefaultErr)
+		return 2
+	}
+	serverLimitsPath := flag.String("server-limits", serverLimitsDefault, "optional server-limits configuration path; empty disables")
 	wakeText := flag.String("wake-text", "", "literal wake text; empty uses the built-in progress prompt")
 	registryConfigPath := flag.String("registry-config", eland.DefaultRegistryConfigPath(), "registry mount configuration path")
 	launchQueue := flag.Bool("launch-queue", false, "enable the recoverable pending-launch queue")
@@ -104,6 +110,14 @@ func run() int {
 	if flag.NArg() != 0 {
 		log.Printf("eland: unexpected arguments: %v", flag.Args())
 		return 2
+	}
+	serverLimits, serverLimitsErr := eland.LoadServerLimits(*serverLimitsPath)
+	if serverLimitsErr != nil {
+		log.Printf("eland: %v", serverLimitsErr)
+		return 2
+	}
+	if serverLimits.Enabled() {
+		log.Printf("eland: server limits loaded from %s", *serverLimitsPath)
 	}
 	registryConfig, registryConfigErr := eland.LoadRegistryConfig(*registryConfigPath)
 	if registryConfigErr != nil {
@@ -219,6 +233,7 @@ func run() int {
 		*hartebeest, host, cfg.Run, *startGrace, *stopTimeout, log.Default())
 	hartebeestController.SetLeaseInspector(*storageRoot, leaseInspector)
 	hartebeestController.SetRegistryRoot(*root)
+	hartebeestController.SetServerLimits(serverLimits)
 	if adopted, adoptErr := hartebeestController.Adopt(); adoptErr != nil {
 		log.Printf("eland: adopt Hartebeest runs: %v", adoptErr)
 	} else if len(adopted) > 0 {
@@ -253,6 +268,7 @@ func run() int {
 			return 2
 		}
 		scheduler.SetAutoResumePolicy(*autoResumeAttempts, *autoResumeBackoff)
+		scheduler.SetServerLimits(serverLimits)
 		dir := strings.TrimSpace(*notificationDir)
 		if dir == "" && *storageRoot != "" {
 			dir = filepath.Join(*storageRoot, "daemon-notification")

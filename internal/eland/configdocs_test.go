@@ -34,6 +34,7 @@ func TestReadmeNamesEveryConfigurationFile(t *testing.T) {
 		"~/.config/eland/registry.json",
 		"~/.config/hartebeest/runtime.json",
 		"~/.config/eland/jobs/config.json",
+		"~/.config/server-limits.json",
 	} {
 		if !strings.Contains(readme, name) {
 			t.Errorf("README does not name the configuration %q", name)

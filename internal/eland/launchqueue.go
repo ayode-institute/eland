@@ -318,9 +318,13 @@ type LaunchEntry struct {
 	NextAttemptAt string            `json:"nextAttemptAt,omitempty"`
 	LastError     string            `json:"lastError,omitempty"`
 	Blockers      []string          `json:"blockers"`
-	Position      int               `json:"position,omitempty"`
-	PID           int               `json:"pid,omitempty"`
-	LogPath       string            `json:"logPath,omitempty"`
+	// DeferredReason names why admission capacity or host memory pressure kept
+	// a queued ticket from being claimed on the latest pass. It is visible in
+	// list_queue and cleared when capacity or memory allows the next claim.
+	DeferredReason string `json:"deferredReason,omitempty"`
+	Position       int    `json:"position,omitempty"`
+	PID            int    `json:"pid,omitempty"`
+	LogPath        string `json:"logPath,omitempty"`
 	// Reopened records that admission was an explicit new attempt or re-open.
 	// Such a ticket may start even while the issue leaf still records a
 	// terminal status.
@@ -1263,6 +1267,36 @@ func (q *LaunchQueue) RefreshBlockers(held map[string]bool) {
 	}
 }
 
+// SetAdmissionDeferrals records the scheduler's capacity or memory deferral
+// reason on every queued entry. It is separate from Blockers so resource
+// blockers keep their existing meaning; a queued entry with a deferral is
+// skipped by ClaimNext until the scheduler clears it. A row is appended only
+// when the reason changes.
+func (q *LaunchQueue) SetAdmissionDeferrals(reasons map[uint64]string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	defer q.projectLocked()
+	for ticket, entry := range q.entries {
+		if entry.Status != LaunchStatusQueued {
+			continue
+		}
+		wanted := strings.TrimSpace(reasons[ticket])
+		if entry.DeferredReason == wanted {
+			continue
+		}
+		previous := entry.DeferredReason
+		entry.DeferredReason = wanted
+		if err := q.appendLocked(&entry); err != nil {
+			q.logger.Printf("eland: launch queue append: %v", err)
+			continue
+		}
+		q.entries[ticket] = entry
+		if wanted != "" && wanted != previous {
+			q.logger.Printf("eland: ticket %d admission deferred: %s", ticket, wanted)
+		}
+	}
+}
+
 // ClaimNext starts the oldest eligible queued entry. A suspended ticket is
 // never claimed: it resumes only when a decision requeues it. It marks the entry
 // running and returns it; the caller launches Hartebeest outside the queue lock.
@@ -1274,7 +1308,7 @@ func (q *LaunchQueue) ClaimNext(at time.Time, held map[string]bool) (LaunchEntry
 		if entry.Status != LaunchStatusQueued {
 			continue
 		}
-		if entry.PID > 0 || len(entry.Blockers) > 0 {
+		if entry.PID > 0 || len(entry.Blockers) > 0 || entry.DeferredReason != "" {
 			continue
 		}
 		// An issue whose leaf records a terminal status is not launched again
@@ -1294,6 +1328,7 @@ func (q *LaunchQueue) ClaimNext(at time.Time, held map[string]bool) (LaunchEntry
 		entry.Suspension = nil
 		entry.Action = "starting"
 		entry.Blockers = []string{}
+		entry.DeferredReason = ""
 		entry.Attempts++
 		entry.LastAttemptAt = at.UTC().Format(time.RFC3339Nano)
 		entry.StartedAt = ""
@@ -1709,6 +1744,9 @@ func (q *LaunchQueue) appendLocked(entry *LaunchEntry) error {
 	default:
 		entry.Suspension = nil
 		entry.Terminal = nil
+	}
+	if entry.Status != LaunchStatusQueued {
+		entry.DeferredReason = ""
 	}
 	entry.Position = 0
 	if err := validateLaunchEntry(*entry); err != nil {
@@ -2425,6 +2463,30 @@ type LaunchScheduler struct {
 	// transient infrastructure stop at one state/step; zero disables it.
 	autoResumeAttempts int
 	autoResumeBackoff  time.Duration
+	// limits is the optional server-limits configuration. A nil or disabled
+	// value preserves the default unbounded admission behaviour.
+	limits *ServerLimits
+	// meminfoPath and memAvailable make host memory pressure parsing testable.
+	meminfoPath  string
+	memAvailable func() (uint64, error)
+}
+
+// SetServerLimits attaches the optional server-limits configuration to the
+// scheduler: concurrency caps and the host MemAvailable admission threshold.
+func (s *LaunchScheduler) SetServerLimits(limits *ServerLimits) {
+	s.limits = limits
+}
+
+// SetMeminfoPath overrides the meminfo file read for host memory pressure.
+// An empty path restores /proc/meminfo.
+func (s *LaunchScheduler) SetMeminfoPath(path string) {
+	s.meminfoPath = strings.TrimSpace(path)
+}
+
+// SetMemAvailableReader overrides the host memory reader; tests use it to
+// exercise read failures without touching the host.
+func (s *LaunchScheduler) SetMemAvailableReader(reader func() (uint64, error)) {
+	s.memAvailable = reader
 }
 
 // SetAutoResumePolicy sets the daemon watchdog's bounded recovery policy for
@@ -2470,6 +2532,7 @@ func NewLaunchScheduler(queue *LaunchQueue, leases LeaseAvailability, starter Ro
 		maxAttempts: maxAttempts, retryBackoff: retryBackoff, startGrace: startGrace,
 		now: now, logger: logger, processAlive: hartebeestProcess,
 		autoResumeAttempts: 3, autoResumeBackoff: 15 * time.Second,
+		meminfoPath: "/proc/meminfo",
 	}, nil
 }
 
@@ -2574,6 +2637,10 @@ func (s *LaunchScheduler) Reconcile(ctx context.Context) error {
 	// is not requeued beside.
 	s.queue.ResumeLeaseWaits(held)
 	s.queue.RefreshBlockers(held)
+	// Server-limits capacity and memory-pressure admission runs after settling
+	// live entries and before choosing the next claim. Over-cap work stays
+	// queued with a visible deferredReason and is claimed on a later pass.
+	s.applyAdmissionLimits(now)
 	claim, ok, err := s.queue.ClaimNext(now, held)
 	if err != nil {
 		s.queue.SetScan(now, err)
@@ -2599,9 +2666,136 @@ func (s *LaunchScheduler) Reconcile(ctx context.Context) error {
 		} else {
 			s.queue.MarkStarted(claim.Ticket, result, s.now())
 		}
+		// Refresh deferral reasons after the claim so remaining over-cap queued
+		// entries are visibly deferred without waiting for another pass.
+		s.applyAdmissionLimits(s.now())
 	}
 	s.queue.SetScan(now, nil)
 	return nil
+}
+
+// applyAdmissionLimits computes capacity and memory-pressure deferrals for the
+// queued entries and records them visibly. When limits are disabled it clears
+// any stale deferral left by an earlier configuration, preserving the default
+// admission behaviour.
+func (s *LaunchScheduler) applyAdmissionLimits(now time.Time) {
+	if s.limits == nil || !s.limits.Enabled() {
+		s.queue.SetAdmissionDeferrals(nil)
+		return
+	}
+	s.queue.SetAdmissionDeferrals(s.admissionDeferrals())
+}
+
+func (s *LaunchScheduler) admissionDeferrals() map[uint64]string {
+	entries := s.queue.Entries()
+	queued := make([]LaunchEntry, 0, len(entries))
+	for _, entry := range entries {
+		if entry.Status == LaunchStatusQueued {
+			queued = append(queued, entry)
+		}
+	}
+	reasons := map[uint64]string{}
+	if len(queued) == 0 {
+		return reasons
+	}
+	if threshold := s.limits.Host.MinAvailableBytes; threshold > 0 {
+		available, err := s.readMemAvailable()
+		if err != nil {
+			reason := fmt.Sprintf("server-limits:minAvailableMemory unavailable: %v", err)
+			for _, entry := range queued {
+				reasons[entry.Ticket] = reason
+			}
+			return reasons
+		}
+		if available < threshold {
+			reason := fmt.Sprintf("server-limits:minAvailableMemory: MemAvailable %s below %s",
+				FormatMemoryBytes(available), FormatMemoryBytes(threshold))
+			for _, entry := range queued {
+				reasons[entry.Ticket] = reason
+			}
+			return reasons
+		}
+	}
+	maxActive := s.limits.Concurrency.MaxActiveRoutes
+	maxHeavy := s.limits.Concurrency.MaxHeavySteps
+	if maxActive <= 0 && maxHeavy <= 0 {
+		return reasons
+	}
+	active, heavy := s.activeLaunchCounts(entries)
+	if maxActive > 0 && active >= maxActive {
+		reason := fmt.Sprintf("server-limits:maxActiveRoutes: %d active at cap %d", active, maxActive)
+		for _, entry := range queued {
+			reasons[entry.Ticket] = reason
+		}
+		return reasons
+	}
+	if maxHeavy > 0 && heavy >= maxHeavy {
+		reason := fmt.Sprintf("server-limits:maxHeavySteps: %d active at cap %d", heavy, maxHeavy)
+		for _, entry := range queued {
+			if s.entryIsHeavy(entry) {
+				reasons[entry.Ticket] = reason
+			}
+		}
+	}
+	return reasons
+}
+
+func (s *LaunchScheduler) readMemAvailable() (uint64, error) {
+	if s.memAvailable != nil {
+		return s.memAvailable()
+	}
+	path := strings.TrimSpace(s.meminfoPath)
+	if path == "" {
+		path = "/proc/meminfo"
+	}
+	return ReadMemAvailable(path)
+}
+
+func (s *LaunchScheduler) activeLaunchCounts(entries []LaunchEntry) (active, heavy int) {
+	for _, entry := range entries {
+		if terminalLaunchStatus(entry.Status) {
+			continue
+		}
+		if entry.Status != LaunchStatusRunning && entry.PID <= 0 {
+			continue
+		}
+		active++
+		if s.entryIsHeavy(entry) {
+			heavy++
+		}
+	}
+	return active, heavy
+}
+
+func (s *LaunchScheduler) entryIsHeavy(entry LaunchEntry) bool {
+	if IsHeavyLaunchState(entry.State) {
+		return true
+	}
+	if entry.Kind == LaunchKindAuthor {
+		return false
+	}
+	runDir := strings.TrimSpace(entry.RunDir)
+	if runDir == "" {
+		runDir = launchRunDir(entry.Kind, entry.Path)
+	}
+	if runDir != "" {
+		if snapshot, ok := readWorkflowSnapshot(runDir, entry.Issue, s.queue.storageRoot); ok &&
+			snapshot.DecodeError == "" && IsHeavyLaunchState(snapshot.State) {
+			return true
+		}
+	}
+	routePath := ""
+	if entry.Kind == LaunchKindRoute {
+		routePath = entry.Path
+	} else if runDir != "" {
+		routePath = filepath.Join(runDir, "route.accepted.json")
+	}
+	if routePath != "" {
+		if document, err := readRouteLeaseDocument(routePath); err == nil && IsHeavyLaunchState(document.Entry) {
+			return true
+		}
+	}
+	return false
 }
 
 // entryByTicket returns the queue's newest row for one ticket.

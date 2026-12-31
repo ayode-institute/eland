@@ -462,6 +462,67 @@ budget is suspended with `reason: failure`. A live Hartebeest process is never
 started twice: on restart the recorded pid is checked and a live process is
 adopted rather than relaunched.
 
+## Server limits
+
+`--server-limits` names an optional host limits file, defaulting to
+`$HOME/.config/server-limits.json`. An absent file (or an empty flag) disables
+all limits and preserves the default unbounded behaviour. A present file is
+validated strictly (`version` must be 1, unknown fields and trailing content are
+refused, sizes must be positive byte sizes such as `5G` or `512MB`, and numeric
+caps must be positive); a malformed existing file fails closed and Eland
+refuses to start rather than running without the configured limits.
+
+```json
+{
+  "version": 1,
+  "host": {
+    "cgroup": {"memoryHigh": "40G", "memoryMax": "48G", "memorySwapMax": "8G"},
+    "minAvailableMemory": "12G"
+  },
+  "step": {
+    "cgroup": {"memoryHigh": "5G", "memoryMax": "7G", "memorySwapMax": "1G", "cpuQuotaPercent": 400, "tasksMax": 512},
+    "builder": {"memoryHigh": "8G", "memoryMax": "12G", "memorySwapMax": "2G", "cpuQuotaPercent": 400, "tasksMax": 512}
+  },
+  "concurrency": {"maxActiveRoutes": 8, "maxHeavySteps": 4}
+}
+```
+
+When step cgroup limits are configured, every Hartebeest `plan`, `run` and
+`resume` launch is wrapped as a transient user scope:
+
+```sh
+systemd-run --user --scope --quiet --unit=eland-hartebeest-<...> \
+  --property=MemoryHigh=<...> --property=MemoryMax=<...> \
+  --property=MemorySwapMax=<...> --property=CPUQuota=<N>% --property=TasksMax=<N> \
+  -- <hartebeest-binary> <existing arguments...>
+```
+
+`systemd-run --scope` executes the command in place, so the tracked Hartebeest
+PID remains the actual process and stdout/stderr, working directory, environment
+and arguments are preserved. The unit name is sanitized and made unique per
+launch. If step limits are configured but `systemd-run` cannot be found or
+started, the launch is refused with a clear error instead of silently bypassing
+the limits. `step.cgroup` applies by default; `step.builder` is selected
+best-effort when the target run/route's current or snapshot state clearly
+starts with `building` or `deploying` (otherwise `step.cgroup` applies, and plan
+launches always use `step.cgroup`). `host.cgroup` is validated and retained as
+the host budget declaration; Eland does not apply it to individual launches.
+
+The launch scheduler enforces `concurrency.maxActiveRoutes` by counting running
+tickets (running status or a live PID) before claiming the next queued entry.
+It counts heavy entries — generic states starting with `building`, `deploying`,
+`implementing` or `fixing` — against `concurrency.maxHeavySteps`. Over-cap work
+stays queued rather than being suspended, with a visible `deferredReason` on its
+queue row, and is claimed automatically on the next reconciliation once capacity
+frees.
+
+While host `MemAvailable` (read from `/proc/meminfo`) is below
+`host.minAvailableMemory`, new tickets are not claimed: they stay queued with a
+visible `deferredReason` and are claimed automatically once memory recovers. An
+unreadable or malformed meminfo reading also defers admission rather than
+bypassing the threshold. Memory pressure admission uses `MemAvailable` only and
+does not depend on global memory PSI.
+
 ## Event notifications
 
 When the launch queue is enabled, Eland writes best-effort JSON event packets
@@ -953,6 +1014,7 @@ verification command.
 | `--hartebeest` | `hartebeest` | Hartebeest executable used for plan, run, resume, steer, pause/resume, status and stop |
 | `--assistant-config` | `~/.config/eland/assistant.json` | optional assistant session configuration; empty disables assistant sessions |
 | `--jobs-config` | `~/.config/eland/jobs/config.json` (honors `$XDG_CONFIG_HOME`) | scheduled jobs configuration path; empty disables scheduled jobs |
+| `--server-limits` | `$HOME/.config/server-limits.json` | optional server-limits configuration path (per-route cgroup scopes, concurrency caps and host memory-pressure admission); absent or empty disables limits |
 | `--wake-text` | built-in prompt | literal wake text |
 | `--start-grace` | `2s` | how long `start_instance` waits before reporting the Hartebeest process started |
 | `--stop-timeout` | `30s` | how long a stop waits after SIGINT |
@@ -980,6 +1042,7 @@ configuration and runtime policy live under `$XDG_CONFIG_HOME/hartebeest/`
 | `~/.config/eland/assistant.json` | Eland | optional assistant sessions: `version` (must be 1) and an `assistant` object (`enabled`, `role`, `model`, `effort`, `agents`, `report`, `roleDocument`, `access`, `turnTimeout`, `maxTurns`, `klipspringer`). Disabled when absent; invalid or read-only configuration is refused. |
 | `~/.config/eland/agent-dispatcher/config.json` | Eland designation | operator-owned dispatcher role package: `version` (1), `role`, explicit `specialAgent` (`dispatcher`), and relative `instructions` path. The referenced document must be a non-empty regular file inside `~/.config/eland/agent-dispatcher/`. |
 | `~/.config/eland/jobs/config.json` | Eland | scheduled jobs: `version` (must be 1) and a `jobs` object with a `logPath` for the JSONL start/completion lifecycle log (completion rows include `exitCode`) and a `jobs` array (possibly empty) of entries with a crontab-format `schedule`, executable `executable` path, `arguments` array, and job `logPath` for stdout and stderr; `${utcTimestamp}` is interpolated at invocation time in job `logPath` and `arguments`. Missing means zero jobs; changes are watched and re-read without restarting the daemon. |
+| `~/.config/server-limits.json` | Eland | optional server limits: `version` (must be 1), `host` (`cgroup` with `memoryHigh`, `memoryMax`, `memorySwapMax`; `minAvailableMemory`), `step` (`cgroup` and `builder`, each with those memory limits plus `cpuQuotaPercent` and `tasksMax`) and `concurrency` (`maxActiveRoutes`, `maxHeavySteps`). Absent disables limits; a malformed existing file refuses daemon startup. See "Server limits". |
 | `~/.config/eland/opencode/config.json` | `eland-notify` | designated OpenCode notification session: `version` (1), `enabled`, `sessionId`, loopback `serverUrl`, `passwordFile` and `updatedAt`; written by the `designate_opencode_session` MCP tool. |
 | `~/.config/hartebeest/runtime.json` | Hartebeest | the local runtime policy: `tmpRoot`, a `binaries` block (`klipspringer`, `blesbok`, `opencode`) and ordered `childEnvironment` entries. Optional; absent means the built-in defaults. |
 
