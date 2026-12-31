@@ -8,6 +8,7 @@ package eland
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -23,13 +24,19 @@ const exampleServerLimits = `{
     "cgroup": {"memoryHigh": "40G", "memoryMax": "48G", "memorySwapMax": "8G"},
     "minAvailableMemory": "12G"
   },
-  "step": {
-    "cgroup": {"memoryHigh": "5G", "memoryMax": "7G", "memorySwapMax": "1G", "cpuQuotaPercent": 400, "tasksMax": 512},
+  "workloadCGroups": {
+    "default": {"memoryHigh": "5G", "memoryMax": "7G", "memorySwapMax": "1G", "cpuQuotaPercent": 400, "tasksMax": 512},
     "builder": {"memoryHigh": "8G", "memoryMax": "12G", "memorySwapMax": "2G", "cpuQuotaPercent": 400, "tasksMax": 512}
   },
   "goCheck": {"gomaxprocs": 4, "packageParallelism": 4},
   "shell": {"blockedPrograms": ["go", "govulncheck"]},
-  "concurrency": {"maxActiveRoutes": 8, "maxHeavySteps": 4}
+  "concurrency": {
+    "maxActiveRoutes": 8,
+    "limitGroups": {
+      "compute": {"maxActive": 4},
+      "standard": {"maxActive": 8}
+    }
+  }
 }`
 
 func writeServerLimitsFile(t *testing.T, body string) string {
@@ -82,41 +89,50 @@ func TestLoadServerLimitsParsesExample(t *testing.T) {
 	if limits.Host.MinAvailableMemory != "12G" || limits.Host.MinAvailableBytes != 12*(1<<30) {
 		t.Fatalf("minAvailableMemory = %q bytes=%d", limits.Host.MinAvailableMemory, limits.Host.MinAvailableBytes)
 	}
-	if limits.Step.Cgroup.MemoryHighBytes != 5*(1<<30) ||
-		limits.Step.Cgroup.MemoryMaxBytes != 7*(1<<30) ||
-		limits.Step.Cgroup.MemorySwapMaxBytes != 1*(1<<30) ||
-		limits.Step.Cgroup.CPUQuotaPercent != 400 || limits.Step.Cgroup.TasksMax != 512 {
-		t.Fatalf("step cgroup = %+v", limits.Step.Cgroup)
+	defaultCgroup := limits.WorkloadCGroups["default"]
+	if defaultCgroup.MemoryHighBytes != 5*(1<<30) ||
+		defaultCgroup.MemoryMaxBytes != 7*(1<<30) ||
+		defaultCgroup.MemorySwapMaxBytes != 1*(1<<30) ||
+		defaultCgroup.CPUQuotaPercent != 400 || defaultCgroup.TasksMax != 512 {
+		t.Fatalf("default workload cgroup = %+v", defaultCgroup)
 	}
-	if limits.Step.Builder.MemoryHighBytes != 8*(1<<30) ||
-		limits.Step.Builder.MemoryMaxBytes != 12*(1<<30) ||
-		limits.Step.Builder.CPUQuotaPercent != 400 || limits.Step.Builder.TasksMax != 512 {
-		t.Fatalf("builder cgroup = %+v", limits.Step.Builder)
+	builderCgroup := limits.WorkloadCGroups["builder"]
+	if builderCgroup.MemoryHighBytes != 8*(1<<30) ||
+		builderCgroup.MemoryMaxBytes != 12*(1<<30) ||
+		builderCgroup.CPUQuotaPercent != 400 || builderCgroup.TasksMax != 512 {
+		t.Fatalf("builder workload cgroup = %+v", builderCgroup)
 	}
-	if limits.Concurrency.MaxActiveRoutes != 8 || limits.Concurrency.MaxHeavySteps != 4 {
+	if limits.Concurrency.MaxActiveRoutes != 8 ||
+		limits.Concurrency.LimitGroups["compute"].MaxActive != 4 ||
+		limits.Concurrency.LimitGroups["standard"].MaxActive != 8 {
 		t.Fatalf("concurrency = %+v", limits.Concurrency)
 	}
 }
 
 func TestLoadServerLimitsMalformedFailsClosed(t *testing.T) {
 	cases := map[string]string{
-		"malformed json":       `{"version":1`,
-		"unknown top field":    `{"version":1,"extra":true}`,
-		"unknown nested field": `{"version":1,"step":{"cgroup":{"memoryMax":"1G","unknown":1}}}`,
-		"wrong version":        `{"version":2}`,
-		"missing version":      `{}`,
-		"wrong type":           `{"version":1,"step":{"cgroup":{"memoryMax":48}}}`,
-		"unknown size suffix":  `{"version":1,"step":{"cgroup":{"memoryHigh":"12XB"}}}`,
-		"zero size":            `{"version":1,"step":{"cgroup":{"memoryMax":"0G"}}}`,
-		"empty size":           `{"version":1,"step":{"cgroup":{"memoryMax":""}}}`,
-		"negative quota":       `{"version":1,"step":{"cgroup":{"cpuQuotaPercent":-1}}}`,
-		"zero tasks max":       `{"version":1,"step":{"cgroup":{"tasksMax":0}}}`,
-		"zero active cap":      `{"version":1,"concurrency":{"maxActiveRoutes":0}}`,
-		"negative heavy cap":   `{"version":1,"concurrency":{"maxHeavySteps":-2}}`,
-		"high above max":       `{"version":1,"step":{"cgroup":{"memoryHigh":"9G","memoryMax":"7G"}}}`,
-		"bad min available":    `{"version":1,"host":{"minAvailableMemory":"lots"}}`,
-		"empty min available":  `{"version":1,"host":{"minAvailableMemory":""}}`,
-		"trailing content":     `{"version":1} {"version":1}`,
+		"malformed json":                `{"version":1`,
+		"unknown top field":             `{"version":1,"extra":true}`,
+		"old step field":                `{"version":1,"step":{"cgroup":{"memoryMax":"1G"}}}`,
+		"unknown nested field":          `{"version":1,"workloadCGroups":{"default":{"memoryMax":"1G","unknown":1}}}`,
+		"wrong version":                 `{"version":2}`,
+		"missing version":               `{}`,
+		"wrong type":                    `{"version":1,"workloadCGroups":{"default":{"memoryMax":48}}}`,
+		"unknown size suffix":           `{"version":1,"workloadCGroups":{"default":{"memoryHigh":"12XB"}}}`,
+		"zero size":                     `{"version":1,"workloadCGroups":{"default":{"memoryMax":"0G"}}}`,
+		"empty size":                    `{"version":1,"workloadCGroups":{"default":{"memoryMax":""}}}`,
+		"negative quota":                `{"version":1,"workloadCGroups":{"default":{"cpuQuotaPercent":-1}}}`,
+		"zero tasks max":                `{"version":1,"workloadCGroups":{"default":{"tasksMax":0}}}`,
+		"zero active cap":               `{"version":1,"concurrency":{"maxActiveRoutes":0}}`,
+		"negative group cap":            `{"version":1,"concurrency":{"limitGroups":{"compute":{"maxActive":-2}}}}`,
+		"missing group cap":             `{"version":1,"concurrency":{"limitGroups":{"compute":{}}}}`,
+		"invalid group name":            `{"version":1,"concurrency":{"limitGroups":{"Compute":{"maxActive":2}}}}`,
+		"invalid workload profile name": `{"version":1,"workloadCGroups":{"Default":{"memoryMax":"1G"}}}`,
+		"null workload profile":         `{"version":1,"workloadCGroups":{"default":null}}`,
+		"high above max":                `{"version":1,"workloadCGroups":{"default":{"memoryHigh":"9G","memoryMax":"7G"}}}`,
+		"bad min available":             `{"version":1,"host":{"minAvailableMemory":"lots"}}`,
+		"empty min available":           `{"version":1,"host":{"minAvailableMemory":""}}`,
+		"trailing content":              `{"version":1} {"version":1}`,
 	}
 	for name, body := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -181,7 +197,7 @@ func TestWrapCgroupCommandArgv(t *testing.T) {
 	limits := mustParseServerLimits(t, exampleServerLimits)
 	args := []string{"run", "--route", "/tmp/route.accepted.json", "--accept", "evidence"}
 	binary, argv := wrapCgroupCommand("/usr/bin/systemd-run", "/usr/bin/hartebeest", args,
-		limits.Step.Cgroup, "eland-hartebeest-run-fixture-1-2", HostSliceName)
+		limits.WorkloadCGroups["default"], "eland-hartebeest-run-fixture-1-2", HostSliceName)
 	if binary != "/usr/bin/systemd-run" {
 		t.Fatalf("binary = %q", binary)
 	}
@@ -222,27 +238,28 @@ func TestSystemdUnitNameIsSanitizedAndUnique(t *testing.T) {
 	}
 }
 
-func TestHeavyAndBuilderStateClassification(t *testing.T) {
-	for _, state := range []string{"building", "building-1", "deploying", "Deploying-2", "implementing-3", "fixing-1"} {
-		if !IsHeavyLaunchState(state) {
-			t.Errorf("IsHeavyLaunchState(%q) = false, want true", state)
-		}
+func writeWorkloadRoute(t *testing.T, path, entry, workloadCGroup, concurrencyGroup string, terminal []string) string {
+	t.Helper()
+	document := map[string]any{
+		"version": 2, "entry": entry, "terminal": terminal,
+		"steps": map[string]any{
+			entry: map[string]any{
+				"workloadCGroup":        workloadCGroup,
+				"concurrencyLimitGroup": concurrencyGroup,
+			},
+		},
 	}
-	for _, state := range []string{"", "planned", "reviewing", "closing", "merged"} {
-		if IsHeavyLaunchState(state) {
-			t.Errorf("IsHeavyLaunchState(%q) = true, want false", state)
-		}
+	body, err := json.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, state := range []string{"building", "deploying-2"} {
-		if !IsBuilderLaunchState(state) {
-			t.Errorf("IsBuilderLaunchState(%q) = false, want true", state)
-		}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
 	}
-	for _, state := range []string{"", "implementing-1", "fixing-1", "planned"} {
-		if IsBuilderLaunchState(state) {
-			t.Errorf("IsBuilderLaunchState(%q) = true, want false", state)
-		}
+	if err := os.WriteFile(path, append(body, '\n'), 0o600); err != nil {
+		t.Fatal(err)
 	}
+	return path
 }
 
 func newLimitsHartebeestController(t *testing.T, limits *ServerLimits) *HartebeestController {
@@ -253,28 +270,48 @@ func newLimitsHartebeestController(t *testing.T, limits *ServerLimits) *Hartebee
 	return controller
 }
 
-func TestHartebeestLaunchCgroupSelection(t *testing.T) {
+func TestHartebeestLaunchCgroupSelectionUsesDeclaredWorkloadCGroup(t *testing.T) {
 	limits := mustParseServerLimits(t, exampleServerLimits)
 	controller := newLimitsHartebeestController(t, limits)
 	runDir := t.TempDir()
 	writeWorkflowFile(t, runDir, map[string]any{
+		"v": 2, "run": filepath.Base(runDir), "state": "building", "stateKind": StateKindWork,
+		"workloadCGroup": "builder", "concurrencyLimitGroup": "compute", "status": "running",
+	})
+	got, err := controller.launchCgroup(false, runDir, "", "")
+	if err != nil || got.MemoryHigh != "8G" {
+		t.Fatalf("declared builder state cgroup = %+v err=%v, want builder profile", got, err)
+	}
+	// A state named "building" without a declared workloadCGroup does not select
+	// the builder profile: no state-name prefix is consulted.
+	writeWorkflowFile(t, runDir, map[string]any{
 		"v": 2, "run": filepath.Base(runDir), "state": "building", "stateKind": StateKindWork, "status": "running",
 	})
-	if got := controller.launchCgroup(false, runDir, "", ""); got.MemoryHigh != "8G" {
-		t.Fatalf("building state cgroup = %+v, want builder profile", got)
+	got, err = controller.launchCgroup(false, runDir, "", "")
+	if err != nil || got.MemoryHigh != "5G" {
+		t.Fatalf("undeclared state cgroup = %+v err=%v, want default profile", got, err)
 	}
 	writeWorkflowFile(t, runDir, map[string]any{
-		"v": 2, "run": filepath.Base(runDir), "state": "implementing", "stateKind": StateKindWork, "status": "running",
+		"v": 2, "run": filepath.Base(runDir), "state": "implementing", "stateKind": StateKindWork,
+		"workloadCGroup": "default", "concurrencyLimitGroup": "compute", "status": "running",
 	})
-	if got := controller.launchCgroup(false, runDir, "", ""); got.MemoryHigh != "5G" {
-		t.Fatalf("implementing state cgroup = %+v, want step profile", got)
+	got, err = controller.launchCgroup(false, runDir, "", "")
+	if err != nil || got.MemoryHigh != "5G" {
+		t.Fatalf("implementing state cgroup = %+v err=%v, want default profile", got, err)
 	}
-	route := writeLaunchRoute(t, filepath.Join(t.TempDir(), "route.json"), "deploying", []string{"delivered"}, nil)
-	if got := controller.launchCgroup(false, t.TempDir(), route, ""); got.MemoryHigh != "8G" {
-		t.Fatalf("deploying route cgroup = %+v, want builder profile", got)
+	route := writeWorkloadRoute(t, filepath.Join(t.TempDir(), "route.json"), "custom-state", "builder", "compute", []string{"delivered"})
+	got, err = controller.launchCgroup(false, t.TempDir(), route, "")
+	if err != nil || got.MemoryHigh != "8G" {
+		t.Fatalf("route-declared builder cgroup = %+v err=%v, want builder profile", got, err)
 	}
-	if got := controller.launchCgroup(true, runDir, "", ""); got.MemoryHigh != "5G" {
-		t.Fatalf("plan cgroup = %+v, want step profile", got)
+	got, err = controller.launchCgroup(true, runDir, "", "")
+	if err != nil || got.MemoryHigh != "5G" {
+		t.Fatalf("plan cgroup = %+v err=%v, want default profile", got, err)
+	}
+	missingRoute := writeWorkloadRoute(t, filepath.Join(t.TempDir(), "route.json"), "custom-state", "missing", "", []string{"delivered"})
+	if _, err := controller.launchCgroup(false, t.TempDir(), missingRoute, ""); err == nil ||
+		!strings.Contains(err.Error(), `workloadCGroup "missing" is not configured`) {
+		t.Fatalf("missing profile error = %v, want fail-closed refusal", err)
 	}
 }
 
@@ -521,19 +558,19 @@ func TestLaunchConcurrencyMaxActiveRoutesAndRecovery(t *testing.T) {
 	}
 }
 
-func TestLaunchConcurrencyMaxHeavyStepsWithMixedEntries(t *testing.T) {
+func TestLaunchConcurrencyLimitGroupsWithMixedEntries(t *testing.T) {
 	storage := t.TempDir()
 	_, now := launchClock(t)
-	heavyOne := writeLaunchRoute(t, filepath.Join(t.TempDir(), "heavy-one.json"), "building", []string{"delivered"}, nil)
-	heavyTwo := writeLaunchRoute(t, filepath.Join(t.TempDir(), "heavy-two.json"), "implementing", []string{"delivered"}, nil)
-	light := writeLaunchRoute(t, filepath.Join(t.TempDir(), "light.json"), "reviewing", []string{"delivered"}, nil)
+	computeOne := writeWorkloadRoute(t, filepath.Join(t.TempDir(), "compute-one.json"), "building", "default", "compute", []string{"delivered"})
+	computeTwo := writeWorkloadRoute(t, filepath.Join(t.TempDir(), "compute-two.json"), "implementing", "default", "compute", []string{"delivered"})
+	light := writeWorkloadRoute(t, filepath.Join(t.TempDir(), "light.json"), "reviewing", "default", "", []string{"delivered"})
 	writeRawQueue(t, storage,
-		queuedRawRouteRow(1, heavyOne, "owner/project#1", "building"),
-		queuedRawRouteRow(2, heavyTwo, "owner/project#2", "implementing-2"),
+		queuedRawRouteRow(1, computeOne, "owner/project#1", "building"),
+		queuedRawRouteRow(2, computeTwo, "owner/project#2", "implementing"),
 		queuedRawRouteRow(3, light, "owner/project#3", "reviewing"),
 	)
 	queue := openTestQueue(t, storage, now)
-	limits := mustParseServerLimits(t, `{"version":1,"concurrency":{"maxActiveRoutes":4,"maxHeavySteps":1}}`)
+	limits := mustParseServerLimits(t, `{"version":1,"concurrency":{"maxActiveRoutes":4,"limitGroups":{"compute":{"maxActive":1}}}}`)
 	starter := &fakeLaunchStarter{}
 	scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, starter, now, 3, time.Second, time.Second)
 	scheduler.SetServerLimits(limits)
@@ -542,19 +579,19 @@ func TestLaunchConcurrencyMaxHeavyStepsWithMixedEntries(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := starter.called()
-	if len(calls) != 1 || calls[0].Route != heavyOne {
-		t.Fatalf("first pass calls = %+v, want first heavy route", calls)
+	if len(calls) != 1 || calls[0].Route != computeOne {
+		t.Fatalf("first pass calls = %+v, want first compute route", calls)
 	}
 	if second := entryByTicketFromQueue(t, queue, 2); second.Status != LaunchStatusQueued ||
-		!strings.Contains(second.DeferredReason, "maxHeavySteps") {
-		t.Fatalf("second heavy ticket = %+v, want queued heavy deferral", second)
+		!strings.Contains(second.DeferredReason, "concurrencyLimitGroup:compute") {
+		t.Fatalf("second compute ticket = %+v, want queued group deferral", second)
 	}
 	if err := scheduler.Reconcile(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	calls = starter.called()
 	if len(calls) != 2 || calls[1].Route != light {
-		t.Fatalf("second pass calls = %+v, want light route while heavy cap is full", calls)
+		t.Fatalf("second pass calls = %+v, want ungrouped route while compute group is full", calls)
 	}
 	queue.MarkTerminal(1, "closed", StateKindTerminal, LaunchTerminal{
 		Outcome: OutcomeDelivered, Delivered: true,
@@ -563,8 +600,89 @@ func TestLaunchConcurrencyMaxHeavyStepsWithMixedEntries(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls = starter.called()
-	if len(calls) != 3 || calls[2].Route != heavyTwo {
-		t.Fatalf("post-completion calls = %+v, want deferred heavy route", calls)
+	if len(calls) != 3 || calls[2].Route != computeTwo {
+		t.Fatalf("post-completion calls = %+v, want deferred compute route", calls)
+	}
+}
+
+func TestLaunchConcurrencyLimitGroupIgnoresStateNamePrefixes(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	// Both states have "heavy-looking" names, but only the queued one declares a
+	// limit group. The active ungrouped one must not consume the compute cap.
+	active := writeWorkloadRoute(t, filepath.Join(t.TempDir(), "active.json"), "building", "default", "", []string{"delivered"})
+	queued := writeWorkloadRoute(t, filepath.Join(t.TempDir(), "queued.json"), "implementing", "default", "compute", []string{"delivered"})
+	writeRawQueue(t, storage,
+		queuedRawRouteRow(1, active, "owner/project#1", "building"),
+		queuedRawRouteRow(2, queued, "owner/project#2", "implementing"),
+	)
+	queue := openTestQueue(t, storage, now)
+	limits := mustParseServerLimits(t, `{"version":1,"concurrency":{"maxActiveRoutes":4,"limitGroups":{"compute":{"maxActive":1}}}}`)
+	starter := &fakeLaunchStarter{}
+	scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, starter, now, 3, time.Second, time.Second)
+	scheduler.SetServerLimits(limits)
+	if err := scheduler.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := scheduler.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	calls := starter.called()
+	if len(calls) != 2 || calls[0].Route != active || calls[1].Route != queued {
+		t.Fatalf("calls = %+v, want both routes because ungrouped active does not fill compute", calls)
+	}
+}
+
+func TestLaunchConcurrencyLimitGroupReadsWorkflowSnapshot(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	active := writeWorkloadRoute(t, filepath.Join(t.TempDir(), "active.json"), "building", "default", "", []string{"delivered"})
+	queued := writeWorkloadRoute(t, filepath.Join(t.TempDir(), "queued.json"), "custom", "default", "compute", []string{"delivered"})
+	activeRow := queuedRawRouteRow(1, active, "owner/project#1", "building")
+	activeRow["status"] = LaunchStatusRunning
+	activeRow["pid"] = 4242
+	writeRawQueue(t, storage,
+		activeRow,
+		queuedRawRouteRow(2, queued, "owner/project#2", "custom"),
+	)
+	writeWorkflowFile(t, filepath.Dir(active), map[string]any{
+		"v": 2, "run": filepath.Base(filepath.Dir(active)), "state": "building", "stateKind": StateKindWork,
+		"workloadCGroup": "default", "concurrencyLimitGroup": "compute", "status": "running",
+	})
+	queue := openTestQueue(t, storage, now)
+	limits := mustParseServerLimits(t, `{"version":1,"concurrency":{"maxActiveRoutes":4,"limitGroups":{"compute":{"maxActive":1}}}}`)
+	starter := &fakeLaunchStarter{}
+	scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, starter, now, 3, time.Second, time.Second)
+	scheduler.SetServerLimits(limits)
+	if err := scheduler.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(starter.called()) != 0 {
+		t.Fatalf("snapshot-declared compute group allowed a claim: %+v", starter.called())
+	}
+	if entry := entryByTicketFromQueue(t, queue, 2); !strings.Contains(entry.DeferredReason, "concurrencyLimitGroup:compute: 1 active at cap 1") {
+		t.Fatalf("snapshot group deferral = %q", entry.DeferredReason)
+	}
+}
+
+func TestLaunchConcurrencyUnknownGroupDefersFailClosed(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	route := writeWorkloadRoute(t, filepath.Join(t.TempDir(), "route.json"), "reviewing", "default", "unknown", []string{"delivered"})
+	writeRawQueue(t, storage, queuedRawRouteRow(1, route, "owner/project#1", "reviewing"))
+	queue := openTestQueue(t, storage, now)
+	limits := mustParseServerLimits(t, `{"version":1,"concurrency":{"maxActiveRoutes":4,"limitGroups":{"compute":{"maxActive":1}}}}`)
+	starter := &fakeLaunchStarter{}
+	scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, starter, now, 3, time.Second, time.Second)
+	scheduler.SetServerLimits(limits)
+	if err := scheduler.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(starter.called()) != 0 {
+		t.Fatalf("unknown group was claimed: %+v", starter.called())
+	}
+	if entry := entryByTicketFromQueue(t, queue, 1); !strings.Contains(entry.DeferredReason, "group is not configured") {
+		t.Fatalf("unknown group deferral = %q", entry.DeferredReason)
 	}
 }
 

@@ -2109,7 +2109,9 @@ type routeLeaseDocument struct {
 		Leases      []string `json:"leases"`
 	} `json:"nodeLeases"`
 	Steps map[string]struct {
-		Locks []string `json:"locks"`
+		Locks                 []string `json:"locks"`
+		WorkloadCGroup        string   `json:"workloadCGroup"`
+		ConcurrencyLimitGroup string   `json:"concurrencyLimitGroup"`
 	} `json:"steps"`
 }
 
@@ -2250,17 +2252,19 @@ func readLeaseSnapshotFile(stateDir string) (launchLeaseSnapshot, bool) {
 // whether the route is running, suspended or terminal; state and stateKind
 // describe the machine state and never imply terminality.
 type workflowSnapshot struct {
-	V          int               `json:"v"`
-	TS         string            `json:"ts,omitempty"`
-	Issue      string            `json:"issue,omitempty"`
-	Run        string            `json:"run"`
-	Step       string            `json:"step,omitempty"`
-	Instance   string            `json:"instance,omitempty"`
-	State      string            `json:"state"`
-	StateKind  string            `json:"stateKind"`
-	Status     string            `json:"status"`
-	Suspension *LaunchSuspension `json:"suspension,omitempty"`
-	Terminal   *LaunchTerminal   `json:"terminal,omitempty"`
+	V                     int               `json:"v"`
+	TS                    string            `json:"ts,omitempty"`
+	Issue                 string            `json:"issue,omitempty"`
+	Run                   string            `json:"run"`
+	Step                  string            `json:"step,omitempty"`
+	Instance              string            `json:"instance,omitempty"`
+	State                 string            `json:"state"`
+	StateKind             string            `json:"stateKind"`
+	WorkloadCGroup        string            `json:"workloadCGroup,omitempty"`
+	ConcurrencyLimitGroup string            `json:"concurrencyLimitGroup,omitempty"`
+	Status                string            `json:"status"`
+	Suspension            *LaunchSuspension `json:"suspension,omitempty"`
+	Terminal              *LaunchTerminal   `json:"terminal,omitempty"`
 	// DecodeError names why a present record is unreadable. A missing record is
 	// not an error: the run directory simply has none.
 	DecodeError string `json:"-"`
@@ -2717,11 +2721,11 @@ func (s *LaunchScheduler) admissionDeferrals() map[uint64]string {
 		}
 	}
 	maxActive := s.limits.Concurrency.MaxActiveRoutes
-	maxHeavy := s.limits.Concurrency.MaxHeavySteps
-	if maxActive <= 0 && maxHeavy <= 0 {
+	groupLimits := s.limits.Concurrency.LimitGroups
+	if maxActive <= 0 && len(groupLimits) == 0 {
 		return reasons
 	}
-	active, heavy := s.activeLaunchCounts(entries)
+	active, groupCounts := s.activeLaunchCounts(entries)
 	if maxActive > 0 && active >= maxActive {
 		reason := fmt.Sprintf("server-limits:maxActiveRoutes: %d active at cap %d", active, maxActive)
 		for _, entry := range queued {
@@ -2729,11 +2733,23 @@ func (s *LaunchScheduler) admissionDeferrals() map[uint64]string {
 		}
 		return reasons
 	}
-	if maxHeavy > 0 && heavy >= maxHeavy {
-		reason := fmt.Sprintf("server-limits:maxHeavySteps: %d active at cap %d", heavy, maxHeavy)
+	if len(groupLimits) > 0 {
 		for _, entry := range queued {
-			if s.entryIsHeavy(entry) {
-				reasons[entry.Ticket] = reason
+			_, group := s.entryWorkloadControls(entry)
+			group = strings.TrimSpace(group)
+			if group == "" {
+				continue
+			}
+			limit, ok := groupLimits[group]
+			if !ok {
+				reasons[entry.Ticket] = fmt.Sprintf("server-limits:concurrencyLimitGroup:%s: group is not configured", group)
+				continue
+			}
+			if limit.MaxActive <= 0 {
+				continue
+			}
+			if count := groupCounts[group]; count >= limit.MaxActive {
+				reasons[entry.Ticket] = fmt.Sprintf("server-limits:concurrencyLimitGroup:%s: %d active at cap %d", group, count, limit.MaxActive)
 			}
 		}
 	}
@@ -2751,7 +2767,8 @@ func (s *LaunchScheduler) readMemAvailable() (uint64, error) {
 	return ReadMemAvailable(path)
 }
 
-func (s *LaunchScheduler) activeLaunchCounts(entries []LaunchEntry) (active, heavy int) {
+func (s *LaunchScheduler) activeLaunchCounts(entries []LaunchEntry) (active int, groupCounts map[string]int) {
+	groupCounts = map[string]int{}
 	for _, entry := range entries {
 		if terminalLaunchStatus(entry.Status) {
 			continue
@@ -2760,29 +2777,23 @@ func (s *LaunchScheduler) activeLaunchCounts(entries []LaunchEntry) (active, hea
 			continue
 		}
 		active++
-		if s.entryIsHeavy(entry) {
-			heavy++
+		_, group := s.entryWorkloadControls(entry)
+		if group = strings.TrimSpace(group); group != "" {
+			groupCounts[group]++
 		}
 	}
-	return active, heavy
+	return active, groupCounts
 }
 
-func (s *LaunchScheduler) entryIsHeavy(entry LaunchEntry) bool {
-	if IsHeavyLaunchState(entry.State) {
-		return true
-	}
+// entryWorkloadControls reads the machine-declared workload cgroup profile and
+// concurrency limit group for an entry's current state.
+func (s *LaunchScheduler) entryWorkloadControls(entry LaunchEntry) (string, string) {
 	if entry.Kind == LaunchKindAuthor {
-		return false
+		return "", ""
 	}
 	runDir := strings.TrimSpace(entry.RunDir)
 	if runDir == "" {
 		runDir = launchRunDir(entry.Kind, entry.Path)
-	}
-	if runDir != "" {
-		if snapshot, ok := readWorkflowSnapshot(runDir, entry.Issue, s.queue.storageRoot); ok &&
-			snapshot.DecodeError == "" && IsHeavyLaunchState(snapshot.State) {
-			return true
-		}
 	}
 	routePath := ""
 	if entry.Kind == LaunchKindRoute {
@@ -2790,12 +2801,37 @@ func (s *LaunchScheduler) entryIsHeavy(entry LaunchEntry) bool {
 	} else if runDir != "" {
 		routePath = filepath.Join(runDir, "route.accepted.json")
 	}
-	if routePath != "" {
-		if document, err := readRouteLeaseDocument(routePath); err == nil && IsHeavyLaunchState(document.Entry) {
-			return true
+	return readDeclaredWorkloadControls(runDir, routePath, entry.Issue, s.queue.storageRoot, entry.State)
+}
+
+// readDeclaredWorkloadControls reads the explicit workloadCGroup and
+// concurrencyLimitGroup for a launch state, preferring the current workflow
+// snapshot and falling back to the accepted route's declared step. An empty
+// result means the writer did not declare these controls.
+func readDeclaredWorkloadControls(runDir, routePath, issue, storageRoot, fallbackState string) (string, string) {
+	state := strings.TrimSpace(fallbackState)
+	if snapshot, ok := readWorkflowSnapshot(runDir, issue, storageRoot); ok && snapshot.DecodeError == "" {
+		if snapshot.WorkloadCGroup != "" || snapshot.ConcurrencyLimitGroup != "" {
+			return strings.TrimSpace(snapshot.WorkloadCGroup), strings.TrimSpace(snapshot.ConcurrencyLimitGroup)
+		}
+		if strings.TrimSpace(snapshot.State) != "" {
+			state = strings.TrimSpace(snapshot.State)
 		}
 	}
-	return false
+	if strings.TrimSpace(routePath) == "" && strings.TrimSpace(runDir) != "" {
+		routePath = filepath.Join(runDir, "route.accepted.json")
+	}
+	if strings.TrimSpace(routePath) != "" {
+		if document, err := readRouteLeaseDocument(routePath); err == nil {
+			if state == "" {
+				state = strings.TrimSpace(document.Entry)
+			}
+			if step, ok := document.Steps[state]; ok {
+				return strings.TrimSpace(step.WorkloadCGroup), strings.TrimSpace(step.ConcurrencyLimitGroup)
+			}
+		}
+	}
+	return "", ""
 }
 
 // entryByTicket returns the queue's newest row for one ticket.

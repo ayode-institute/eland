@@ -50,13 +50,17 @@ func TestGetServerLimitsReturnsConfiguredValuesAndSchema(t *testing.T) {
 		payload.Host.Cgroup.MemorySwapMax != "8G" || payload.Host.MinAvailableMemory != "12G" {
 		t.Fatalf("host = %+v", payload.Host)
 	}
-	if payload.Step.Cgroup.MemoryHigh != "5G" || payload.Step.Cgroup.MemoryMax != "7G" ||
-		payload.Step.Cgroup.MemorySwapMax != "1G" || payload.Step.Cgroup.CPUQuotaPercent != 400 ||
-		payload.Step.Cgroup.TasksMax != 512 || payload.Step.Builder.MemoryHigh != "8G" ||
-		payload.Step.Builder.MemoryMax != "12G" || payload.Step.Builder.MemorySwapMax != "2G" {
-		t.Fatalf("step = %+v", payload.Step)
+	if len(payload.WorkloadCGroups) != 2 ||
+		payload.WorkloadCGroups[0].Name != "builder" || payload.WorkloadCGroups[0].MemoryHigh != "8G" ||
+		payload.WorkloadCGroups[0].MemoryMax != "12G" || payload.WorkloadCGroups[0].MemorySwapMax != "2G" ||
+		payload.WorkloadCGroups[1].Name != "default" || payload.WorkloadCGroups[1].MemoryHigh != "5G" ||
+		payload.WorkloadCGroups[1].MemoryMax != "7G" || payload.WorkloadCGroups[1].MemorySwapMax != "1G" ||
+		payload.WorkloadCGroups[1].CPUQuotaPercent != 400 || payload.WorkloadCGroups[1].TasksMax != 512 {
+		t.Fatalf("workloadCGroups = %+v", payload.WorkloadCGroups)
 	}
-	if payload.Concurrency.MaxActiveRoutes != 8 || payload.Concurrency.MaxHeavySteps != 4 {
+	if payload.Concurrency.MaxActiveRoutes != 8 || len(payload.Concurrency.LimitGroups) != 2 ||
+		payload.Concurrency.LimitGroups[0].Name != "compute" || payload.Concurrency.LimitGroups[0].MaxActive != 4 ||
+		payload.Concurrency.LimitGroups[1].Name != "standard" || payload.Concurrency.LimitGroups[1].MaxActive != 8 {
 		t.Fatalf("concurrency = %+v", payload.Concurrency)
 	}
 	if payload.HostSlice != HostSliceName || !payload.HostScopeActive {
@@ -73,7 +77,7 @@ func TestGetServerLimitsReturnsConfiguredValuesAndSchema(t *testing.T) {
 		t.Fatal("view_schemas missing get_server_limits")
 	}
 	required, _ := json.Marshal(schemaDoc.Schemas["get_server_limits"]["required"])
-	want := `["present","enabled","configPath","version","host","step","concurrency","hostSlice","hostScopeActive"]`
+	want := `["present","enabled","configPath","version","host","workloadCGroups","concurrency","hostSlice","hostScopeActive"]`
 	if string(required) != want {
 		t.Fatalf("required = %s, want %s", required, want)
 	}
@@ -98,8 +102,8 @@ func TestGetServerLimitsReturnsDisabledStateWhenAbsent(t *testing.T) {
 	if payload.Present || payload.Enabled || payload.Version != 0 || payload.ConfigPath != missing {
 		t.Fatalf("disabled metadata = %+v", payload)
 	}
-	if payload.Host.Cgroup.MemoryMax != "" || payload.Step.Cgroup.MemoryMax != "" ||
-		payload.Concurrency.MaxActiveRoutes != 0 || payload.Concurrency.MaxHeavySteps != 0 ||
+	if payload.Host.Cgroup.MemoryMax != "" || len(payload.WorkloadCGroups) != 0 ||
+		payload.Concurrency.MaxActiveRoutes != 0 || len(payload.Concurrency.LimitGroups) != 0 ||
 		payload.HostSlice != "" || payload.HostScopeActive {
 		t.Fatalf("disabled limits = %+v", payload)
 	}
