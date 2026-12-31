@@ -71,6 +71,7 @@ func run() int {
 	listen := flag.String("listen", "127.0.0.1:18090", "loopback address for the MCP HTTP server; empty disables MCP")
 	interval := flag.Duration("interval", 30*time.Second, "how often to scan _live")
 	staleAfter := flag.Duration("stale-after", 40*time.Second, "age after which a liveness or supervision row is unobservable")
+	progressStaleAfter := flag.Duration("progress-stale-after", eland.DefaultProgressStaleAfter, "age of lastProgressAt after which a working liveness record is classified stalled")
 	cooldown := flag.Duration("wake-cooldown", 10*time.Minute, "minimum interval between wakes for one stuck instance")
 	commandTimeout := flag.Duration("command-timeout", 15*time.Second, "timeout for one Hartebeest steer or pause/resume command")
 	startGrace := flag.Duration("start-grace", 2*time.Second, "how long start_instance waits before reporting the Hartebeest process started")
@@ -197,14 +198,15 @@ func run() int {
 	started := time.Now().UTC()
 	var ensureNotify func()
 	cfg := eland.Config{
-		Root:        *root,
-		StorageRoot: *storageRoot,
-		Interval:    *interval,
-		StaleAfter:  *staleAfter,
-		Cooldown:    *cooldown,
-		Steer:       eland.HartebeestSteerer{Binary: *hartebeest, Timeout: *commandTimeout},
-		Registry:    eland.SassabyRegistry{},
-		Host:        host,
+		Root:               *root,
+		StorageRoot:        *storageRoot,
+		Interval:           *interval,
+		StaleAfter:         *staleAfter,
+		ProgressStaleAfter: *progressStaleAfter,
+		Cooldown:           *cooldown,
+		Steer:              eland.HartebeestSteerer{Binary: *hartebeest, Timeout: *commandTimeout},
+		Registry:           eland.SassabyRegistry{},
+		Host:               host,
 		Run: fmt.Sprintf("%s/%s/%s-%d-eland",
 			host, started.Format("20060102"), started.Format("150405.000000"), os.Getpid()),
 		Logger: log.Default(),

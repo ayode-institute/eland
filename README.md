@@ -743,10 +743,16 @@ ticket history is transferred to `logs/leases.jsonl`.
 
 ## Health rule
 
-Eland trusts the established records rather than inventing a second timeout:
+Eland classifies a working heartbeat as stalled when the agent has made no
+model/tool progress:
 
-- `liveness.json.verdict` (or legacy `@liveness.verdict`) `== "working"` →
-  **healthy**.
+- `liveness.json.verdict` (or legacy `@liveness.verdict`) `== "working"` with
+  `lastProgressAt` (or `idleMs` when the timestamp is absent) no older than
+  `--progress-stale-after` (default 20 minutes) → **healthy**. The liveness row
+  timestamp is only the process heartbeat, not proof of agent progress.
+- `liveness.json.verdict == "working"` with progress older than
+  `--progress-stale-after` → **stalled**, even while liveness heartbeats
+  continue.
 - `liveness.json.verdict == "paused"` → **paused**; a deliberate pause holds the
   instance and never triggers a wake.
 - `liveness.json.verdict == "stalled"` → **stalled**.
@@ -1030,6 +1036,7 @@ verification command.
 | `--listen` | `127.0.0.1:18090` | MCP HTTP listener; empty disables MCP |
 | `--interval` | `30s` | scan cadence |
 | `--stale-after` | `40s` | age after which a liveness/supervision row is unobservable |
+| `--progress-stale-after` | `20m` | age of `lastProgressAt` after which a working liveness record is classified stalled |
 | `--wake-cooldown` | `10m` | minimum interval between wakes for one stuck instance |
 | `--command-timeout` | `15s` | timeout for one Hartebeest `steer`, pause/resume or status command |
 | `--hartebeest` | `hartebeest` | Hartebeest executable used for plan, run, resume, steer, pause/resume, status and stop |
