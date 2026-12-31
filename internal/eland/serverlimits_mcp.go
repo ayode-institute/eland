@@ -41,10 +41,14 @@ type serverLimitsConcurrencyView struct {
 
 type serverLimitsCgroupUsageView struct {
 	MemoryCurrentBytes     uint64   `json:"memoryCurrentBytes"`
+	MemoryPeakBytes        uint64   `json:"memoryPeakBytes"`
 	MemorySwapCurrentBytes uint64   `json:"memorySwapCurrentBytes"`
+	MemorySwapPeakBytes    uint64   `json:"memorySwapPeakBytes"`
 	CPUUsageUsec           uint64   `json:"cpuUsageUsec"`
 	CPUUsagePercent        *float64 `json:"cpuUsagePercent,omitempty"`
+	CPUUsagePercentPeak    *float64 `json:"cpuUsagePercentPeak,omitempty"`
 	TasksCurrent           int      `json:"tasksCurrent"`
+	TasksPeak              int      `json:"tasksPeak"`
 	CgroupCount            int      `json:"cgroupCount"`
 }
 
@@ -169,14 +173,19 @@ func serverLimitsSchema() map[string]any {
 		"cpuUsagePercent", "tasksCurrent", "cgroupCount",
 	}, map[string]any{
 		"memoryCurrentBytes":     map[string]any{"type": "number"},
+		"memoryPeakBytes":        map[string]any{"type": "number"},
 		"memorySwapCurrentBytes": map[string]any{"type": "number"},
+		"memorySwapPeakBytes":    map[string]any{"type": "number"},
 		"cpuUsageUsec":           map[string]any{"type": "number"},
 		"cpuUsagePercent":        map[string]any{"type": "number"},
+		"cpuUsagePercentPeak":    map[string]any{"type": "number"},
 		"tasksCurrent":           map[string]any{"type": "number"},
+		"tasksPeak":              map[string]any{"type": "number"},
 		"cgroupCount":            map[string]any{"type": "number"},
 	})
 	cgroupUsageSchema["required"] = []string{
-		"memoryCurrentBytes", "memorySwapCurrentBytes", "cpuUsageUsec", "tasksCurrent", "cgroupCount",
+		"memoryCurrentBytes", "memoryPeakBytes", "memorySwapCurrentBytes",
+		"memorySwapPeakBytes", "cpuUsageUsec", "tasksCurrent", "tasksPeak", "cgroupCount",
 	}
 	workloadCGroupUsageSchema := objectSchema([]string{
 		"name", "memoryCurrentBytes", "memorySwapCurrentBytes", "cpuUsageUsec",
@@ -184,14 +193,19 @@ func serverLimitsSchema() map[string]any {
 	}, map[string]any{
 		"name":                   map[string]any{"type": "string"},
 		"memoryCurrentBytes":     map[string]any{"type": "number"},
+		"memoryPeakBytes":        map[string]any{"type": "number"},
 		"memorySwapCurrentBytes": map[string]any{"type": "number"},
+		"memorySwapPeakBytes":    map[string]any{"type": "number"},
 		"cpuUsageUsec":           map[string]any{"type": "number"},
 		"cpuUsagePercent":        map[string]any{"type": "number"},
+		"cpuUsagePercentPeak":    map[string]any{"type": "number"},
 		"tasksCurrent":           map[string]any{"type": "number"},
+		"tasksPeak":              map[string]any{"type": "number"},
 		"cgroupCount":            map[string]any{"type": "number"},
 	})
 	workloadCGroupUsageSchema["required"] = []string{
-		"name", "memoryCurrentBytes", "memorySwapCurrentBytes", "cpuUsageUsec", "tasksCurrent", "cgroupCount",
+		"name", "memoryCurrentBytes", "memoryPeakBytes", "memorySwapCurrentBytes",
+		"memorySwapPeakBytes", "cpuUsageUsec", "tasksCurrent", "tasksPeak", "cgroupCount",
 	}
 	return objectSchema([]string{
 		"present", "enabled", "configPath", "version", "host", "workloadCGroups",
