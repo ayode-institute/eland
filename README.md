@@ -38,7 +38,10 @@ storage tree that holds each issue's local `state/` directory:
 ```text
 <storage-root>/<project>/<issue>/state/
     ├── liveness.json      Blesbok's current liveness snapshot
-    └── supervision.json   Klipspringer's current process snapshot
+    ├── supervision.json   Klipspringer's current process snapshot
+    ├── workflow.json      Hartebeest's version-2 workflow snapshot (strict v=2, state, run, stateKind, status)
+    ├── lease.json         Hartebeest's route lease snapshot (state, leaseId, keys, expiry, pending blockers/ticket)
+    └── …                  ready/launch/config/opencode.db
 ```
 
 The Sassaby root still supplies the live claims, the ready rows and Eland's own
@@ -56,7 +59,10 @@ action log:
                               ├── @supervision   legacy process rows (old leaves only)
                               ├── @interventions Eland's action log
                               ├── @attempts      Eland's current-attempt projection
-                              └── @issue         Eland's issue title and description metadata
+                              ├── @issue         Eland's issue title and description metadata
+                              ├── @control       Klipspringer pause/resume control rows
+                              ├── @state         Hartebeest route transition history
+                              └── @pointer       umbrella coverage pointer when applicable
 ```
 
 For each entry in `_live`, Eland:
@@ -477,12 +483,16 @@ adopted rather than relaunched.
 ## Server limits
 
 `--server-limits` names an optional host limits file, defaulting to
-`$HOME/.config/server-limits.json`. An absent file (or an empty flag) disables
+`$HOME/.config/server-limits.json` (exception to the XDG config convention: it
+uses `os.UserHomeDir()` only and ignores `$XDG_CONFIG_HOME`). An absent file (or an empty flag) disables
 all limits and preserves the default unbounded behaviour. A present file is
 validated strictly (`version` must be 1, unknown fields and trailing content are
-refused, sizes must be positive byte sizes such as `5G` or `512MB`, and numeric
+refused except legacy `goCheck` and `shell` objects, which are accepted raw and
+ignored, sizes must be positive byte sizes such as `5G` or `512MB`, and numeric
 caps must be positive); a malformed existing file fails closed and Eland
 refuses to start rather than running without the configured limits.
+`host.cgroup` also accepts `cpuQuotaPercent`/`tasksMax`, but only its three
+memory limits are applied to the host slice.
 
 ```json
 {
@@ -726,18 +736,26 @@ daemon's local time. Job start, completion and exit errors are also recorded in
 the Eland daemon log; `--once` runs do not start scheduled jobs.
 
 The MCP tool `get_scheduled_jobs` queries the configured jobs with each job's
-`id`, `index`, `name`, `schedule`, `executable`, `arguments`, `logPath` template,
-`mostRecentRun`, `nextScheduledRun` and `mostRecentExitCode`; it returns the
+`id`, `index` (zero-based; the `job` selector accepts a 1-based index, so use
+`id`, executable path, or `index+1`), `name` (required in config),
+`schedule`, `executable`, `arguments`, `logPath` template,
+`mostRecentRun`, `nextScheduledRun` (UTC RFC3339; matching uses daemon local
+time) and `mostRecentExitCode`; it returns the
 executions list newest first and pages it with `limit` (default 20, maximum
 200) and `offset`, optionally narrowed by `job` (id, 1-based index or executable
-path). `get_scheduled_job_logs` takes `job` and `execution` and returns that
-execution's `stdout` and `stderr` (or `combined` for an older execution without
-sidecar files).
+path). When jobs are disabled it returns `enabled: false` with empty arrays.
+`get_scheduled_job_logs` takes `job` and `execution` and returns that execution's
+`jobIndex` (zero-based), `stdout` and `stderr` (or `combined` for an older
+execution without sidecar files), plus ids/timestamps/running/exit/error/log
+paths; when jobs are disabled it returns an error `scheduled jobs are not
+enabled`.
 
 ## Local state and fallback
 
-New leaves publish `state/liveness.json` and `state/supervision.json`, each a
-single JSON object replaced atomically. Eland prefers those local files for the
+New leaves publish `state/liveness.json`, `state/supervision.json`,
+`state/workflow.json` and `state/lease.json`, each a single JSON object replaced
+atomically (the workflow snapshot is version 2 and decoded strictly). Eland
+prefers those local files for the
 verdict and wake decision. When a local file is absent, Eland falls back to the
 newest legacy `@liveness` or `@supervision` Sassaby row for that `instance`, so
 old leaves keep working unchanged. A ready row without a `storage` block is not
@@ -759,9 +777,9 @@ When both the local file and the legacy row are missing, the instance is
 **unobservable**, never dead.
 
 `@state` belongs to Hartebeest: it is the route transition history. Eland does
-not write it. Within an issue leaf, Eland writes only `@interventions`; its
-admission queue is the separate `_index/@pendingLeases` collection, and terminal
-ticket history is transferred to `logs/leases.jsonl`.
+not write it. Within an issue leaf, Eland writes `@interventions`, `@attempts`
+and `@issue`; its admission queue is the separate `_index/@pendingLeases`
+collection, and terminal ticket history is transferred to `logs/leases.jsonl`.
 
 ## Health rule
 
@@ -800,8 +818,10 @@ once and left alone; Eland does not guess or restart it.
   another wake while the instance remains stalled.
 - A wake refusal is recorded and consumes the cooldown; Eland does not retry on
   every tick.
-- A verdict that becomes healthy after `stalled` or `unobservable` records
-  `recovered`; no successful wake is required.
+- A verdict that becomes healthy after `stalled`, `paused` or `unobservable`
+  records `recovered`; no successful wake is required. Restart restore carries
+  only `wake-issued`/`wake-refused`/`recovered`/`dead`/`unobservable`, not
+  `paused` (a live-process transition).
 
 The default wake text is a short progress prompt naming the step and idle time.
 `--wake-text` replaces it with literal text.
@@ -846,11 +866,16 @@ fallback and no record segments.
 - `targetRun` / `targetHost` name the observed Klipspringer instance.
 - `action` is one of `wake-issued`, `wake-refused`, `recovered`, `dead`,
   `unobservable`, `start-issued`, `start-failed`, `stop-issued`,
-  `stop-succeeded`, `stop-failed`, `adopted`, `lease-released`, `lease-held`,
+  `stop-succeeded`, `stop-failed`, `pause-issued`, `pause-succeeded`,
+  `pause-failed`, `resume-issued`, `resume-succeeded`, `resume-failed`,
+  `adopted`, `lease-released`, `lease-held`,
   `lease-release-timeout`, `lease-release-bypassed`,
-  `lease-release-unverified`, `auto-resume-issued`, `auto-resume-exhausted`.
+  `lease-release-unverified`, `auto-resume-issued`, `auto-resume-exhausted`,
+  `assistant-start`, `assistant-send`, `assistant-select`, `assistant-stop`.
 - `outcome` is `issued` or `refused` for wake actions.
-- `source` names the evidence family (`@liveness+@supervision`); `list_state`
+- `source` names the evidence family: `@liveness+@supervision` for monitor
+  actions, `mcp` for MCP-issued actions, `startup` for adopted rows, and
+  `launch-queue` for automatic resume rows. `list_state`
   separately reports whether the current read came from `local` files, `legacy`
   Sassaby rows, or `mixed`.
 - Only actions and transitions are logged; a healthy instance produces no row.
@@ -888,9 +913,13 @@ the former Oribi assistant configuration:
 ```
 
 The role document defaults to `assistant/role.md` beside the configuration. The
-routing document and live validation report must contain the configured role and
-resolve to the configured model and effort; Eland refuses the launch otherwise.
-`access` is `mirror` only; `read-only` is refused. The launch queue must be
+routing document must contain the configured role and resolve to the configured
+model and effort; the validation report must be a live report with no
+diagnostics and non-empty models/providers (it is not checked for role/model/
+effort). Eland refuses the launch otherwise. Assistant config defaults `role`
+to `oribi-assistant`, `access` to `mirror` (`read-only` is refused),
+`turnTimeout` to `10m`, and `maxTurns` to `24`; `agents` and `report` must be
+present together and the role document must be readable. The launch queue must be
 enabled so Eland can resolve the ticket. Assistant sessions are stored under
 `<storage-root>/assistant/<session-id>/` with `conversation.jsonl`, and each
 action is recorded as an `assistant-*` row in the issue's `@interventions`.
@@ -906,44 +935,52 @@ POST http://127.0.0.1:18090/mcp
 It speaks MCP protocol `2025-06-18` over HTTP JSON-RPC, with `initialize`,
 `notifications/initialized`, `ping`, `tools/list` and `tools/call`. The listener
 binds loopback only; there is no authentication, matching the dispatcher's local
-MCP surface. `--listen ""` disables MCP and leaves the monitor-only process.
+MCP surface. A non-empty `Origin` must be `localhost` or a loopback IP, otherwise
+the server returns 403 `forbidden origin`. Every request except `initialize`
+requires the `MCP-Protocol-Version: 2025-06-18` header (missing or wrong returns a
+JSON-RPC error); responses always carry that header. Request bodies are capped at
+4 MiB; non-POST `/mcp` and non-GET `/` return 405. `--listen ""` disables MCP and
+leaves the monitor-only process.
 
-`GET /` returns a small index naming the server, version, endpoint, Sassaby root
-and storage root.
+`GET /` returns a small index JSON object with `name`, `version`,
+`mode: "mcp-http"`, `endpoint: "/mcp"`, `transport: "http"`, `sassabyRoot` and
+`storageRoot`.
 
 ### Tools
 
 | Tool | Arguments | Result |
 |---|---|---|
 | `list_state` | none | Full monitor state: daemon configuration including storage root, last scan, every Klipspringer `_live` instance with its state dir/source and fresh component status collected through Hartebeest, and every Hartebeest run Eland started or adopted (`adopted: true`); a managed exited run is retired only once a ticket settles from it, so a resumed ticket's stale exit remains until its next successful start replaces it; includes the launch-queue status when `--launch-queue` is enabled |
-| `list_instances` | none | Running Klipspringer list: `liveKey`, issue, step, instance, agent, `targetPid`/`supervisorPid`, verdict (including `paused`), leaf, `readyFile`, `stateDir`/`stateSource`, `paused`, Sassaby `controlState`/`controlPendingOn`, route `routeState`/`routeOutcome`, and the fresh nested `status` collected through Hartebeest from Klipspringer and Blesbok |
+| `list_instances` | none | Wrapper object `{"instances":[...]}` with each running Klipspringer row (`liveKey`, `issue`, `step`, `instance`, `agent`, `targetPid`/`supervisorPid`, verdict including `paused`, leaf, `readyFile`, `stateDir`/`stateSource`, `paused`, Sassaby `controlState`/`controlPendingOn`, route `routeState`/`routeOutcome`, plus `targetRun`, `targetHost`, `state`, `sessionId`, `model`, `idleMs`, `lastProgressAt`, `livenessTs`, `supervisionTs`, `lastAction`, `lastActionAt`, `lastOutcome`, `lastMessage`, `cooldownRemainingMs`, fresh nested `status` collected through Hartebeest, and `statusError`) |
 | `start_instance` | `run` or `route`; optional `log_path`, `queue`, `issue`, `priority`, `requiredResources`, `operation`, `dependsOn`, `wakeWhen`, `dependency_producer`, `decision_file`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Starts one **Hartebeest** run (or resumes it with `decision_file`), or enqueues it when `queue` is true |
-| `get_server_limits` | none | Current server-limits configuration for Oribi: `present`/`enabled`, `configPath`, `version`, `host` (`cgroup` memory limits and `minAvailableMemory`), `workloadCGroups` (named profiles including memory and CPU/tasks limits), `concurrency` (`maxActiveRoutes` and `limitGroups` with their `maxActive` caps), `hostSlice`, `hostScopeActive` and live `cgroupUsage` (`available`, `reason`, `readAt`, host and per-profile memory/swap/CPU/tasks counters and CPU percent); read-only and always schema-validated through `view_schemas` |
-| `list_queue` | none | Every ticket with `status` (`queued`, `running`, `suspended`, `terminal`), machine `state` and `stateKind`, nested `suspension` or `terminal`, issue, required resources, blockers, position and attempts; unfinished entries come first and terminal rows stay visible |
-| `list_queues` | none | Read-only list of every Nyala queue in use by this Eland instance: Nyala work queues and their dead-letter queues, with depth, inflight/live-lease counts, dead-letter count, availability and oldest enqueue time. The Eland launch queue remains available through `list_queue`. |
-| `get_queue_messages` | `queue` | Every message in the selected Nyala queue in queue order (head first for work queues, stored order for dead-letter queues), with state/lease/attempt metadata and the complete stored JSON document |
+| `get_server_limits` | none | Current server limits: `present`/`enabled`, `configPath`, `version`, `host` object (`cgroup`: `memoryHigh`, `memoryMax`, `memorySwapMax`, `cpuQuotaPercent`, `tasksMax`; `minAvailableMemory`), `workloadCGroups` as an array of `{name, memoryHigh, memoryMax, memorySwapMax, cpuQuotaPercent, tasksMax}` sorted by name, `concurrency` object (`maxActiveRoutes` and `limitGroups` as an array of `{name, maxActive}` sorted by name), `hostSlice` (`eland.slice` when host memory limits are configured, else empty), `hostScopeActive` and live `cgroupUsage` (`available`, `reason`, `readAt`, host and per-profile memory/swap/CPU/tasks counters and CPU percent); read-only and always schema-validated through `view_schemas` |
+| `list_queue` | none | Top-level `version`/`storeRoot`/`lastScanAt`/`lastError` plus every ticket with `status` (`queued`, `running`, `suspended`, `terminal`), machine `state` and `stateKind`, nested `suspension` or `terminal`, issue, required resources, blockers, position, attempts, `deferredReason`, `autoResumeAttempts`, `autoResumeAnchor`, `reopened`, `lastAttemptAt`, `nextAttemptAt`, `lastError`, `action`, `pid`, `logPath`, `decisionFile` and timestamps; unfinished entries come first and terminal rows stay visible |
+| `list_queues` | none | Wrapper `enabled`, `storeRoot`, `readAt`, `error`, `queues`: Nyala work queues plus dead-letter queues (a dead-letter entry is included only when its count is > 0), each with depth, inflight, `leasesExpiring` count, dead-letter count, availability and oldest enqueue time; the Eland launch queue remains through `list_queue` |
+| `get_queue_messages` | `queue` | Wrapper `queue` summary, `readAt`, `messages`: each message has `index`, `seq`, `id`, `kind`, `state`, `attempts`, `maxAttempts`, `enqueuedAt`, optional `lease` (`id`, `seq`, `owner`, `leaseUntil`), `reason`, `at`, `error` and the stored `message` JSON |
+
+When `--launch-queue` is disabled, `list_queue`, enqueue/answer/decide/depend/cancel tools return the error `launch queue is disabled`; when assistant sessions are disabled, `assistant_*` tools return `assistant is disabled`.
 | `enqueue_run` | `run`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation`, `dependsOn`, `wakeWhen`, `dependency_producer`, `decision_file`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Enqueues a run resume, or resumes a suspended ticket in place with `decision_file`; a duplicate unfinished request for the issue returns the existing ticket, and an explicit new attempt supersedes it |
-| `enqueue_route` | `route`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation`, `dependsOn`, `wakeWhen`, `dependency_producer`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Enqueues a new accepted route; a duplicate unfinished request for the issue returns the existing ticket, and an explicit new attempt supersedes it |
+| `enqueue_route` | `route`; optional `issue`, `priority`, `requiredResources`, `log_path`, `operation`, `dependsOn`, `wakeWhen`, `dependency_producer`, `decision_file`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Enqueues a new accepted route, or resumes it with `decision_file`; a duplicate unfinished request for the issue returns the existing ticket, and an explicit new attempt supersedes it |
 | `enqueue_issue` | `issue`, `prompt_file`, `cwd`, `config`, `machine`, `state_root`; optional `title`, `description`, `context_file`, `surface_manifest`, `provider_id`, `report`, `max_duration`, `priority`, `log_path`, `operation`, `dependsOn`, `wakeWhen`, `dependency_producer`, `newAttempt`, `reopen` | Admits one issue for route authoring; on an accepted route it creates the route ticket for the same issue, and on a refusal it suspends the authoring ticket with `reason: decision`. Optional `title` and `description` are recorded on the authoring ticket as issue metadata |
-| `answer_queue_entry` | `ticket`, `decision` (`answer`, `revise`, `repair`, `disposition`); optional `answer`, `outcome`, `authorized_by`, `reason`, `decided_at`, `correlation_id` | Answers a suspended human escalation: reads `escalation.json` at `decisionRef`, binds the question and correlation, writes the decision Hartebeest accepts, and requeues the ticket with that decision file |
-| `decide_queue_entry` | `ticket`, `action` (`accept`, `cut`, `abandon`), `authorized_by`, `reason`; optional `decided_at`, `outcome`, `instructions` | Acts on a bare decision suspension (no escalation record): `accept` writes an `authorize` decision waiving `route-cycle-budget` for the current suspension and resumes; `abandon` writes an authorised `disposition` decision with a non-delivery outcome and resumes; `cut` writes a new route-authoring prompt from the current planning record, supersedes the ticket and enqueues route authoring |
-| `depend_queue_entry` | `ticket`, `dependsOn`; optional `wakeWhen` | Attaches a dependency wait to an existing unfinished ticket, preserving its ticket identity and state; a live Hartebeest process must be stopped first, and the ticket requeues when the dependency reaches the wake condition |
-| `cancel_queue_entry` | `ticket`, `actor`, `reason` | Makes one entry terminal with `outcome: cancelled` and an authorized decision; a live Hartebeest process must be stopped first |
+| `answer_queue_entry` | `ticket`, `decision` (`answer`, `revise`, `repair`, `disposition`); optional `answer`, `outcome`, `authorized_by`, `reason`, `decided_at`, `correlation_id` | Answers a suspended human escalation: reads `escalation.json` at `decisionRef`, binds the question and correlation, writes the decision Hartebeest accepts, and requeues the ticket with that decision file; `decided_at` defaults to now; any recorded PID blocks the tool (even if the process is not running) |
+| `decide_queue_entry` | `ticket`, `action` (`accept`, `cut`, `abandon`), `authorized_by`, `reason`; optional `decided_at`, `outcome`, `instructions` | Acts on a bare decision suspension (no escalation record): `accept` writes an `authorize` decision waiving `route-cycle-budget` for the current suspension and resumes; `abandon` writes an authorised `disposition` decision with a non-delivery outcome and resumes (requires non-delivery `outcome`); `cut` writes a new route-authoring prompt from the current planning record, supersedes the ticket and enqueues route authoring (requires non-empty `instructions`); any recorded PID blocks it |
+| `depend_queue_entry` | `ticket`, `dependsOn`; optional `wakeWhen` | Attaches a dependency wait to an existing unfinished ticket, preserving its ticket identity and state; any recorded PID blocks it (a dead recorded PID is cleared); a self-referential/same-issue/path dependency is refused; clears `decisionFile` and auto-resume budget; a live Hartebeest process must be stopped first, and the ticket requeues when the dependency reaches the wake condition |
+| `cancel_queue_entry` | `ticket`, `actor`, `reason` | Makes one entry terminal with `outcome: cancelled` and an authorized decision; any recorded PID blocks it (stopped first, even if not running) |
 | `assistant_start` | `ticket`; optional `correlation_id`, `issue` | Starts or reopens an Eland-owned assistant session for an open answerable ticket; Eland resolves the question, launch context and configuration |
 | `assistant_send` | `session_id`, `text` | Sends one operator message to an assistant session, enforcing the configured turn limit |
 | `assistant_status` | `session_id` | Returns the session state, pending/error text, conversation messages and proposed options |
 | `assistant_select` | `session_id`, `label`, `answer` | Records the option the operator chose before answer submission |
 | `assistant_stop` | `session_id` | Stops one assistant session and its Klipspringer observer process |
-| `pause_instances` | `live_keys`, `instances`, or `all` | Asks Hartebeest to pause the step at its next response/tool boundary; processes are not frozen |
-| `resume_instances` | `live_keys`, `instances`, or `all` | Asks Hartebeest to release the step's pause gate and resume liveness |
-| `stop_instances` | `live_keys`, `instances`, or `all`; optional `force` | Asks Hartebeest to stop the step, then reports whether the route's lease was released |
+| `pause_instances` | `live_keys`, `instances`, or `all` | Asks Hartebeest to pause the step at its next response/tool boundary; processes are not frozen; explicit targets and `all` are mutually exclusive and one is required |
+| `resume_instances` | `live_keys`, `instances`, or `all` | Asks Hartebeest to release the step's pause gate and resume liveness; explicit targets and `all` are mutually exclusive and one is required |
+| `stop_instances` | `live_keys`, `instances`, or `all`; optional `force` | Asks Hartebeest to stop the step, then reports whether the route's lease was released (explicit targets and `all` mutually exclusive; one required); suppresses the instance for timeout+5s only when the process outcome is neither `refused`, `not-found`, nor `error` |
 | `stop_runs` | `runs` or `all`; optional `force` | Stops Hartebeest runs by SIGINT, then reports whether the lease was released |
-| `designate_opencode_session` | `session_id`, `server_url`; optional `password_file`, `enabled`, `updated_by`, `force_bootstrap` | Validates the dispatcher role in `~/.config/eland/agent-dispatcher`, writes/updates `~/.config/eland/opencode/config.json`, clears old-session packets and emits `dispatcher.session_designated` when the designated session changes (or `force_bootstrap` is set) |
+| `designate_opencode_session` | `session_id`, `server_url`; optional `password_file`, `enabled`, `updated_by`, `force_bootstrap` | Validates the dispatcher role in `~/.config/eland/agent-dispatcher`, writes/updates `~/.config/eland/opencode/config.json`, clears old-session packets and emits `dispatcher.session_designated` when the designated session changes (or `force_bootstrap` is set, and only when `enabled` is true); a needed bootstrap requires launch queue enabled and non-empty notification directory; config includes optional `updatedBy` |
 
 `start_instance` takes exactly one of:
 
 - `run`: an absolute Hartebeest run directory, launched as `hartebeest resume --run ... --accept evidence`, with `--decision-file` when the request carries an authorised decision;
-- `route`: an absolute accepted route file, launched as `hartebeest run --route ... --accept evidence`.
+- `route`: an absolute accepted route file, launched as `hartebeest run --route ... --accept evidence`, also with `--decision-file` when supplied.
 
 Route authoring is admitted through `enqueue_issue`; `start_instance` does not
 start a plan directly.
@@ -955,8 +992,10 @@ Eland does not construct a Klipspringer run-config, wake an instance itself, or
 signal one for route steps: Hartebeest owns the route, starts the Klipspringer
 step, and performs the steer and stop. The one exception is the Eland-owned
 assistant observer session, which Eland starts and stops through its own
-`assistant_*` tools. The command's stdout/stderr go to `log_path`, or to
-`<run>/eland-hartebeest.log` / `<route>.eland.log` by default. Eland waits a
+`assistant_*` tools. The command's stdout/stderr go to `log_path`, or by default to
+`<run>/eland-hartebeest.log`, `<route>.eland.log`, `<cwd>/.eland-plan.log` for a
+plan, or `<storage-root>/<project>/<issue>/logs/author-<ticket>.log` for a queued
+authoring launch. Eland waits a
 short startup grace, then returns the Hartebeest pid, mode, run/route, log path,
 start time, and the leaf/issue when the run record names them. The Hartebeest
 process survives an Eland exit.
@@ -1025,7 +1064,9 @@ collection as automatic wakes, with `source: "mcp"`.
 At startup Eland adopts running Hartebeest `run`/`resume`/`plan` processes whose
 run leaf is under `--sassaby-root`. It finds a `run`/`resume` from `--run`, or
 from the journal lock the process holds for a route-started run, and a `plan`
-from `--cwd` plus `--planning-issue`. Adoption records an `adopted` row in
+A `plan` is recognized from `--cwd` plus `--planning-issue` (and requires its
+`--registry-root` or `--sassaby-root` to match the configured registry root).
+Adoption records an `adopted` row in
 `@interventions` and brings the process under `list_state` and `stop_runs`
 without starting a duplicate writer. `list_state` marks an adopted run with
 `adopted: yes`.
@@ -1033,7 +1074,7 @@ without starting a duplicate writer. `list_state` marks an adopted run with
 ## View MCP surface and `eland verify`
 
 Eland is the human-facing read API for the fleet registry and storage tree. The
-`--mcp` server exposes versioned domain read models as MCP tools returning
+MCP server exposes versioned domain read models as MCP tools returning
 JSON `structuredContent`, with `view_schemas` serving the JSON Schemas that Oribi
 validates against. The tools cover the live fleet view, one issue's full view,
 liveness checks, current and historical questions, agent/run indexes,
@@ -1044,7 +1085,34 @@ exposed to Oribi; it removes a terminal acknowledgement link (`_succeeded` or
 `_closed`) and, when that link is absent for a terminal leaf, clears the leaf's
 stale `_attention` or `_waiting` link. Legacy verify flags are retired: `eland
 verify --sassaby-root DIR [--storage-root DIR] [--json]` is the storage-v2
-verification command.
+verification command. It exits `0` pass, `1` findings, `2` usage/indeterminate;
+`--json` emits `root`, `readAt`, `leaves`, `worst`, `anyFinding` and `findings`.
+
+### View and scheduled-job tools
+
+| Tool | Arguments | Result |
+|---|---|---|
+| `view_schemas` | none | Versioned JSON Schema documents (`version` and `schemas`) for the view, scheduled-job and queue read-model tools only |
+| `get_live_view` | none | Classified fleet live view: `root`, `readAt`, `document` counts (`links`, `succeeded`, `closed`, `suspended`, `attention`, `waiting`, `stale`, `instances`, `queueError`), board `rows` with capitalized keys (`Key`, `Verdict`, `Title`, `Description`, `RouteProgress`, `RouteProgressCounts`, `RouteProgressAgents` — nullable arrays), and current `questions` |
+| `get_models_view` | none | Models currently in use: provider, creator, model, model id, effort, per-token input/cached/output/reasoning prices, measured token usage and tool calls, `costUSD`, `costEstimated`, `instances`, `usageKnown`, `selectionReason`, issues, and alternatives |
+| `get_issue_view` | `issue` | One issue's latest leaf document: `found`, `root`, `readAt`, `issue`, `leaf`, decision, sessions, route state, telemetry, interventions, escalation and arbiter record |
+| `check_issue` | `issue` | Liveness decision and exit-code classification for one issue: `found`, `verdict`, `refusal`, `summary` |
+| `get_questions` | none | Current escalations, questions and responses derived from the live view and queue |
+| `get_question_history` | none | Full question/escalation/decision history derived from the storage tree |
+| `list_agents` | none | Instance index rows (`root`, `readAt`, `index`, `rows`) |
+| `list_runs` | none | Run index rows (`root`, `readAt`, `index`, `rows`) |
+| `list_interventions` | `issue`; optional `limit` | Intervention rows for one issue (`root`, `readAt`, `issue`, `leaf`, `count` = returned rows after limit, `recorded`, `newest` computed over the whole collection, `rows`) |
+| `get_issue_record` | `key`; optional `issue` | Selected board row's record view with capitalized `Whole`, `Collections`, `HistoryLogs`, `History`, rendered record lines, `Workflow`, `RoleDescriptions` and `Suspension` |
+| `get_log` | `key`, `collection`; optional `issue` | Bounded `lines` for one collection or MCP detail node of a selected board row |
+| `get_history_stat` | `key`, `instance`; optional `issue` | Measured metrics with capitalized keys `Start`, `End`, `Running`, `Wall`, `CostUSD`, `CostEstimated`, `InputTokens`, `CachedTokens`, `OutputTokens`, `ReasoningTokens`, `ToolCalls`, `Err` |
+| `get_journal_entry` | `key`, `instance`, `call_id`; optional `issue` | Rendered journal `lines` for one tool call of a selected history instance |
+| `get_issue_analysis` | `key`; optional `issue` | Progress analysis `Text`/`Adverse` lines for a selected board row |
+| `get_issue_graph` | `key`; optional `issue`, `width` | Owning-agent graph `Text`/`Adverse` lines for a selected board row |
+| `get_mcp_servers` | `key`, `step`; optional `issue` | The MCP `servers` declarations for one step of a selected issue |
+| `get_answer_context` | `ticket` or `issue` (at least one; `ticket` takes precedence without cross-checking a supplied `issue`) | The suspended queue `entry`, its `escalation` record and `reference` for answering a human decision |
+| `remove_terminal_link` | `bucket` (`succeeded`, `closed`, `_succeeded`, `_closed`), `key` | Removes the terminal acknowledgement link (or clears a stale `_attention`/`_waiting` link when that terminal link is absent); returns `removed`, `bucket`, `key` |
+| `get_scheduled_jobs` | optional `job` (id, 1-based index or executable path; returned `jobs[].index` is zero-based), `limit` (1–200, default 20), `offset` (default 0) | Scheduled jobs configuration and newest-first execution pages: `enabled`, `configPath`, `eventLogPath`, `readAt`, selected `job`, `jobs`, `executions`, `offset`, `limit`, `total`, `hasMore`; disabled returns `enabled:false` with empty arrays |
+| `get_scheduled_job_logs` | `job`, `execution` | `stdout`, `stderr` and legacy `combined` logs for one execution of one scheduled job, plus `jobId`, zero-based `jobIndex`, `executionId`, timestamps, running state, exit code, error and log paths; returns `scheduled jobs are not enabled` when disabled |
 
 ## Flags
 
@@ -1069,32 +1137,38 @@ verification command.
 | `--wake-text` | built-in prompt | literal wake text |
 | `--start-grace` | `2s` | how long `start_instance` waits before reporting the Hartebeest process started |
 | `--stop-timeout` | `30s` | how long a stop waits after SIGINT |
-| `--launch-queue` | `false` | enable the recoverable pending-launch queue |
+| `--launch-queue` | `false` | enable the recoverable pending-launch queue (refuses startup when `--storage-root` is empty) |
 | `--launch-interval` | `10s` | how often the queue checks Kudu and starts an eligible entry |
 | `--launch-max-attempts` | `5` | attempts before a queued launch is suspended with `reason: failure` |
 | `--launch-retry-backoff` | `30s` | base backoff after a refused queued launch |
 | `--auto-resume-attempts` | `3` | maximum automatic resumes of a transient infrastructure stop at one state/step; `0` disables the watchdog |
 | `--auto-resume-backoff` | `15s` | base backoff before an automatic resume; each attempt multiplies it by 4 |
 | `--lease-store-root` | `<sassaby-root>/fleet` | mounted Kudu lease store used by admission and stop verification |
-| `--once` | `false` | scan once and exit; does not serve MCP |
+| `--once` | `false` | scan once and exit; does not serve MCP, does not start `eland-notify` or load assistant sessions; with launch queue enabled it reconciles the queue and transfers terminal tickets |
 
 ## Configuration files
 
 Eland reads configuration files from the operator's config directory; every
 other input is a flag. Eland-owned configuration lives under
-`$XDG_CONFIG_HOME/eland/` (default `~/.config/eland/`); Hartebeest's local
+`$XDG_CONFIG_HOME/eland/` (default `~/.config/eland/`), except
+`~/.config/server-limits.json` which uses `$HOME` only; Hartebeest's local
 configuration and runtime policy live under `$XDG_CONFIG_HOME/hartebeest/`
 (default `~/.config/hartebeest/`). `registry.json` may be replaced with
 `--registry-config` and the assistant configuration with `--assistant-config`.
+`--launch-queue` requires a non-empty `--storage-root`; enabled assistant
+sessions also require non-empty `--storage-root`. `eland-notify` additionally
+supports `--interval` (default 250ms), `--once`, and `--max-age` (default 1h;
+`0` keeps packets until designation changes). `make build` produces both
+`bin/eland` and `bin/eland-notify`.
 
 | File | Read by | Purpose |
 |---|---|---|
-| `~/.config/eland/registry.json` | Eland | the Sassaby registry: `version` (must be 1), `registryDirectory`, optional `storageRoot` and `projects[]`, an optional `mount` block (`ensure`, `sassaby`, `sourceDirectory`, `controlSocket`, `maxPadding`, `maxBytes`, `waitSeconds`, `logPath`) and an optional `queue` block (`ensure`, `binary`, `storeRoot`, `concurrency`, `pidFile`, `logPath`, `waitMillis`). With `mount.ensure`, Eland starts the mount and waits for the kernel to report `fuse.sassaby`; without it, a non-mounted root is reported and Eland continues only when the operator manages the mount elsewhere. `queue.ensure` requires at least one project handler and a Sassaby control socket (`mount.controlSocket`, or derived when `mount.ensure` is true), which Eland passes to the Nyala worker as `--sassaby-socket`. |
+| `~/.config/eland/registry.json` | Eland | the Sassaby registry: `version` (must be 1), `registryDirectory`, optional `storageRoot` and `projects[]`, an optional `mount` block (`ensure`, `sassaby`, `sourceDirectory`, `controlSocket`, `maxPadding`, `maxBytes`, `waitSeconds`, `logPath`) and an optional `queue` block (`ensure`, `binary`, `storeRoot`, `concurrency`, `pidFile`, `logPath`, `waitMillis`). With `mount.ensure`, `sourceDirectory` is required and Eland starts the mount and waits for the kernel to report `fuse.sassaby`; without it, a non-mounted root is reported and Eland continues only when the operator manages the mount elsewhere. `queue.ensure` requires at least one project handler, non-empty `storageRoot`, a Sassaby-mounted `storeRoot`, and a Sassaby control socket (`mount.controlSocket`, or derived when `mount.ensure` is true), which Eland passes to the Nyala worker as `--sassaby-socket`. |
 | `~/.config/eland/assistant.json` | Eland | optional assistant sessions: `version` (must be 1) and an `assistant` object (`enabled`, `role`, `model`, `effort`, `agents`, `report`, `roleDocument`, `access`, `turnTimeout`, `maxTurns`, `klipspringer`). Disabled when absent; invalid or read-only configuration is refused. |
 | `~/.config/eland/agent-dispatcher/config.json` | Eland designation | operator-owned dispatcher role package: `version` (1), `role`, explicit `specialAgent` (`dispatcher`), and relative `instructions` path. The referenced document must be a non-empty regular file inside `~/.config/eland/agent-dispatcher/`. |
-| `~/.config/eland/jobs/config.json` | Eland | scheduled jobs: `version` (must be 1) and a `jobs` object with a `logPath` for the JSONL start/completion lifecycle log (completion rows include `exitCode`) and a `jobs` array (possibly empty) of entries with a crontab-format `schedule`, executable `executable` path, `arguments` array, and job `logPath` for stdout and stderr; `${utcTimestamp}` is interpolated at invocation time in job `logPath` and `arguments`. Missing means zero jobs; changes are watched and re-read without restarting the daemon. |
+| `~/.config/eland/jobs/config.json` | Eland | scheduled jobs: `version` (must be 1) and a `jobs` object with a `logPath` for the JSONL start/completion lifecycle log (completion rows include `exitCode`; leading `~/` is expanded) and a `jobs` array (possibly empty) of entries with a required `name`, crontab-format `schedule`, executable `executable` path, `arguments` array, and job `logPath` for stdout and stderr (leading `~/` expanded); `${utcTimestamp}` is interpolated at invocation time in job `logPath` and `arguments`. Missing means zero jobs; changes are watched and re-read without restarting the daemon. |
 | `~/.config/server-limits.json` | Eland | optional server limits: `version` (must be 1), `host` (`cgroup` with `memoryHigh`, `memoryMax`, `memorySwapMax`; `minAvailableMemory`), `workloadCGroups` (named profile keys, each with those memory limits plus `cpuQuotaPercent` and `tasksMax`) and `concurrency` (`maxActiveRoutes` and `limitGroups` mapping named groups to `maxActive`). Absent disables limits; a malformed existing file refuses daemon startup. `host.cgroup` memory limits are applied automatically at startup. See "Server limits". |
-| `~/.config/eland/opencode/config.json` | `eland-notify` | designated OpenCode notification session: `version` (1), `enabled`, `sessionId`, loopback `serverUrl`, `passwordFile` and `updatedAt`; written by the `designate_opencode_session` MCP tool. |
+| `~/.config/eland/opencode/config.json` | `eland-notify` and Eland designation | designated OpenCode notification session: `version` (1), `enabled`, `sessionId`, loopback `serverUrl`, `passwordFile`, `updatedAt` and optional `updatedBy`; written by the `designate_opencode_session` MCP tool and read by Eland before updating it. |
 | `~/.config/hartebeest/runtime.json` | Hartebeest | the local runtime policy: `tmpRoot`, a `binaries` block (`klipspringer`, `blesbok`, `opencode`) and ordered `childEnvironment` entries. Optional; absent means the built-in defaults. |
 
 `runtime.json` belongs to this host and is never committed to a repository:
