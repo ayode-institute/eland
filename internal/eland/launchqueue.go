@@ -864,6 +864,11 @@ func (q *LaunchQueue) Enqueue(request LaunchRequest) (LaunchEntry, bool, error) 
 		}
 	}
 	explicit := request.NewAttempt || request.Reopen
+	if dependsOn != "" {
+		if err := q.ensureDependencyProducer(dependsOn, request); err != nil {
+			return LaunchEntry{}, false, err
+		}
+	}
 
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -945,24 +950,6 @@ func (q *LaunchQueue) Enqueue(request LaunchRequest) (LaunchEntry, bool, error) 
 	if decisionFile != "" && kind == LaunchKindAuthor {
 		return LaunchEntry{}, false, fmt.Errorf("a decision file applies to a suspended run or route, not an authoring ticket")
 	}
-	if dependsOn != "" {
-		producer, err := q.dependencyProducerRequestLocked(dependsOn, request)
-		if err != nil {
-			return LaunchEntry{}, false, err
-		}
-		if producer != nil {
-			// Auto-enqueue runs through the same validated Enqueue path. Release
-			// the queue lock during that call and take it again before creating the
-			// waiting ticket so both transitions share one idempotent admission
-			// mechanism without a re-entrant lock.
-			q.mu.Unlock()
-			_, _, enqueueErr := q.Enqueue(*producer)
-			q.mu.Lock()
-			if enqueueErr != nil {
-				return LaunchEntry{}, false, fmt.Errorf("auto-enqueue dependency producer %s: %w", dependsOn, enqueueErr)
-			}
-		}
-	}
 	now := q.now().UTC().Format(time.RFC3339Nano)
 	ticket := q.nextTicket
 	if kind == LaunchKindAuthor && logPath == "" {
@@ -1001,6 +988,25 @@ func (q *LaunchQueue) Enqueue(request LaunchRequest) (LaunchEntry, bool, error) 
 	q.entries[entry.Ticket] = entry
 	q.nextTicket++
 	return entry, true, nil
+}
+
+// ensureDependencyProducer auto-enqueues a missing producer before the waiting
+// ticket takes the admission lock. The producer goes through the same validated
+// Enqueue path, so the later waiting admission sees a consistent queue state.
+func (q *LaunchQueue) ensureDependencyProducer(dependsOn string, request LaunchRequest) error {
+	q.mu.Lock()
+	producer, err := q.dependencyProducerRequestLocked(dependsOn, request)
+	q.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if producer == nil {
+		return nil
+	}
+	if _, _, err := q.Enqueue(*producer); err != nil {
+		return fmt.Errorf("auto-enqueue dependency producer %s: %w", dependsOn, err)
+	}
+	return nil
 }
 
 // dependencyProducerRequestLocked returns an authoring or route/run request
