@@ -334,8 +334,10 @@ type Row struct {
 	Escalation *Escalation
 	// RouteProgress is one status per unique agent on the accepted route, in
 	// canonical delivery order: current-running, current-not-running, visited or
-	// future.
-	RouteProgress []string
+	// future. RouteProgressCounts is the number of times each corresponding step
+	// executed in the current run.
+	RouteProgress       []string
+	RouteProgressCounts []int
 }
 
 // Completed reports whether the row is a terminal route — the board's closed

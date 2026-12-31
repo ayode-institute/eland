@@ -28,29 +28,46 @@ const (
 // branch-only agents. The current agent is marked running or not running, any
 // other visited agent is visited, and the rest are future.
 func routeProgressStatuses(route acceptedRoute, history []records.RouteState, currentRun, currentState string, running bool) []string {
+	statuses, _ := routeProgressMetrics(route, history, currentRun, currentState, running)
+	return statuses
+}
+
+// routeProgressMetrics returns the status and execution count for every unique
+// agent on the accepted route, in the same canonical order. Execution counts
+// count current-run route-state rows whose owning agent is the row's From state,
+// plus the active visit of a running current agent, matching the route graph's
+// visit count.
+func routeProgressMetrics(route acceptedRoute, history []records.RouteState, currentRun, currentState string, running bool) ([]string, []int) {
 	order := routeAgentOrder(route)
 	if len(order) == 0 {
-		return nil
+		return nil, nil
 	}
 	stepAgent := make(map[string]string, len(route.Steps))
 	for state, step := range route.Steps {
 		stepAgent[state] = step.Agent
 	}
 	visited := map[string]bool{}
+	counts := map[string]int{}
 	for _, row := range history {
 		if currentRun != "" && row.Run != currentRun {
 			continue
 		}
 		if owner := stepAgent[row.From]; owner != "" {
 			visited[owner] = true
+			counts[owner]++
 		}
 	}
 	currentAgent := stepAgent[currentState]
 	if currentAgent != "" {
 		visited[currentAgent] = true
+		if running {
+			counts[currentAgent]++
+		}
 	}
 	statuses := make([]string, len(order))
+	executions := make([]int, len(order))
 	for index, agent := range order {
+		executions[index] = counts[agent]
 		switch {
 		case agent == currentAgent:
 			if running {
@@ -64,7 +81,7 @@ func routeProgressStatuses(route acceptedRoute, history []records.RouteState, cu
 			statuses[index] = progressFuture
 		}
 	}
-	return statuses
+	return statuses, executions
 }
 
 // routeAgentOrder produces the serial list of unique agents from the accepted
@@ -155,19 +172,20 @@ func routeAgentOrder(route acceptedRoute) []string {
 	return order
 }
 
-// routeProgress computes the live-row route progress bar statuses for one leaf
-// and instance. It is empty when no accepted route can be read.
-func routeProgress(leaf *registry.Leaf, instance render.Instance) []string {
+// routeProgress computes the live-row route progress statuses and execution
+// counts for one leaf and instance. They are empty when no accepted route can
+// be read.
+func routeProgress(leaf *registry.Leaf, instance render.Instance) ([]string, []int) {
 	if leaf == nil {
-		return nil
+		return nil, nil
 	}
 	issueDir, ok := leaf.DerivedIssueDir()
 	if !ok {
-		return nil
+		return nil, nil
 	}
 	states, _, stateErr := leaf.RouteStates(0)
 	if stateErr != nil {
-		return nil
+		return nil, nil
 	}
 	workflow := instance.Workflow
 	running := workflow != nil && workflow.Status == records.StatusRunning && instance.Verdict == "working"
@@ -186,11 +204,11 @@ func routeProgress(leaf *registry.Leaf, instance render.Instance) []string {
 		runDir = filepath.Join(issueDir, "logs", currentRun)
 	}
 	if strings.TrimSpace(runDir) == "" {
-		return nil
+		return nil, nil
 	}
 	route, err := readAcceptedRoute(runDir)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
-	return routeProgressStatuses(route, states, currentRun, currentState, running)
+	return routeProgressMetrics(route, states, currentRun, currentState, running)
 }
