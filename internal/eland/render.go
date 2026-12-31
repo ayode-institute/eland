@@ -356,6 +356,9 @@ func renderLaunchEntry(entry LaunchEntry) string {
 	if len(entry.Blockers) > 0 {
 		fmt.Fprintf(&out, "\nblocked by: %s", strings.Join(entry.Blockers, ", "))
 	}
+	if entry.DeferredReason != "" {
+		fmt.Fprintf(&out, "\ndeferred: %s", entry.DeferredReason)
+	}
 	if entry.Attempts > 0 {
 		fmt.Fprintf(&out, "\nattempts: %d", entry.Attempts)
 	}

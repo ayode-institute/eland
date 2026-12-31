@@ -7,9 +7,31 @@
 package main
 
 import (
+	"flag"
+	"io"
 	"os"
+	"path/filepath"
 	"testing"
 )
+
+func TestRunRefusesMalformedServerLimits(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "server-limits.json")
+	if err := os.WriteFile(path, []byte(`{"version":1,"step":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldArgs := os.Args
+	oldCommandLine := flag.CommandLine
+	defer func() {
+		os.Args = oldArgs
+		flag.CommandLine = oldCommandLine
+	}()
+	flag.CommandLine = flag.NewFlagSet("eland", flag.ContinueOnError)
+	flag.CommandLine.SetOutput(io.Discard)
+	os.Args = []string{"eland", "--server-limits", path}
+	if code := run(); code != 2 {
+		t.Fatalf("run() = %d, want 2 for malformed existing server-limits config", code)
+	}
+}
 
 func TestStripOpenCodeEnvironment(t *testing.T) {
 	t.Setenv("OPENCODE_SESSION_ID", "ses_fixture")
