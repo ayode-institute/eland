@@ -32,6 +32,35 @@ const (
 	maxMCPRequestBodySize = 4 << 20
 )
 
+// dependencyProducerArguments is the nested authoring template accepted by
+// queue-enqueue tools for auto-enqueueing a missing dependency producer.
+type dependencyProducerArguments struct {
+	Title           string `json:"title"`
+	Description     string `json:"description"`
+	PromptFile      string `json:"prompt_file"`
+	Cwd             string `json:"cwd"`
+	Config          string `json:"config"`
+	Machine         string `json:"machine"`
+	StateRoot       string `json:"state_root"`
+	ContextFile     string `json:"context_file"`
+	SurfaceManifest string `json:"surface_manifest"`
+	ProviderID      string `json:"provider_id"`
+	Report          string `json:"report"`
+	MaxDuration     string `json:"max_duration"`
+}
+
+func (a *dependencyProducerArguments) authorRequest(issue string) *AuthorRequest {
+	if a == nil {
+		return nil
+	}
+	return &AuthorRequest{
+		Issue: issue, Title: a.Title, Description: a.Description,
+		PromptFile: a.PromptFile, Cwd: a.Cwd, Config: a.Config, Machine: a.Machine,
+		StateRoot: a.StateRoot, ContextFile: a.ContextFile, SurfaceManifest: a.SurfaceManifest,
+		ProviderID: a.ProviderID, Report: a.Report, MaxDuration: a.MaxDuration,
+	}
+}
+
 type mcpHandler struct {
 	controller  *Controller
 	hartebeest  *HartebeestController
@@ -257,21 +286,22 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 		return toolResult(renderLaunchQueue(status), status), nil
 	case "enqueue_run", "enqueue_route":
 		var arguments struct {
-			Run               string   `json:"run"`
-			Route             string   `json:"route"`
-			Issue             string   `json:"issue"`
-			Priority          int      `json:"priority"`
-			RequiredResources []string `json:"requiredResources"`
-			LogPath           string   `json:"log_path"`
-			Operation         string   `json:"operation"`
-			DependsOn         string   `json:"dependsOn"`
-			WakeWhen          string   `json:"wakeWhen"`
-			DecisionFile      string   `json:"decision_file"`
-			NewAttempt        bool     `json:"newAttempt"`
-			Reopen            bool     `json:"reopen"`
-			ProviderID        string   `json:"provider_id"`
-			Report            string   `json:"report"`
-			MaxDuration       string   `json:"max_duration"`
+			Run                string                       `json:"run"`
+			Route              string                       `json:"route"`
+			Issue              string                       `json:"issue"`
+			Priority           int                          `json:"priority"`
+			RequiredResources  []string                     `json:"requiredResources"`
+			LogPath            string                       `json:"log_path"`
+			Operation          string                       `json:"operation"`
+			DependsOn          string                       `json:"dependsOn"`
+			WakeWhen           string                       `json:"wakeWhen"`
+			DependencyProducer *dependencyProducerArguments `json:"dependency_producer"`
+			DecisionFile       string                       `json:"decision_file"`
+			NewAttempt         bool                         `json:"newAttempt"`
+			Reopen             bool                         `json:"reopen"`
+			ProviderID         string                       `json:"provider_id"`
+			Report             string                       `json:"report"`
+			MaxDuration        string                       `json:"max_duration"`
 		}
 		if err := decodeStrict(call.Arguments, &arguments); err != nil {
 			return mcpToolResult{}, err
@@ -284,8 +314,9 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 			RequiredResources: arguments.RequiredResources,
 			LogPath:           arguments.LogPath, Operation: arguments.Operation,
 			DependsOn: arguments.DependsOn, WakeWhen: arguments.WakeWhen,
-			DecisionFile: arguments.DecisionFile,
-			NewAttempt:   arguments.NewAttempt, Reopen: arguments.Reopen,
+			DependencyProducer: arguments.DependencyProducer.authorRequest(arguments.DependsOn),
+			DecisionFile:       arguments.DecisionFile,
+			NewAttempt:         arguments.NewAttempt, Reopen: arguments.Reopen,
 			ProviderID: arguments.ProviderID, Report: arguments.Report,
 			MaxDuration: arguments.MaxDuration,
 		}
@@ -305,26 +336,27 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 		return toolResult(summary, entry), nil
 	case "enqueue_issue":
 		var arguments struct {
-			Issue           string `json:"issue"`
-			Title           string `json:"title"`
-			Description     string `json:"description"`
-			PromptFile      string `json:"prompt_file"`
-			Cwd             string `json:"cwd"`
-			Config          string `json:"config"`
-			Machine         string `json:"machine"`
-			StateRoot       string `json:"state_root"`
-			ContextFile     string `json:"context_file"`
-			SurfaceManifest string `json:"surface_manifest"`
-			ProviderID      string `json:"provider_id"`
-			Report          string `json:"report"`
-			MaxDuration     string `json:"max_duration"`
-			Priority        int    `json:"priority"`
-			LogPath         string `json:"log_path"`
-			Operation       string `json:"operation"`
-			DependsOn       string `json:"dependsOn"`
-			WakeWhen        string `json:"wakeWhen"`
-			NewAttempt      bool   `json:"newAttempt"`
-			Reopen          bool   `json:"reopen"`
+			Issue              string                       `json:"issue"`
+			Title              string                       `json:"title"`
+			Description        string                       `json:"description"`
+			PromptFile         string                       `json:"prompt_file"`
+			Cwd                string                       `json:"cwd"`
+			Config             string                       `json:"config"`
+			Machine            string                       `json:"machine"`
+			StateRoot          string                       `json:"state_root"`
+			ContextFile        string                       `json:"context_file"`
+			SurfaceManifest    string                       `json:"surface_manifest"`
+			ProviderID         string                       `json:"provider_id"`
+			Report             string                       `json:"report"`
+			MaxDuration        string                       `json:"max_duration"`
+			Priority           int                          `json:"priority"`
+			LogPath            string                       `json:"log_path"`
+			Operation          string                       `json:"operation"`
+			DependsOn          string                       `json:"dependsOn"`
+			WakeWhen           string                       `json:"wakeWhen"`
+			DependencyProducer *dependencyProducerArguments `json:"dependency_producer"`
+			NewAttempt         bool                         `json:"newAttempt"`
+			Reopen             bool                         `json:"reopen"`
 		}
 		if err := decodeStrict(call.Arguments, &arguments); err != nil {
 			return mcpToolResult{}, err
@@ -364,7 +396,8 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 			MaxDuration: arguments.MaxDuration, Priority: arguments.Priority,
 			LogPath: arguments.LogPath, Operation: operation,
 			DependsOn: arguments.DependsOn, WakeWhen: arguments.WakeWhen,
-			NewAttempt: arguments.NewAttempt, Reopen: arguments.Reopen,
+			DependencyProducer: arguments.DependencyProducer.authorRequest(arguments.DependsOn),
+			NewAttempt:         arguments.NewAttempt, Reopen: arguments.Reopen,
 		})
 		if err != nil {
 			return toolResultError("enqueue failed: " + err.Error()), nil
@@ -533,22 +566,23 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 		), nil
 	case "start_instance":
 		var arguments struct {
-			Run               string   `json:"run"`
-			Route             string   `json:"route"`
-			LogPath           string   `json:"log_path"`
-			Queue             bool     `json:"queue"`
-			Issue             string   `json:"issue"`
-			Priority          int      `json:"priority"`
-			RequiredResources []string `json:"requiredResources"`
-			Operation         string   `json:"operation"`
-			DependsOn         string   `json:"dependsOn"`
-			WakeWhen          string   `json:"wakeWhen"`
-			DecisionFile      string   `json:"decision_file"`
-			NewAttempt        bool     `json:"newAttempt"`
-			Reopen            bool     `json:"reopen"`
-			ProviderID        string   `json:"provider_id"`
-			Report            string   `json:"report"`
-			MaxDuration       string   `json:"max_duration"`
+			Run                string                       `json:"run"`
+			Route              string                       `json:"route"`
+			LogPath            string                       `json:"log_path"`
+			Queue              bool                         `json:"queue"`
+			Issue              string                       `json:"issue"`
+			Priority           int                          `json:"priority"`
+			RequiredResources  []string                     `json:"requiredResources"`
+			Operation          string                       `json:"operation"`
+			DependsOn          string                       `json:"dependsOn"`
+			WakeWhen           string                       `json:"wakeWhen"`
+			DependencyProducer *dependencyProducerArguments `json:"dependency_producer"`
+			DecisionFile       string                       `json:"decision_file"`
+			NewAttempt         bool                         `json:"newAttempt"`
+			Reopen             bool                         `json:"reopen"`
+			ProviderID         string                       `json:"provider_id"`
+			Report             string                       `json:"report"`
+			MaxDuration        string                       `json:"max_duration"`
 		}
 		if err := decodeStrict(call.Arguments, &arguments); err != nil {
 			return mcpToolResult{}, err
@@ -562,8 +596,9 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 				Priority: arguments.Priority, RequiredResources: arguments.RequiredResources,
 				LogPath: arguments.LogPath, Operation: arguments.Operation,
 				DependsOn: arguments.DependsOn, WakeWhen: arguments.WakeWhen,
-				DecisionFile: arguments.DecisionFile,
-				NewAttempt:   arguments.NewAttempt, Reopen: arguments.Reopen,
+				DependencyProducer: arguments.DependencyProducer.authorRequest(arguments.DependsOn),
+				DecisionFile:       arguments.DecisionFile,
+				NewAttempt:         arguments.NewAttempt, Reopen: arguments.Reopen,
 				ProviderID: arguments.ProviderID, Report: arguments.Report,
 				MaxDuration: arguments.MaxDuration,
 			}
@@ -760,22 +795,23 @@ func mcpTools() []mcpTool {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"run":               map[string]any{"type": "string", "description": "Absolute Hartebeest run directory to resume"},
-					"route":             map[string]any{"type": "string", "description": "Absolute accepted route file for a new Hartebeest run"},
-					"log_path":          map[string]any{"type": "string", "description": "Optional absolute path for Hartebeest's stdout and stderr"},
-					"queue":             map[string]any{"type": "boolean", "description": "Queue instead of starting immediately"},
-					"issue":             map[string]any{"type": "string", "description": "Optional canonical issue reference for the queued entry"},
-					"priority":          map[string]any{"type": "integer", "description": "Higher starts first among eligible entries"},
-					"requiredResources": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional resource keys for the queued entry"},
-					"operation":         map[string]any{"type": "string", "description": "Optional idempotency suffix"},
-					"provider_id":       map[string]any{"type": "string", "enum": []string{"blesbok", "modelrouter"}, "description": "Optional provider selection passed to Hartebeest"},
-					"report":            map[string]any{"type": "string", "description": "Optional absolute model-validation report path"},
-					"max_duration":      map[string]any{"type": "string", "description": "Optional total session cap, for example 2h"},
-					"dependsOn":         map[string]any{"type": "string", "description": "Optional canonical issue, route, run or ticket:<n> this entry waits for; the entry is admitted as a dependency suspension"},
-					"wakeWhen":          map[string]any{"type": "string", "enum": dependencyWakeValues(), "description": "Terminal condition the dependency must reach; terminal (any outcome) or one terminal outcome"},
-					"decision_file":     map[string]any{"type": "string", "description": "Optional absolute authorised decision record for a resume; passed to hartebeest resume --decision-file"},
-					"newAttempt":        map[string]any{"type": "boolean", "description": "Explicitly start a new attempt for an issue that already has an unfinished ticket or whose leaf records a terminal status; the previous ticket is superseded"},
-					"reopen":            map[string]any{"type": "boolean", "description": "Explicitly re-open an issue whose leaf records a terminal status"},
+					"run":                 map[string]any{"type": "string", "description": "Absolute Hartebeest run directory to resume"},
+					"route":               map[string]any{"type": "string", "description": "Absolute accepted route file for a new Hartebeest run"},
+					"log_path":            map[string]any{"type": "string", "description": "Optional absolute path for Hartebeest's stdout and stderr"},
+					"queue":               map[string]any{"type": "boolean", "description": "Queue instead of starting immediately"},
+					"issue":               map[string]any{"type": "string", "description": "Optional canonical issue reference for the queued entry"},
+					"priority":            map[string]any{"type": "integer", "description": "Higher starts first among eligible entries"},
+					"requiredResources":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional resource keys for the queued entry"},
+					"operation":           map[string]any{"type": "string", "description": "Optional idempotency suffix"},
+					"provider_id":         map[string]any{"type": "string", "enum": []string{"blesbok", "modelrouter"}, "description": "Optional provider selection passed to Hartebeest"},
+					"report":              map[string]any{"type": "string", "description": "Optional absolute model-validation report path"},
+					"max_duration":        map[string]any{"type": "string", "description": "Optional total session cap, for example 2h"},
+					"dependsOn":           map[string]any{"type": "string", "description": "Optional canonical issue, route, run or ticket:<n> this entry waits for; the entry is admitted as a dependency suspension"},
+					"wakeWhen":            map[string]any{"type": "string", "enum": dependencyWakeValues(), "description": "Terminal condition the dependency must reach; terminal (any outcome) or one terminal outcome"},
+					"dependency_producer": map[string]any{"type": "object", "description": "Optional authoring template (same fields as enqueue_issue authoring inputs) used to auto-enqueue a missing producer ticket for a canonical-issue dependency"},
+					"decision_file":       map[string]any{"type": "string", "description": "Optional absolute authorised decision record for a resume; passed to hartebeest resume --decision-file"},
+					"newAttempt":          map[string]any{"type": "boolean", "description": "Explicitly start a new attempt for an issue that already has an unfinished ticket or whose leaf records a terminal status; the previous ticket is superseded"},
+					"reopen":              map[string]any{"type": "boolean", "description": "Explicitly re-open an issue whose leaf records a terminal status"},
 				},
 				"additionalProperties": false,
 			},
@@ -791,20 +827,21 @@ func mcpTools() []mcpTool {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"run":               map[string]any{"type": "string", "description": "Absolute Hartebeest run directory"},
-					"issue":             map[string]any{"type": "string", "description": "Optional canonical issue reference"},
-					"priority":          map[string]any{"type": "integer", "description": "Higher starts first among eligible entries"},
-					"requiredResources": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional resource keys; derived from the route when omitted"},
-					"log_path":          map[string]any{"type": "string", "description": "Optional absolute Hartebeest log path"},
-					"operation":         map[string]any{"type": "string", "description": "Optional idempotency suffix"},
-					"provider_id":       map[string]any{"type": "string", "enum": []string{"blesbok", "modelrouter"}, "description": "Optional provider selection passed to Hartebeest"},
-					"report":            map[string]any{"type": "string", "description": "Optional absolute model-validation report path"},
-					"max_duration":      map[string]any{"type": "string", "description": "Optional total session cap, for example 2h"},
-					"dependsOn":         map[string]any{"type": "string", "description": "Optional canonical issue, route, run or ticket:<n> this entry waits for; the entry is admitted as a dependency suspension"},
-					"wakeWhen":          map[string]any{"type": "string", "enum": dependencyWakeValues(), "description": "Terminal condition the dependency must reach; terminal (any outcome) or one terminal outcome"},
-					"decision_file":     map[string]any{"type": "string", "description": "Optional absolute authorised decision record; resumes the suspended run through hartebeest resume --decision-file"},
-					"newAttempt":        map[string]any{"type": "boolean", "description": "Explicitly start a new attempt for an issue that already has an unfinished ticket or whose leaf records a terminal status; the previous ticket is superseded"},
-					"reopen":            map[string]any{"type": "boolean", "description": "Explicitly re-open an issue whose leaf records a terminal status"},
+					"run":                 map[string]any{"type": "string", "description": "Absolute Hartebeest run directory"},
+					"issue":               map[string]any{"type": "string", "description": "Optional canonical issue reference"},
+					"priority":            map[string]any{"type": "integer", "description": "Higher starts first among eligible entries"},
+					"requiredResources":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional resource keys; derived from the route when omitted"},
+					"log_path":            map[string]any{"type": "string", "description": "Optional absolute Hartebeest log path"},
+					"operation":           map[string]any{"type": "string", "description": "Optional idempotency suffix"},
+					"provider_id":         map[string]any{"type": "string", "enum": []string{"blesbok", "modelrouter"}, "description": "Optional provider selection passed to Hartebeest"},
+					"report":              map[string]any{"type": "string", "description": "Optional absolute model-validation report path"},
+					"max_duration":        map[string]any{"type": "string", "description": "Optional total session cap, for example 2h"},
+					"dependsOn":           map[string]any{"type": "string", "description": "Optional canonical issue, route, run or ticket:<n> this entry waits for; the entry is admitted as a dependency suspension"},
+					"wakeWhen":            map[string]any{"type": "string", "enum": dependencyWakeValues(), "description": "Terminal condition the dependency must reach; terminal (any outcome) or one terminal outcome"},
+					"dependency_producer": map[string]any{"type": "object", "description": "Optional authoring template (same fields as enqueue_issue authoring inputs) used to auto-enqueue a missing producer ticket for a canonical-issue dependency"},
+					"decision_file":       map[string]any{"type": "string", "description": "Optional absolute authorised decision record; resumes the suspended run through hartebeest resume --decision-file"},
+					"newAttempt":          map[string]any{"type": "boolean", "description": "Explicitly start a new attempt for an issue that already has an unfinished ticket or whose leaf records a terminal status; the previous ticket is superseded"},
+					"reopen":              map[string]any{"type": "boolean", "description": "Explicitly re-open an issue whose leaf records a terminal status"},
 				},
 				"additionalProperties": false,
 			},
@@ -815,20 +852,21 @@ func mcpTools() []mcpTool {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"route":             map[string]any{"type": "string", "description": "Absolute accepted route file"},
-					"issue":             map[string]any{"type": "string", "description": "Optional canonical issue reference"},
-					"priority":          map[string]any{"type": "integer", "description": "Higher starts first among eligible entries"},
-					"requiredResources": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional resource keys; derived from the route when omitted"},
-					"log_path":          map[string]any{"type": "string", "description": "Optional absolute Hartebeest log path"},
-					"operation":         map[string]any{"type": "string", "description": "Optional idempotency suffix"},
-					"provider_id":       map[string]any{"type": "string", "enum": []string{"blesbok", "modelrouter"}, "description": "Optional provider selection passed to Hartebeest"},
-					"report":            map[string]any{"type": "string", "description": "Optional absolute model-validation report path"},
-					"max_duration":      map[string]any{"type": "string", "description": "Optional total session cap, for example 2h"},
-					"dependsOn":         map[string]any{"type": "string", "description": "Optional canonical issue, route, run or ticket:<n> this entry waits for; the entry is admitted as a dependency suspension"},
-					"wakeWhen":          map[string]any{"type": "string", "enum": dependencyWakeValues(), "description": "Terminal condition the dependency must reach; terminal (any outcome) or one terminal outcome"},
-					"decision_file":     map[string]any{"type": "string", "description": "Optional absolute authorised decision record; resumes the suspended route through hartebeest run --route --decision-file"},
-					"newAttempt":        map[string]any{"type": "boolean", "description": "Explicitly start a new attempt for an issue that already has an unfinished ticket or whose leaf records a terminal status; the previous ticket is superseded"},
-					"reopen":            map[string]any{"type": "boolean", "description": "Explicitly re-open an issue whose leaf records a terminal status"},
+					"route":               map[string]any{"type": "string", "description": "Absolute accepted route file"},
+					"issue":               map[string]any{"type": "string", "description": "Optional canonical issue reference"},
+					"priority":            map[string]any{"type": "integer", "description": "Higher starts first among eligible entries"},
+					"requiredResources":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional resource keys; derived from the route when omitted"},
+					"log_path":            map[string]any{"type": "string", "description": "Optional absolute Hartebeest log path"},
+					"operation":           map[string]any{"type": "string", "description": "Optional idempotency suffix"},
+					"provider_id":         map[string]any{"type": "string", "enum": []string{"blesbok", "modelrouter"}, "description": "Optional provider selection passed to Hartebeest"},
+					"report":              map[string]any{"type": "string", "description": "Optional absolute model-validation report path"},
+					"max_duration":        map[string]any{"type": "string", "description": "Optional total session cap, for example 2h"},
+					"dependsOn":           map[string]any{"type": "string", "description": "Optional canonical issue, route, run or ticket:<n> this entry waits for; the entry is admitted as a dependency suspension"},
+					"wakeWhen":            map[string]any{"type": "string", "enum": dependencyWakeValues(), "description": "Terminal condition the dependency must reach; terminal (any outcome) or one terminal outcome"},
+					"dependency_producer": map[string]any{"type": "object", "description": "Optional authoring template (same fields as enqueue_issue authoring inputs) used to auto-enqueue a missing producer ticket for a canonical-issue dependency"},
+					"decision_file":       map[string]any{"type": "string", "description": "Optional absolute authorised decision record; resumes the suspended route through hartebeest run --route --decision-file"},
+					"newAttempt":          map[string]any{"type": "boolean", "description": "Explicitly start a new attempt for an issue that already has an unfinished ticket or whose leaf records a terminal status; the previous ticket is superseded"},
+					"reopen":              map[string]any{"type": "boolean", "description": "Explicitly re-open an issue whose leaf records a terminal status"},
 				},
 				"additionalProperties": false,
 			},
@@ -839,26 +877,27 @@ func mcpTools() []mcpTool {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"issue":            map[string]any{"type": "string", "description": "Canonical owner/repository#number"},
-					"title":            map[string]any{"type": "string", "description": "Optional issue title recorded on the authoring ticket"},
-					"description":      map[string]any{"type": "string", "description": "Optional issue description recorded on the authoring ticket"},
-					"prompt_file":      map[string]any{"type": "string", "description": "Absolute path to the operator prompt; read at launch and hashed into the ticket key"},
-					"cwd":              map[string]any{"type": "string", "description": "Absolute working directory the route planner runs against"},
-					"config":           map[string]any{"type": "string", "description": "Hartebeest configuration path, absolute or relative to cwd"},
-					"machine":          map[string]any{"type": "string", "description": "State-machine path, absolute or relative to cwd"},
-					"state_root":       map[string]any{"type": "string", "description": "Absolute durable state root outside the checkout"},
-					"context_file":     map[string]any{"type": "string", "description": "Optional absolute request-context file"},
-					"surface_manifest": map[string]any{"type": "string", "description": "Optional absolute surface manifest"},
-					"provider_id":      map[string]any{"type": "string", "enum": []string{"blesbok", "modelrouter"}, "description": "Optional provider selection passed to Hartebeest"},
-					"report":           map[string]any{"type": "string", "description": "Optional absolute model-validation report path"},
-					"max_duration":     map[string]any{"type": "string", "description": "Optional total session cap, for example 2h"},
-					"priority":         map[string]any{"type": "integer", "description": "Higher starts first among eligible entries"},
-					"log_path":         map[string]any{"type": "string", "description": "Optional absolute plan log path; defaults under the storage root"},
-					"operation":        map[string]any{"type": "string", "description": "Optional idempotency suffix; defaults to the prompt digest"},
-					"dependsOn":        map[string]any{"type": "string", "description": "Optional issue, route, run or ticket:<n> to wait for"},
-					"wakeWhen":         map[string]any{"type": "string", "enum": dependencyWakeValues(), "description": "Terminal condition the dependency must reach"},
-					"newAttempt":       map[string]any{"type": "boolean", "description": "Explicitly supersede the issue's unfinished ticket"},
-					"reopen":           map[string]any{"type": "boolean", "description": "Explicitly re-open an issue whose leaf records a terminal status"},
+					"issue":               map[string]any{"type": "string", "description": "Canonical owner/repository#number"},
+					"title":               map[string]any{"type": "string", "description": "Optional issue title recorded on the authoring ticket"},
+					"description":         map[string]any{"type": "string", "description": "Optional issue description recorded on the authoring ticket"},
+					"prompt_file":         map[string]any{"type": "string", "description": "Absolute path to the operator prompt; read at launch and hashed into the ticket key"},
+					"cwd":                 map[string]any{"type": "string", "description": "Absolute working directory the route planner runs against"},
+					"config":              map[string]any{"type": "string", "description": "Hartebeest configuration path, absolute or relative to cwd"},
+					"machine":             map[string]any{"type": "string", "description": "State-machine path, absolute or relative to cwd"},
+					"state_root":          map[string]any{"type": "string", "description": "Absolute durable state root outside the checkout"},
+					"context_file":        map[string]any{"type": "string", "description": "Optional absolute request-context file"},
+					"surface_manifest":    map[string]any{"type": "string", "description": "Optional absolute surface manifest"},
+					"provider_id":         map[string]any{"type": "string", "enum": []string{"blesbok", "modelrouter"}, "description": "Optional provider selection passed to Hartebeest"},
+					"report":              map[string]any{"type": "string", "description": "Optional absolute model-validation report path"},
+					"max_duration":        map[string]any{"type": "string", "description": "Optional total session cap, for example 2h"},
+					"priority":            map[string]any{"type": "integer", "description": "Higher starts first among eligible entries"},
+					"log_path":            map[string]any{"type": "string", "description": "Optional absolute plan log path; defaults under the storage root"},
+					"operation":           map[string]any{"type": "string", "description": "Optional idempotency suffix; defaults to the prompt digest"},
+					"dependsOn":           map[string]any{"type": "string", "description": "Optional issue, route, run or ticket:<n> to wait for"},
+					"wakeWhen":            map[string]any{"type": "string", "enum": dependencyWakeValues(), "description": "Terminal condition the dependency must reach"},
+					"dependency_producer": map[string]any{"type": "object", "description": "Optional authoring template (same fields as enqueue_issue authoring inputs) used to auto-enqueue a missing producer ticket for a canonical-issue dependency"},
+					"newAttempt":          map[string]any{"type": "boolean", "description": "Explicitly supersede the issue's unfinished ticket"},
+					"reopen":              map[string]any{"type": "boolean", "description": "Explicitly re-open an issue whose leaf records a terminal status"},
 				},
 				"required":             []string{"issue", "prompt_file", "cwd", "config", "machine", "state_root"},
 				"additionalProperties": false,

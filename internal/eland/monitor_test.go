@@ -244,6 +244,127 @@ func TestWorkingInstanceIsNotWoken(t *testing.T) {
 	}
 }
 
+func TestWorkingHeartbeatWithStaleProgressIsClassifiedStalledAndWoken(t *testing.T) {
+	root, live := newRoot(t)
+	leaf := makeLeaf(t, root, "project", "01", "project-00000001")
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	writeRow(t, filepath.Join(leaf, "@session"), sessionRow(leaf, "project-00000001", "instance-1", "planning-3", "owner/project#1", "/state/ready.json", now))
+	writeRow(t, filepath.Join(leaf, "@liveness"), livenessRow("instance-1", "working", 21*time.Minute, now))
+	writeRow(t, filepath.Join(leaf, "@supervision"), supervisionRow("instance-1", true, now))
+	link(t, live, "project-00000001", leaf)
+
+	steer := &fakeSteer{}
+	registry := &fakeRegistry{}
+	monitor := newMonitor(t, root, &now, steer, registry, time.Hour)
+	if err := monitor.Scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(steer.calls) != 1 || len(registry.rows) != 1 {
+		t.Fatalf("stale progress was not acted on: calls=%d rows=%+v", len(steer.calls), registry.rows)
+	}
+	row := registry.rows[0]
+	if row.Action != "wake-issued" || row.Verdict != string(Stalled) || row.IdleMs != (21*time.Minute).Milliseconds() {
+		t.Fatalf("row = %+v", row)
+	}
+	if !strings.Contains(row.Message, "issued wake") || !strings.Contains(row.Message, "21m") {
+		t.Fatalf("message = %q", row.Message)
+	}
+	snapshot := monitor.Snapshot()
+	if len(snapshot.Instances) != 1 || snapshot.Instances[0].Verdict != string(Stalled) {
+		t.Fatalf("snapshot = %+v", snapshot.Instances)
+	}
+}
+
+func TestFreshProgressKeepsWorkingHeartbeatHealthy(t *testing.T) {
+	root, live := newRoot(t)
+	leaf := makeLeaf(t, root, "project", "01", "project-00000001")
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	writeRow(t, filepath.Join(leaf, "@session"), sessionRow(leaf, "project-00000001", "instance-1", "planning-3", "owner/project#1", "/state/ready.json", now))
+	writeRow(t, filepath.Join(leaf, "@liveness"), livenessRow("instance-1", "working", time.Minute, now))
+	writeRow(t, filepath.Join(leaf, "@supervision"), supervisionRow("instance-1", true, now))
+	link(t, live, "project-00000001", leaf)
+
+	steer := &fakeSteer{}
+	registry := &fakeRegistry{}
+	monitor := newMonitor(t, root, &now, steer, registry, time.Hour)
+	if err := monitor.Scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(steer.calls) != 0 || len(registry.rows) != 0 {
+		t.Fatalf("fresh progress was acted on: calls=%d rows=%+v", len(steer.calls), registry.rows)
+	}
+	snapshot := monitor.Snapshot()
+	if len(snapshot.Instances) != 1 || snapshot.Instances[0].Verdict != string(Healthy) {
+		t.Fatalf("snapshot = %+v", snapshot.Instances)
+	}
+}
+
+func TestPausedOrDeadPrecedenceSurvivesStaleProgress(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		verdict  string
+		alive    bool
+		want     Verdict
+		wantRows int
+	}{
+		{"paused", "paused", true, Paused, 0},
+		{"supervisor dead", "working", false, Dead, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, live := newRoot(t)
+			leaf := makeLeaf(t, root, "project", "01", "project-00000001")
+			now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+			writeRow(t, filepath.Join(leaf, "@session"), sessionRow(leaf, "project-00000001", "instance-1", "planning-3", "owner/project#1", "/state/ready.json", now))
+			writeRow(t, filepath.Join(leaf, "@liveness"), livenessRow("instance-1", tc.verdict, 21*time.Minute, now))
+			writeRow(t, filepath.Join(leaf, "@supervision"), supervisionRow("instance-1", tc.alive, now))
+			link(t, live, "project-00000001", leaf)
+
+			steer := &fakeSteer{}
+			registry := &fakeRegistry{}
+			monitor := newMonitor(t, root, &now, steer, registry, time.Hour)
+			if err := monitor.Scan(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if len(steer.calls) != 0 || len(registry.rows) != tc.wantRows {
+				t.Fatalf("calls=%d rows=%+v, want rows=%d", len(steer.calls), registry.rows, tc.wantRows)
+			}
+			if snapshot := monitor.Snapshot(); len(snapshot.Instances) != 1 || snapshot.Instances[0].Verdict != string(tc.want) {
+				t.Fatalf("snapshot = %+v, want %s", snapshot.Instances, tc.want)
+			}
+		})
+	}
+}
+
+func TestProgressStaleAfterIsConfigurableAndFallsBackToIdleMs(t *testing.T) {
+	root, live := newRoot(t)
+	leaf := makeLeaf(t, root, "project", "01", "project-00000001")
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	writeRow(t, filepath.Join(leaf, "@session"), sessionRow(leaf, "project-00000001", "instance-1", "planning-3", "owner/project#1", "/state/ready.json", now))
+	row := livenessRow("instance-1", "working", 6*time.Minute, now)
+	delete(row, "lastProgressAt")
+	writeRow(t, filepath.Join(leaf, "@liveness"), row)
+	writeRow(t, filepath.Join(leaf, "@supervision"), supervisionRow("instance-1", true, now))
+	link(t, live, "project-00000001", leaf)
+
+	steer := &fakeSteer{}
+	registry := &fakeRegistry{}
+	monitor, err := New(Config{
+		Root: root, StorageRoot: "", Interval: time.Second,
+		StaleAfter: time.Hour, ProgressStaleAfter: 5 * time.Minute,
+		Cooldown: 10 * time.Minute, Steer: steer, Registry: registry,
+		Clock: func() time.Time { return now }, Host: "eland-host", Run: "eland/run",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := monitor.Scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(steer.calls) != 1 || len(registry.rows) != 1 || registry.rows[0].Verdict != string(Stalled) {
+		t.Fatalf("configured threshold/fallback did not classify stalled: calls=%d rows=%+v", len(steer.calls), registry.rows)
+	}
+}
+
 func TestDeadInstanceIsLoggedNotWoken(t *testing.T) {
 	root, live := newRoot(t)
 	leaf := makeLeaf(t, root, "project", "01", "project-00000001")

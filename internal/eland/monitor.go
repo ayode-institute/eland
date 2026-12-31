@@ -18,22 +18,27 @@ import (
 	"time"
 )
 
+// DefaultProgressStaleAfter is the default age of the last model/tool progress
+// after which a fresh working liveness heartbeat is classified stalled.
+const DefaultProgressStaleAfter = 20 * time.Minute
+
 // Config is the complete Eland configuration. There is deliberately no run-tree
 // or ready-file discovery: the Sassaby root and the optional storage root are the
 // only inputs.
 type Config struct {
-	Root        string
-	StorageRoot string
-	Interval    time.Duration
-	StaleAfter  time.Duration
-	Cooldown    time.Duration
-	Steer       Steerer
-	Registry    Registry
-	Clock       func() time.Time
-	Host        string
-	Run         string
-	WakeText    func(step string, idle time.Duration) string
-	Logger      *log.Logger
+	Root               string
+	StorageRoot        string
+	Interval           time.Duration
+	StaleAfter         time.Duration
+	ProgressStaleAfter time.Duration
+	Cooldown           time.Duration
+	Steer              Steerer
+	Registry           Registry
+	Clock              func() time.Time
+	Host               string
+	Run                string
+	WakeText           func(step string, idle time.Duration) string
+	Logger             *log.Logger
 	// OnTick runs after each scan, for host work that must be re-asserted rather
 	// than started once: the queue worker must be brought back if it dies, and a
 	// startup-only ensure would leave a host that looks healthy with nothing
@@ -159,6 +164,12 @@ func New(cfg Config) (*Monitor, error) {
 	if cfg.StaleAfter <= 0 {
 		return nil, fmt.Errorf("stale-after must be greater than zero")
 	}
+	if cfg.ProgressStaleAfter == 0 {
+		cfg.ProgressStaleAfter = DefaultProgressStaleAfter
+	}
+	if cfg.ProgressStaleAfter < 0 {
+		return nil, fmt.Errorf("progress-stale-after cannot be negative")
+	}
 	if cfg.Cooldown < 0 {
 		return nil, fmt.Errorf("wake-cooldown cannot be negative")
 	}
@@ -249,7 +260,7 @@ func (m *Monitor) Scan(ctx context.Context) error {
 		live, liveOrigin := readLivenessSnapshot(link.Leaf, stateDir, session.Instance)
 		supervision, supervisionOrigin := readSupervisionSnapshot(link.Leaf, stateDir, session.Instance)
 		control, _ := readLatestControl(link.Leaf, session.Instance)
-		verdict, reason := assess(now, live, supervision, m.cfg.StaleAfter)
+		verdict, reason := assess(now, live, supervision, m.cfg.StaleAfter, m.cfg.ProgressStaleAfter)
 		source := combineStateSource(liveOrigin, supervisionOrigin)
 		m.handle(ctx, key, link.Leaf, stateDir, source, session, live, supervision, control, verdict, reason)
 	}
@@ -342,7 +353,11 @@ func (m *Monitor) handle(ctx context.Context, key, leaf, stateDir, stateSource s
 	lastProgress := ""
 	pid := session.PID
 	if live != nil {
-		idle = time.Duration(live.IdleMs) * time.Millisecond
+		if measured, ok := progressIdle(now, live); ok {
+			idle = measured
+		} else {
+			idle = time.Duration(live.IdleMs) * time.Millisecond
+		}
 		lastProgress = live.LastProgressAt
 		if live.PID > 0 {
 			pid = live.PID
@@ -651,7 +666,7 @@ func instantOrEmpty(at time.Time) string {
 // assess is the one health rule. The liveness verdict is authoritative for
 // working/stalled; a fresh supervision row can only add the independent death
 // answer. Missing or stale records are unobservable, never dead.
-func assess(now time.Time, live *LivenessRow, supervision *SupervisionRow, staleAfter time.Duration) (Verdict, string) {
+func assess(now time.Time, live *LivenessRow, supervision *SupervisionRow, staleAfter, progressStaleAfter time.Duration) (Verdict, string) {
 	if supervision != nil && fresh(now, supervision.TS, staleAfter) && !supervision.Alive {
 		return Dead, "the supervisor reports the process is not alive"
 	}
@@ -663,6 +678,16 @@ func assess(now time.Time, live *LivenessRow, supervision *SupervisionRow, stale
 	}
 	switch live.Verdict {
 	case "working":
+		// A fresh liveness row is only the process heartbeat. The writer updates
+		// lastProgressAt on model and tool activity; a claimed working verdict
+		// whose progress timestamp is older than the configured threshold is
+		// stalled even while heartbeats continue.
+		if progressStaleAfter > 0 {
+			if idle, ok := progressIdle(now, live); ok && idle > progressStaleAfter {
+				return Stalled, fmt.Sprintf("no agent progress for %s (lastProgressAt %s exceeds progress-stale-after %s); liveness heartbeat is fresh",
+					idle.Round(time.Second), live.LastProgressAt, progressStaleAfter)
+			}
+		}
 		return Healthy, ""
 	case "paused":
 		return Paused, ""
@@ -673,6 +698,26 @@ func assess(now time.Time, live *LivenessRow, supervision *SupervisionRow, stale
 	default:
 		return Unobservable, fmt.Sprintf("unknown liveness verdict %q", live.Verdict)
 	}
+}
+
+// progressIdle measures the time since the last model/tool progress recorded on
+// a liveness row. LastProgressAt is authoritative; IdleMs is the writer's
+// measured duration and is the fallback for a row without a usable timestamp.
+func progressIdle(now time.Time, live *LivenessRow) (time.Duration, bool) {
+	if live == nil {
+		return 0, false
+	}
+	if at, ok := parseInstant(live.LastProgressAt); ok {
+		age := now.Sub(at)
+		if age < 0 {
+			age = 0
+		}
+		return age, true
+	}
+	if live.IdleMs > 0 {
+		return time.Duration(live.IdleMs) * time.Millisecond, true
+	}
+	return 0, false
 }
 
 func defaultWakeText(step string, idle time.Duration) string {
