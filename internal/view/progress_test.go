@@ -70,3 +70,26 @@ func TestRouteProgressMarksVisitedAndRegressionCurrent(t *testing.T) {
 		t.Fatalf("stopped current status = %q", stopped[2])
 	}
 }
+
+func TestRouteProgressCountsExecutionsForEachStep(t *testing.T) {
+	history := []records.RouteState{
+		{Common: records.Common{Run: "run-1"}, From: "triaging", To: "planning"},
+		{Common: records.Common{Run: "run-1"}, From: "planning", To: "implementing"},
+		{Common: records.Common{Run: "run-1"}, From: "implementing", To: "building"},
+		{Common: records.Common{Run: "run-1"}, From: "building", To: "implementing"},
+		{Common: records.Common{Run: "other"}, From: "merging", To: "closed"},
+	}
+	_, counts := routeProgressMetrics(progressTestRoute(), history, "run-1", "implementing", true)
+	want := []int{1, 1, 2, 1, 0, 0, 0}
+	if !reflect.DeepEqual(counts, want) {
+		t.Fatalf("execution counts = %v, want %v", counts, want)
+	}
+	_, stoppedCounts := routeProgressMetrics(progressTestRoute(), history, "run-1", "implementing", false)
+	wantStopped := []int{1, 1, 1, 1, 0, 0, 0}
+	if !reflect.DeepEqual(stoppedCounts, wantStopped) {
+		t.Fatalf("stopped execution counts = %v, want %v", stoppedCounts, wantStopped)
+	}
+	if statuses, executions := routeProgressMetrics(acceptedRoute{}, history, "run-1", "", true); statuses != nil || executions != nil {
+		t.Fatalf("empty route metrics = %q, %v, want nil", statuses, executions)
+	}
+}
