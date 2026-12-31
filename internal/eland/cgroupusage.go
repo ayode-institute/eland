@@ -24,15 +24,25 @@ type cgroupCPUSample struct {
 	usageUsec uint64
 }
 
+type cgroupHighWater struct {
+	memoryPeak uint64
+	swapPeak   uint64
+	tasksPeak  int
+	cpuPeak    float64
+	cpuPeakSet bool
+}
+
 // cgroupUsageSampler reads live usage from the cgroup v2 hierarchy under the
 // configured host slice. CPU rates are derived from changes between successive
-// samples; the first sample has no rate yet.
+// samples; the first sample has no rate yet. High-water marks combine kernel
+// peak files where they represent the sampled group and remembered samples.
 type cgroupUsageSampler struct {
 	root       string
 	selfCgroup func() (string, error)
 	now        func() time.Time
 	mu         sync.Mutex
 	lastCPU    map[string]cgroupCPUSample
+	highWater  map[string]cgroupHighWater
 }
 
 func newCgroupUsageSampler(root string) *cgroupUsageSampler {
@@ -44,6 +54,7 @@ func newCgroupUsageSampler(root string) *cgroupUsageSampler {
 		selfCgroup: readSelfCgroupPath,
 		now:        time.Now,
 		lastCPU:    map[string]cgroupCPUSample{},
+		highWater:  map[string]cgroupHighWater{},
 	}
 	return sampler
 }
@@ -237,7 +248,34 @@ func readCgroupUsageSnapshot(dir string) (serverLimitsCgroupUsageView, error) {
 	if usage.CPUUsageUsec, err = readCgroupCPUUsageUsec(dir); err != nil {
 		return usage, err
 	}
+	usage.MemoryPeakBytes = readOptionalCgroupPeakUint(dir, "memory.peak", usage.MemoryCurrentBytes)
+	usage.MemorySwapPeakBytes = readOptionalCgroupPeakUint(dir, "memory.swap.peak", usage.MemorySwapCurrentBytes)
+	usage.TasksPeak = readOptionalCgroupPeakInt(dir, "pids.peak", usage.TasksCurrent)
 	return usage, nil
+}
+
+func readOptionalCgroupPeakUint(dir, name string, fallback uint64) uint64 {
+	raw, err := readCgroupValue(dir, name)
+	if err != nil {
+		return fallback
+	}
+	value, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil || value < fallback {
+		return fallback
+	}
+	return value
+}
+
+func readOptionalCgroupPeakInt(dir, name string, fallback int) int {
+	raw, err := readCgroupValue(dir, name)
+	if err != nil {
+		return fallback
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value < fallback {
+		return fallback
+	}
+	return value
 }
 
 func usageLimitFieldCount(limits CgroupLimits) int {
@@ -301,7 +339,7 @@ func (s *cgroupUsageSampler) sample(limits *ServerLimits) serverLimitsUsageView 
 		return usage
 	}
 	hostUsage.CgroupCount = 1
-	s.applyCPURate("host", &hostUsage, now)
+	s.applySample("host", &hostUsage, hostUsage, true, now)
 	usage.Host = hostUsage
 
 	profileNames := make([]string, 0, len(limits.WorkloadCGroups))
@@ -310,6 +348,7 @@ func (s *cgroupUsageSampler) sample(limits *ServerLimits) serverLimitsUsageView 
 	}
 	sort.Strings(profileNames)
 	accumulated := make(map[string]serverLimitsCgroupUsageView, len(profileNames))
+	singleScope := make(map[string]serverLimitsCgroupUsageView, len(profileNames))
 	for _, name := range profileNames {
 		accumulated[name] = serverLimitsCgroupUsageView{}
 	}
@@ -344,15 +383,22 @@ func (s *cgroupUsageSampler) sample(limits *ServerLimits) serverLimitsUsageView 
 				continue
 			}
 			total := accumulated[matched]
+			if total.CgroupCount == 0 {
+				singleScope[matched] = snapshot
+			}
 			addCgroupUsage(&total, snapshot)
 			accumulated[matched] = total
 		}
 	}
 	for _, name := range profileNames {
 		total := accumulated[name]
-		if total.CgroupCount > 0 {
-			s.applyCPURate("profile:"+name, &total, now)
+		kernelPeaks := serverLimitsCgroupUsageView{}
+		useKernelPeaks := false
+		if total.CgroupCount == 1 {
+			kernelPeaks = singleScope[name]
+			useKernelPeaks = true
 		}
+		s.applySample("profile:"+name, &total, kernelPeaks, useKernelPeaks, now)
 		usage.WorkloadCGroups = append(usage.WorkloadCGroups, serverLimitsWorkloadCGroupUsageView{
 			Name: name, serverLimitsCgroupUsageView: total,
 		})
@@ -361,14 +407,47 @@ func (s *cgroupUsageSampler) sample(limits *ServerLimits) serverLimitsUsageView 
 	return usage
 }
 
-func (s *cgroupUsageSampler) applyCPURate(key string, usage *serverLimitsCgroupUsageView, now time.Time) {
+func (s *cgroupUsageSampler) applySample(key string, usage *serverLimitsCgroupUsageView, kernelPeaks serverLimitsCgroupUsageView, useKernelPeaks bool, now time.Time) {
+	state := s.highWater[key]
 	previous, ok := s.lastCPU[key]
 	if ok {
 		elapsed := now.Sub(previous.at).Seconds()
 		if elapsed > 0 && usage.CPUUsageUsec >= previous.usageUsec {
 			percent := float64(usage.CPUUsageUsec-previous.usageUsec) / (elapsed * 1e6) * 100
 			usage.CPUUsagePercent = &percent
+			if !state.cpuPeakSet || percent > state.cpuPeak {
+				state.cpuPeak, state.cpuPeakSet = percent, true
+			}
 		}
 	}
 	s.lastCPU[key] = cgroupCPUSample{at: now, usageUsec: usage.CPUUsageUsec}
+
+	if usage.MemoryCurrentBytes > state.memoryPeak {
+		state.memoryPeak = usage.MemoryCurrentBytes
+	}
+	if usage.MemorySwapCurrentBytes > state.swapPeak {
+		state.swapPeak = usage.MemorySwapCurrentBytes
+	}
+	if usage.TasksCurrent > state.tasksPeak {
+		state.tasksPeak = usage.TasksCurrent
+	}
+	if useKernelPeaks {
+		if kernelPeaks.MemoryPeakBytes > state.memoryPeak {
+			state.memoryPeak = kernelPeaks.MemoryPeakBytes
+		}
+		if kernelPeaks.MemorySwapPeakBytes > state.swapPeak {
+			state.swapPeak = kernelPeaks.MemorySwapPeakBytes
+		}
+		if kernelPeaks.TasksPeak > state.tasksPeak {
+			state.tasksPeak = kernelPeaks.TasksPeak
+		}
+	}
+	usage.MemoryPeakBytes = state.memoryPeak
+	usage.MemorySwapPeakBytes = state.swapPeak
+	usage.TasksPeak = state.tasksPeak
+	if state.cpuPeakSet {
+		value := state.cpuPeak
+		usage.CPUUsagePercentPeak = &value
+	}
+	s.highWater[key] = state
 }

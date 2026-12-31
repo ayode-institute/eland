@@ -74,7 +74,10 @@ func TestCgroupUsageSamplerReadsSliceAndProfilesWithCPURate(t *testing.T) {
 	limits := mustParseServerLimits(t, exampleServerLimits)
 	root := t.TempDir()
 	sliceDir := filepath.Join(root, filepath.FromSlash(testSliceRelative))
-	hostFiles := testCgroupUsageFiles("1000", "200", 5, "1000000")
+	hostFiles := mergeTestFiles(
+		testCgroupUsageFiles("1000", "200", 5, "1000000"),
+		map[string]string{"memory.peak": "1500", "memory.swap.peak": "300", "pids.peak": "7"},
+	)
 	writeTestCgroup(t, sliceDir, hostFiles)
 
 	defaultDir := filepath.Join(sliceDir, "eland-hartebeest-run-default.scope")
@@ -106,7 +109,9 @@ func TestCgroupUsageSamplerReadsSliceAndProfilesWithCPURate(t *testing.T) {
 	}
 	if first.Host.MemoryCurrentBytes != 1000 || first.Host.MemorySwapCurrentBytes != 200 ||
 		first.Host.TasksCurrent != 5 || first.Host.CPUUsageUsec != 1000000 ||
-		first.Host.CgroupCount != 1 || first.Host.CPUUsagePercent != nil {
+		first.Host.MemoryPeakBytes != 1500 || first.Host.MemorySwapPeakBytes != 300 ||
+		first.Host.TasksPeak != 7 || first.Host.CgroupCount != 1 ||
+		first.Host.CPUUsagePercent != nil || first.Host.CPUUsagePercentPeak != nil {
 		t.Fatalf("host usage = %+v", first.Host)
 	}
 	if len(first.WorkloadCGroups) != 2 ||
@@ -115,12 +120,18 @@ func TestCgroupUsageSamplerReadsSliceAndProfilesWithCPURate(t *testing.T) {
 		first.WorkloadCGroups[0].MemorySwapCurrentBytes != 60 ||
 		first.WorkloadCGroups[0].TasksCurrent != 8 ||
 		first.WorkloadCGroups[0].CPUUsageUsec != 2000000 ||
+		first.WorkloadCGroups[0].MemoryPeakBytes != 400 ||
+		first.WorkloadCGroups[0].MemorySwapPeakBytes != 60 ||
+		first.WorkloadCGroups[0].TasksPeak != 8 ||
 		first.WorkloadCGroups[0].CgroupCount != 1 ||
 		first.WorkloadCGroups[1].Name != "default" ||
 		first.WorkloadCGroups[1].MemoryCurrentBytes != 300 ||
 		first.WorkloadCGroups[1].MemorySwapCurrentBytes != 50 ||
 		first.WorkloadCGroups[1].TasksCurrent != 7 ||
 		first.WorkloadCGroups[1].CPUUsageUsec != 5000000 ||
+		first.WorkloadCGroups[1].MemoryPeakBytes != 300 ||
+		first.WorkloadCGroups[1].MemorySwapPeakBytes != 50 ||
+		first.WorkloadCGroups[1].TasksPeak != 7 ||
 		first.WorkloadCGroups[1].CgroupCount != 1 {
 		t.Fatalf("workload usage = %+v", first.WorkloadCGroups)
 	}
@@ -134,16 +145,26 @@ func TestCgroupUsageSamplerReadsSliceAndProfilesWithCPURate(t *testing.T) {
 	if second.Host.CPUUsagePercent == nil || math.Abs(*second.Host.CPUUsagePercent-20) > 0.001 {
 		t.Fatalf("host CPU percent = %v, want 20", second.Host.CPUUsagePercent)
 	}
-	if second.Host.MemoryCurrentBytes != 1100 || second.Host.TasksCurrent != 6 {
+	if second.Host.MemoryCurrentBytes != 1100 || second.Host.TasksCurrent != 6 ||
+		second.Host.MemoryPeakBytes != 1500 || second.Host.MemorySwapPeakBytes != 300 ||
+		second.Host.TasksPeak != 7 || second.Host.CPUUsagePercentPeak == nil ||
+		math.Abs(*second.Host.CPUUsagePercentPeak-20) > 0.001 {
 		t.Fatalf("host second sample = %+v", second.Host)
 	}
-	if second.WorkloadCGroups[0].CPUUsagePercent == nil || math.Abs(*second.WorkloadCGroups[0].CPUUsagePercent) > 0.001 {
-		t.Fatalf("builder CPU percent = %v, want 0", second.WorkloadCGroups[0].CPUUsagePercent)
+	if second.WorkloadCGroups[0].CPUUsagePercent == nil || math.Abs(*second.WorkloadCGroups[0].CPUUsagePercent) > 0.001 ||
+		second.WorkloadCGroups[0].CPUUsagePercentPeak == nil ||
+		math.Abs(*second.WorkloadCGroups[0].CPUUsagePercentPeak) > 0.001 ||
+		second.WorkloadCGroups[0].MemoryPeakBytes != 450 || second.WorkloadCGroups[0].TasksPeak != 9 {
+		t.Fatalf("builder second sample = %+v", second.WorkloadCGroups[0])
 	}
-	if second.WorkloadCGroups[1].CPUUsagePercent == nil || math.Abs(*second.WorkloadCGroups[1].CPUUsagePercent-50) > 0.001 {
-		t.Fatalf("default CPU percent = %v, want 50", second.WorkloadCGroups[1].CPUUsagePercent)
+	if second.WorkloadCGroups[1].CPUUsagePercent == nil || math.Abs(*second.WorkloadCGroups[1].CPUUsagePercent-50) > 0.001 ||
+		second.WorkloadCGroups[1].CPUUsagePercentPeak == nil ||
+		math.Abs(*second.WorkloadCGroups[1].CPUUsagePercentPeak-50) > 0.001 {
+		t.Fatalf("default CPU percent = %v / peak %v, want 50", second.WorkloadCGroups[1].CPUUsagePercent, second.WorkloadCGroups[1].CPUUsagePercentPeak)
 	}
-	if second.WorkloadCGroups[1].MemoryCurrentBytes != 350 || second.WorkloadCGroups[1].CgroupCount != 1 {
+	if second.WorkloadCGroups[1].MemoryCurrentBytes != 350 || second.WorkloadCGroups[1].CgroupCount != 1 ||
+		second.WorkloadCGroups[1].MemoryPeakBytes != 350 || second.WorkloadCGroups[1].MemorySwapPeakBytes != 55 ||
+		second.WorkloadCGroups[1].TasksPeak != 10 {
 		t.Fatalf("default second sample = %+v", second.WorkloadCGroups[1])
 	}
 }
