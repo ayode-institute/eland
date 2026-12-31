@@ -1677,6 +1677,71 @@ func (q *LaunchQueue) MarkLeasePending(ticket uint64, pid int, state, stateKind 
 	q.markSuspendedLocked(&entry, pid, state, stateKind, suspension, "lease-wait")
 }
 
+// AttachDependency parks an existing unfinished ticket on a dependency wait.
+// The ticket keeps its identity, state and stateKind; a live Hartebeest process
+// must be stopped first, and a dead recorded PID is cleared. When the
+// dependency reaches its wake condition EvaluateDependencies requeues the
+// ticket through the normal claim path, where a route resumes from its journal.
+func (q *LaunchQueue) AttachDependency(ticket uint64, dependsOn, wakeWhen string) (LaunchEntry, error) {
+	dependsOn, wakeWhen, err := ValidateDependency(dependsOn, wakeWhen)
+	if err != nil {
+		return LaunchEntry{}, err
+	}
+	if dependsOn == "" {
+		return LaunchEntry{}, fmt.Errorf("a dependency attachment needs dependsOn")
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	defer q.projectLocked()
+	entry, ok := q.entries[ticket]
+	if !ok {
+		return LaunchEntry{}, fmt.Errorf("no queue entry for ticket %d", ticket)
+	}
+	if terminalLaunchStatus(entry.Status) {
+		return entry, fmt.Errorf("ticket %d is already terminal", ticket)
+	}
+	if dependencyNamesEntry(entry, dependsOn) {
+		return entry, fmt.Errorf("dependency %q names the entry itself", dependsOn)
+	}
+	if entry.PID > 0 && processRunning(entry.PID) {
+		return entry, fmt.Errorf("ticket %d is owned by a live Hartebeest process (pid %d); stop it first", ticket, entry.PID)
+	}
+	entry.DecisionFile = ""
+	entry.AutoResumeAttempts = 0
+	entry.AutoResumeAnchor = ""
+	q.markSuspendedLocked(&entry, 0, entry.State, entry.StateKind, LaunchSuspension{
+		Reason:     SuspensionDependency,
+		Dependency: &DependencySuspension{DependsOn: dependsOn, WakeWhen: wakeWhen},
+	}, "dependency-wait")
+	updated, ok := q.entries[ticket]
+	if !ok || updated.Status != LaunchStatusSuspended || updated.Suspension == nil ||
+		updated.Suspension.Reason != SuspensionDependency || updated.Suspension.Dependency == nil ||
+		updated.Suspension.Dependency.DependsOn != dependsOn || updated.Suspension.Dependency.WakeWhen != wakeWhen {
+		return entry, fmt.Errorf("could not record dependency suspension for ticket %d", ticket)
+	}
+	return updated, nil
+}
+
+// dependencyNamesEntry reports whether a dependency reference names the entry
+// itself, whether by exact target, ticket identity or the same canonical issue.
+func dependencyNamesEntry(entry LaunchEntry, dependsOn string) bool {
+	dependsOn = strings.TrimSpace(dependsOn)
+	if dependsOn == "" {
+		return false
+	}
+	if entry.Ticket > 0 {
+		if ticket, ok := dependencyTicket(dependsOn); ok && ticket == entry.Ticket {
+			return true
+		}
+	}
+	for _, value := range []string{entry.Issue, entry.Path, entry.RunDir, entry.IdempotencyKey} {
+		if strings.TrimSpace(value) != "" && dependsOn == strings.TrimSpace(value) {
+			return true
+		}
+	}
+	return entry.Issue != "" && records.SameIssue(entry.Issue, dependsOn)
+}
+
 // MarkWaitingForDependency records a dependency suspension. The dependency is
 // named by the writer; it is never inferred. A dependency wait with no named
 // dependency is a decision for the operator, never a wait the scheduler

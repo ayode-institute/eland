@@ -476,6 +476,23 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 			return toolResultError("cancel failed: " + err.Error()), nil
 		}
 		return toolResult(renderLaunchEntry(entry), entry), nil
+	case "depend_queue_entry":
+		var arguments struct {
+			Ticket    uint64 `json:"ticket"`
+			DependsOn string `json:"dependsOn"`
+			WakeWhen  string `json:"wakeWhen"`
+		}
+		if err := decodeStrict(call.Arguments, &arguments); err != nil {
+			return mcpToolResult{}, err
+		}
+		if server.launchQueue == nil {
+			return toolResultError("launch queue is disabled"), nil
+		}
+		entry, err := server.launchQueue.AttachDependency(arguments.Ticket, arguments.DependsOn, arguments.WakeWhen)
+		if err != nil {
+			return toolResultError("dependency attachment failed: " + err.Error()), nil
+		}
+		return toolResult(renderLaunchEntry(entry), entry), nil
 	case "assistant_start":
 		var arguments struct {
 			Ticket        uint64 `json:"ticket"`
@@ -919,6 +936,20 @@ func mcpTools() []mcpTool {
 					"correlation_id": map[string]any{"type": "string", "description": "Optional correlation confirmation; a value that differs from the escalation is refused"},
 				},
 				"required":             []string{"ticket", "decision"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "depend_queue_entry",
+			Description: "Attach a dependency wait to an existing unfinished queue ticket. A queued or suspended ticket becomes dependency-suspended while keeping its ticket identity and state; a ticket with a live Hartebeest process must be stopped first. The ticket requeues automatically when the dependency reaches its wake condition (terminal by default, or one terminal outcome).",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"ticket":    map[string]any{"type": "integer", "description": "Existing unfinished queue ticket to park"},
+					"dependsOn": map[string]any{"type": "string", "description": "Canonical issue, route, run or ticket:<n> to wait for"},
+					"wakeWhen":  map[string]any{"type": "string", "enum": dependencyWakeValues(), "description": "Terminal condition the dependency must reach"},
+				},
+				"required":             []string{"ticket", "dependsOn"},
 				"additionalProperties": false,
 			},
 		},
