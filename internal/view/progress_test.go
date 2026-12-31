@@ -79,17 +79,21 @@ func TestRouteProgressCountsExecutionsForEachStep(t *testing.T) {
 		{Common: records.Common{Run: "run-1"}, From: "building", To: "implementing"},
 		{Common: records.Common{Run: "other"}, From: "merging", To: "closed"},
 	}
-	_, counts := routeProgressMetrics(progressTestRoute(), history, "run-1", "implementing", true)
+	_, counts, agents := routeProgressMetrics(progressTestRoute(), history, "run-1", "implementing", true)
 	want := []int{1, 1, 2, 1, 0, 0, 0}
 	if !reflect.DeepEqual(counts, want) {
 		t.Fatalf("execution counts = %v, want %v", counts, want)
 	}
-	_, stoppedCounts := routeProgressMetrics(progressTestRoute(), history, "run-1", "implementing", false)
+	wantAgents := routeAgentOrder(progressTestRoute())
+	if !reflect.DeepEqual(agents, wantAgents) {
+		t.Fatalf("progress agents = %v, want %v", agents, wantAgents)
+	}
+	_, stoppedCounts, _ := routeProgressMetrics(progressTestRoute(), history, "run-1", "implementing", false)
 	wantStopped := []int{1, 1, 1, 1, 0, 0, 0}
 	if !reflect.DeepEqual(stoppedCounts, wantStopped) {
 		t.Fatalf("stopped execution counts = %v, want %v", stoppedCounts, wantStopped)
 	}
-	if statuses, executions := routeProgressMetrics(acceptedRoute{}, history, "run-1", "", true); statuses != nil || executions != nil {
-		t.Fatalf("empty route metrics = %q, %v, want nil", statuses, executions)
+	if statuses, executions, agents := routeProgressMetrics(acceptedRoute{}, history, "run-1", "", true); statuses != nil || executions != nil || agents != nil {
+		t.Fatalf("empty route metrics = %q, %v, %q, want nil", statuses, executions, agents)
 	}
 }

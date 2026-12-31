@@ -1120,7 +1120,7 @@ func (s liveState) rowsOf() []tui.Row {
 	rows := make([]tui.Row, 0, len(s.document.Instances))
 	for _, instance := range s.document.Instances {
 		leaf := s.leaves[instance.Key]
-		routeProgress, routeProgressCounts := routeProgress(leaf, instance)
+		routeProgress, routeProgressCounts, routeProgressAgents := routeProgress(leaf, instance)
 		row := tui.Row{
 			Key: instance.Key, Issue: instance.Issue,
 			Title: instance.Title, Description: instance.Description,
@@ -1137,6 +1137,7 @@ func (s liveState) rowsOf() []tui.Row {
 			Instance:            instance.Instance,
 			RouteProgress:       routeProgress,
 			RouteProgressCounts: routeProgressCounts,
+			RouteProgressAgents: routeProgressAgents,
 		}
 		if instance.Queue != nil && instance.Queue.Ticket > 0 {
 			if escalation, reference, escalationErr := escalationFor(instance.Workflow); escalationErr == nil && escalation != nil {

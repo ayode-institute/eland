@@ -335,9 +335,11 @@ type Row struct {
 	// RouteProgress is one status per unique agent on the accepted route, in
 	// canonical delivery order: current-running, current-not-running, visited or
 	// future. RouteProgressCounts is the number of times each corresponding step
-	// executed in the current run.
+	// executed in the current run. RouteProgressAgents names each corresponding
+	// owning agent in the same order.
 	RouteProgress       []string
 	RouteProgressCounts []int
+	RouteProgressAgents []string
 }
 
 // Completed reports whether the row is a terminal route — the board's closed

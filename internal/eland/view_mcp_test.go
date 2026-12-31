@@ -42,7 +42,7 @@ func TestLiveViewSchemaAllowsNullRouteProgressArrays(t *testing.T) {
 	}
 	rows := live["properties"].(map[string]any)["rows"].(map[string]any)
 	properties := rows["items"].(map[string]any)["properties"].(map[string]any)
-	for _, name := range []string{"RouteProgress", "RouteProgressCounts"} {
+	for _, name := range []string{"RouteProgress", "RouteProgressCounts", "RouteProgressAgents"} {
 		types, ok := properties[name].(map[string]any)["type"].([]string)
 		if !ok {
 			t.Fatalf("%s type is not a type list", name)
