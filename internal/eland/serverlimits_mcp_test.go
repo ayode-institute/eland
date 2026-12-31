@@ -81,6 +81,12 @@ func TestGetServerLimitsReturnsConfiguredValuesAndSchema(t *testing.T) {
 	if string(required) != want {
 		t.Fatalf("required = %s, want %s", required, want)
 	}
+	usageSchema := schemaDoc.Schemas["get_server_limits"]["properties"].(map[string]any)["cgroupUsage"].(map[string]any)
+	usageRequired, _ := json.Marshal(usageSchema["required"])
+	wantUsageRequired := `["available","host","workloadCGroups"]`
+	if string(usageRequired) != wantUsageRequired {
+		t.Fatalf("cgroupUsage required = %s, want %s", usageRequired, wantUsageRequired)
+	}
 }
 
 func TestGetServerLimitsReturnsDisabledStateWhenAbsent(t *testing.T) {
