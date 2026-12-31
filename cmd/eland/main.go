@@ -377,7 +377,7 @@ func run() int {
 		}
 		queueInspector := eland.NewQueueInspector(registryConfig, time.Now)
 		server = &http.Server{
-			Handler:           eland.NewMCPHandlerWithQueues(controller, hartebeestController, queue, assistantService, jobsScheduler, queueInspector),
+			Handler:           eland.NewMCPHandlerWithQueuesAndLimits(controller, hartebeestController, queue, assistantService, jobsScheduler, queueInspector, serverLimits, *serverLimitsPath),
 			ReadHeaderTimeout: 15 * time.Second,
 		}
 		go func() {
