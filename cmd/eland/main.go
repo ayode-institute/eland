@@ -119,6 +119,36 @@ func run() int {
 	if serverLimits.Enabled() {
 		log.Printf("eland: server limits loaded from %s", *serverLimitsPath)
 	}
+	if eland.HostMemoryLimitsConfigured(serverLimits) && os.Getenv(eland.HostScopeActiveEnv) != "1" {
+		executable, err := os.Executable()
+		if err != nil {
+			log.Printf("eland: resolve executable for host scope: %v", err)
+			return 2
+		}
+		systemdRun, err := eland.ResolveSystemdRun()
+		if err != nil {
+			log.Printf("eland: host limits are configured but systemd-run is unavailable: %v", err)
+			return 2
+		}
+		argv := append([]string{systemdRun}, eland.SelfScopeArgs(executable, os.Args[1:], serverLimits)...)
+		env := append(os.Environ(), eland.HostScopeActiveEnv+"=1")
+		log.Printf("eland: entering %s with host memory limits via %s", eland.HostSliceName, systemdRun)
+		if err := syscall.Exec(systemdRun, argv, env); err != nil {
+			log.Printf("eland: enter %s host scope: %v", eland.HostSliceName, err)
+			return 2
+		}
+		return 2
+	}
+	if eland.HostMemoryLimitsConfigured(serverLimits) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		err := eland.ConfigureHostSlice(ctx, serverLimits, nil)
+		cancel()
+		if err != nil {
+			log.Printf("eland: %v", err)
+			return 2
+		}
+		log.Printf("eland: applied host memory limits to %s", eland.HostSliceName)
+	}
 	registryConfig, registryConfigErr := eland.LoadRegistryConfig(*registryConfigPath)
 	if registryConfigErr != nil {
 		log.Printf("eland: %v", registryConfigErr)
