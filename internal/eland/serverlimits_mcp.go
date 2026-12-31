@@ -39,6 +39,28 @@ type serverLimitsConcurrencyView struct {
 	LimitGroups     []serverLimitsConcurrencyLimitGroupView `json:"limitGroups"`
 }
 
+type serverLimitsCgroupUsageView struct {
+	MemoryCurrentBytes     uint64   `json:"memoryCurrentBytes"`
+	MemorySwapCurrentBytes uint64   `json:"memorySwapCurrentBytes"`
+	CPUUsageUsec           uint64   `json:"cpuUsageUsec"`
+	CPUUsagePercent        *float64 `json:"cpuUsagePercent,omitempty"`
+	TasksCurrent           int      `json:"tasksCurrent"`
+	CgroupCount            int      `json:"cgroupCount"`
+}
+
+type serverLimitsWorkloadCGroupUsageView struct {
+	Name string `json:"name"`
+	serverLimitsCgroupUsageView
+}
+
+type serverLimitsUsageView struct {
+	Available       bool                                  `json:"available"`
+	Reason          string                                `json:"reason,omitempty"`
+	ReadAt          string                                `json:"readAt,omitempty"`
+	Host            serverLimitsCgroupUsageView           `json:"host"`
+	WorkloadCGroups []serverLimitsWorkloadCGroupUsageView `json:"workloadCGroups"`
+}
+
 // serverLimitsPayload is the get_server_limits structuredContent returned to
 // Oribi. Every field is always present so its view schema stays stable across
 // enabled and disabled configurations.
@@ -52,6 +74,7 @@ type serverLimitsPayload struct {
 	Concurrency     serverLimitsConcurrencyView      `json:"concurrency"`
 	HostSlice       string                           `json:"hostSlice"`
 	HostScopeActive bool                             `json:"hostScopeActive"`
+	CgroupUsage     serverLimitsUsageView            `json:"cgroupUsage"`
 }
 
 func serverLimitsCgroupViewFrom(cgroup CgroupLimits) serverLimitsCgroupView {
@@ -65,9 +88,21 @@ func serverLimitsCgroupViewFrom(cgroup CgroupLimits) serverLimitsCgroupView {
 }
 
 func newServerLimitsPayload(limits *ServerLimits, configPath string) serverLimitsPayload {
+	return newServerLimitsPayloadWithUsage(limits, configPath, nil)
+}
+
+func newServerLimitsPayloadWithUsage(limits *ServerLimits, configPath string, usageSampler *cgroupUsageSampler) serverLimitsPayload {
 	payload := serverLimitsPayload{
 		ConfigPath:      configPath,
 		HostScopeActive: os.Getenv(HostScopeActiveEnv) == "1",
+		CgroupUsage: serverLimitsUsageView{
+			WorkloadCGroups: make([]serverLimitsWorkloadCGroupUsageView, 0),
+		},
+	}
+	if usageSampler != nil {
+		payload.CgroupUsage = usageSampler.sample(limits)
+	} else {
+		payload.CgroupUsage.Reason = "cgroup usage sampler unavailable"
 	}
 	if limits != nil {
 		payload.Present = limits.Present()
@@ -129,9 +164,38 @@ func serverLimitsSchema() map[string]any {
 		"name":      map[string]any{"type": "string"},
 		"maxActive": map[string]any{"type": "number"},
 	})
+	cgroupUsageSchema := objectSchema([]string{
+		"memoryCurrentBytes", "memorySwapCurrentBytes", "cpuUsageUsec",
+		"cpuUsagePercent", "tasksCurrent", "cgroupCount",
+	}, map[string]any{
+		"memoryCurrentBytes":     map[string]any{"type": "number"},
+		"memorySwapCurrentBytes": map[string]any{"type": "number"},
+		"cpuUsageUsec":           map[string]any{"type": "number"},
+		"cpuUsagePercent":        map[string]any{"type": "number"},
+		"tasksCurrent":           map[string]any{"type": "number"},
+		"cgroupCount":            map[string]any{"type": "number"},
+	})
+	cgroupUsageSchema["required"] = []string{
+		"memoryCurrentBytes", "memorySwapCurrentBytes", "cpuUsageUsec", "tasksCurrent", "cgroupCount",
+	}
+	workloadCGroupUsageSchema := objectSchema([]string{
+		"name", "memoryCurrentBytes", "memorySwapCurrentBytes", "cpuUsageUsec",
+		"cpuUsagePercent", "tasksCurrent", "cgroupCount",
+	}, map[string]any{
+		"name":                   map[string]any{"type": "string"},
+		"memoryCurrentBytes":     map[string]any{"type": "number"},
+		"memorySwapCurrentBytes": map[string]any{"type": "number"},
+		"cpuUsageUsec":           map[string]any{"type": "number"},
+		"cpuUsagePercent":        map[string]any{"type": "number"},
+		"tasksCurrent":           map[string]any{"type": "number"},
+		"cgroupCount":            map[string]any{"type": "number"},
+	})
+	workloadCGroupUsageSchema["required"] = []string{
+		"name", "memoryCurrentBytes", "memorySwapCurrentBytes", "cpuUsageUsec", "tasksCurrent", "cgroupCount",
+	}
 	return objectSchema([]string{
 		"present", "enabled", "configPath", "version", "host", "workloadCGroups",
-		"concurrency", "hostSlice", "hostScopeActive",
+		"concurrency", "hostSlice", "hostScopeActive", "cgroupUsage",
 	}, map[string]any{
 		"present":    map[string]any{"type": "boolean"},
 		"enabled":    map[string]any{"type": "boolean"},
@@ -154,5 +218,15 @@ func serverLimitsSchema() map[string]any {
 		}),
 		"hostSlice":       map[string]any{"type": "string"},
 		"hostScopeActive": map[string]any{"type": "boolean"},
+		"cgroupUsage": objectSchema([]string{"available", "reason", "readAt", "host", "workloadCGroups"}, map[string]any{
+			"available": map[string]any{"type": "boolean"},
+			"reason":    map[string]any{"type": "string"},
+			"readAt":    map[string]any{"type": "string"},
+			"host":      cgroupUsageSchema,
+			"workloadCGroups": map[string]any{
+				"type":  "array",
+				"items": workloadCGroupUsageSchema,
+			},
+		}),
 	})
 }

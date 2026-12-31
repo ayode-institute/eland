@@ -539,6 +539,16 @@ route retains its own selected `workloadCGroups` profile limits. A runtime-owned
 is configured but `systemd-run` or slice configuration is unavailable, Eland
 fails startup closed. No startup wrapper script is required.
 
+`get_server_limits` also reports live `cgroupUsage` sampled from cgroup v2:
+`memory.current`, `memory.swap.current`, `pids.current` and `cpu.stat`
+`usage_usec` for the host `eland.slice` and for each workload profile aggregate.
+Active scopes under the slice are matched to a configured profile by their
+`memory.high`, `memory.max`, `memory.swap.max`, `cpu.max` quota and `pids.max`
+limits; scopes matching multiple profiles are assigned to the most specific
+profile with lexical tie-breaking. CPU percent is the percent of one core
+derived from successive samples (absent until two samples exist), and an
+unavailable sampler states its reason instead of reporting zero.
+
 The launch scheduler enforces `concurrency.maxActiveRoutes` by counting running
 tickets (running status or a live PID) before claiming the next queued entry.
 It also enforces each configured `concurrency.limitGroups.<name>.maxActive` by
@@ -908,7 +918,7 @@ and storage root.
 | `list_state` | none | Full monitor state: daemon configuration including storage root, last scan, every Klipspringer `_live` instance with its state dir/source and fresh component status collected through Hartebeest, and every Hartebeest run Eland started or adopted (`adopted: true`); a managed exited run is retired only once a ticket settles from it, so a resumed ticket's stale exit remains until its next successful start replaces it; includes the launch-queue status when `--launch-queue` is enabled |
 | `list_instances` | none | Running Klipspringer list: `liveKey`, issue, step, instance, agent, `targetPid`/`supervisorPid`, verdict (including `paused`), leaf, `readyFile`, `stateDir`/`stateSource`, `paused`, Sassaby `controlState`/`controlPendingOn`, route `routeState`/`routeOutcome`, and the fresh nested `status` collected through Hartebeest from Klipspringer and Blesbok |
 | `start_instance` | `run` or `route`; optional `log_path`, `queue`, `issue`, `priority`, `requiredResources`, `operation`, `dependsOn`, `wakeWhen`, `dependency_producer`, `decision_file`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Starts one **Hartebeest** run (or resumes it with `decision_file`), or enqueues it when `queue` is true |
-| `get_server_limits` | none | Current server-limits configuration for Oribi: `present`/`enabled`, `configPath`, `version`, `host` (`cgroup` memory limits and `minAvailableMemory`), `workloadCGroups` (named profiles including memory and CPU/tasks limits), `concurrency` (`maxActiveRoutes` and `limitGroups` with their `maxActive` caps), `hostSlice` and `hostScopeActive`; read-only and always schema-validated through `view_schemas` |
+| `get_server_limits` | none | Current server-limits configuration for Oribi: `present`/`enabled`, `configPath`, `version`, `host` (`cgroup` memory limits and `minAvailableMemory`), `workloadCGroups` (named profiles including memory and CPU/tasks limits), `concurrency` (`maxActiveRoutes` and `limitGroups` with their `maxActive` caps), `hostSlice`, `hostScopeActive` and live `cgroupUsage` (`available`, `reason`, `readAt`, host and per-profile memory/swap/CPU/tasks counters and CPU percent); read-only and always schema-validated through `view_schemas` |
 | `list_queue` | none | Every ticket with `status` (`queued`, `running`, `suspended`, `terminal`), machine `state` and `stateKind`, nested `suspension` or `terminal`, issue, required resources, blockers, position and attempts; unfinished entries come first and terminal rows stay visible |
 | `list_queues` | none | Read-only list of every Nyala queue in use by this Eland instance: Nyala work queues and their dead-letter queues, with depth, inflight/live-lease counts, dead-letter count, availability and oldest enqueue time. The Eland launch queue remains available through `list_queue`. |
 | `get_queue_messages` | `queue` | Every message in the selected Nyala queue in queue order (head first for work queues, stored order for dead-letter queues), with state/lease/attempt metadata and the complete stored JSON document |

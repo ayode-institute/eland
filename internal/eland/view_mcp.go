@@ -148,7 +148,7 @@ func (server *mcpHandler) callViewTool(name string, raw json.RawMessage) (mcpToo
 		if err := noArguments(raw); err != nil {
 			return mcpToolResult{}, true, err
 		}
-		payload := newServerLimitsPayload(server.limits, server.limitsPath)
+		payload := newServerLimitsPayloadWithUsage(server.limits, server.limitsPath, server.cgroupUsage)
 		return toolResult(fmt.Sprintf("server limits present=%t enabled=%t", payload.Present, payload.Enabled), payload), true, nil
 	}
 	if server.view == nil {

@@ -77,7 +77,7 @@ func TestGetServerLimitsReturnsConfiguredValuesAndSchema(t *testing.T) {
 		t.Fatal("view_schemas missing get_server_limits")
 	}
 	required, _ := json.Marshal(schemaDoc.Schemas["get_server_limits"]["required"])
-	want := `["present","enabled","configPath","version","host","workloadCGroups","concurrency","hostSlice","hostScopeActive"]`
+	want := `["present","enabled","configPath","version","host","workloadCGroups","concurrency","hostSlice","hostScopeActive","cgroupUsage"]`
 	if string(required) != want {
 		t.Fatalf("required = %s, want %s", required, want)
 	}
