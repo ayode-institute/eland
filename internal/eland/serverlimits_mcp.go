@@ -6,7 +6,10 @@
 
 package eland
 
-import "os"
+import (
+	"os"
+	"sort"
+)
 
 type serverLimitsCgroupView struct {
 	MemoryHigh      string `json:"memoryHigh"`
@@ -21,29 +24,34 @@ type serverLimitsHostView struct {
 	MinAvailableMemory string                 `json:"minAvailableMemory"`
 }
 
-type serverLimitsStepView struct {
-	Cgroup  serverLimitsCgroupView `json:"cgroup"`
-	Builder serverLimitsCgroupView `json:"builder"`
+type serverLimitsWorkloadCGroupView struct {
+	Name string `json:"name"`
+	serverLimitsCgroupView
+}
+
+type serverLimitsConcurrencyLimitGroupView struct {
+	Name      string `json:"name"`
+	MaxActive int    `json:"maxActive"`
 }
 
 type serverLimitsConcurrencyView struct {
-	MaxActiveRoutes int `json:"maxActiveRoutes"`
-	MaxHeavySteps   int `json:"maxHeavySteps"`
+	MaxActiveRoutes int                                     `json:"maxActiveRoutes"`
+	LimitGroups     []serverLimitsConcurrencyLimitGroupView `json:"limitGroups"`
 }
 
 // serverLimitsPayload is the get_server_limits structuredContent returned to
 // Oribi. Every field is always present so its view schema stays stable across
 // enabled and disabled configurations.
 type serverLimitsPayload struct {
-	Present         bool                        `json:"present"`
-	Enabled         bool                        `json:"enabled"`
-	ConfigPath      string                      `json:"configPath"`
-	Version         int                         `json:"version"`
-	Host            serverLimitsHostView        `json:"host"`
-	Step            serverLimitsStepView        `json:"step"`
-	Concurrency     serverLimitsConcurrencyView `json:"concurrency"`
-	HostSlice       string                      `json:"hostSlice"`
-	HostScopeActive bool                        `json:"hostScopeActive"`
+	Present         bool                             `json:"present"`
+	Enabled         bool                             `json:"enabled"`
+	ConfigPath      string                           `json:"configPath"`
+	Version         int                              `json:"version"`
+	Host            serverLimitsHostView             `json:"host"`
+	WorkloadCGroups []serverLimitsWorkloadCGroupView `json:"workloadCGroups"`
+	Concurrency     serverLimitsConcurrencyView      `json:"concurrency"`
+	HostSlice       string                           `json:"hostSlice"`
+	HostScopeActive bool                             `json:"hostScopeActive"`
 }
 
 func serverLimitsCgroupViewFrom(cgroup CgroupLimits) serverLimitsCgroupView {
@@ -69,13 +77,30 @@ func newServerLimitsPayload(limits *ServerLimits, configPath string) serverLimit
 			Cgroup:             serverLimitsCgroupViewFrom(limits.Host.Cgroup),
 			MinAvailableMemory: limits.Host.MinAvailableMemory,
 		}
-		payload.Step = serverLimitsStepView{
-			Cgroup:  serverLimitsCgroupViewFrom(limits.Step.Cgroup),
-			Builder: serverLimitsCgroupViewFrom(limits.Step.Builder),
+		workloadNames := make([]string, 0, len(limits.WorkloadCGroups))
+		for name := range limits.WorkloadCGroups {
+			workloadNames = append(workloadNames, name)
 		}
+		sort.Strings(workloadNames)
+		payload.WorkloadCGroups = make([]serverLimitsWorkloadCGroupView, 0, len(workloadNames))
+		for _, name := range workloadNames {
+			payload.WorkloadCGroups = append(payload.WorkloadCGroups, serverLimitsWorkloadCGroupView{
+				Name: name, serverLimitsCgroupView: serverLimitsCgroupViewFrom(limits.WorkloadCGroups[name]),
+			})
+		}
+		groupNames := make([]string, 0, len(limits.Concurrency.LimitGroups))
+		for name := range limits.Concurrency.LimitGroups {
+			groupNames = append(groupNames, name)
+		}
+		sort.Strings(groupNames)
 		payload.Concurrency = serverLimitsConcurrencyView{
 			MaxActiveRoutes: limits.Concurrency.MaxActiveRoutes,
-			MaxHeavySteps:   limits.Concurrency.MaxHeavySteps,
+			LimitGroups:     make([]serverLimitsConcurrencyLimitGroupView, 0, len(groupNames)),
+		}
+		for _, name := range groupNames {
+			payload.Concurrency.LimitGroups = append(payload.Concurrency.LimitGroups, serverLimitsConcurrencyLimitGroupView{
+				Name: name, MaxActive: limits.Concurrency.LimitGroups[name].MaxActive,
+			})
 		}
 	}
 	if HostMemoryLimitsConfigured(limits) {
@@ -92,8 +117,20 @@ func serverLimitsSchema() map[string]any {
 		"cpuQuotaPercent": map[string]any{"type": "number"},
 		"tasksMax":        map[string]any{"type": "number"},
 	})
+	workloadCGroupSchema := objectSchema([]string{"name", "memoryHigh", "memoryMax", "memorySwapMax", "cpuQuotaPercent", "tasksMax"}, map[string]any{
+		"name":            map[string]any{"type": "string"},
+		"memoryHigh":      map[string]any{"type": "string"},
+		"memoryMax":       map[string]any{"type": "string"},
+		"memorySwapMax":   map[string]any{"type": "string"},
+		"cpuQuotaPercent": map[string]any{"type": "number"},
+		"tasksMax":        map[string]any{"type": "number"},
+	})
+	limitGroupSchema := objectSchema([]string{"name", "maxActive"}, map[string]any{
+		"name":      map[string]any{"type": "string"},
+		"maxActive": map[string]any{"type": "number"},
+	})
 	return objectSchema([]string{
-		"present", "enabled", "configPath", "version", "host", "step",
+		"present", "enabled", "configPath", "version", "host", "workloadCGroups",
 		"concurrency", "hostSlice", "hostScopeActive",
 	}, map[string]any{
 		"present":    map[string]any{"type": "boolean"},
@@ -104,13 +141,16 @@ func serverLimitsSchema() map[string]any {
 			"cgroup":             cgroupSchema,
 			"minAvailableMemory": map[string]any{"type": "string"},
 		}),
-		"step": objectSchema([]string{"cgroup", "builder"}, map[string]any{
-			"cgroup":  cgroupSchema,
-			"builder": cgroupSchema,
-		}),
-		"concurrency": objectSchema([]string{"maxActiveRoutes", "maxHeavySteps"}, map[string]any{
+		"workloadCGroups": map[string]any{
+			"type":  "array",
+			"items": workloadCGroupSchema,
+		},
+		"concurrency": objectSchema([]string{"maxActiveRoutes", "limitGroups"}, map[string]any{
 			"maxActiveRoutes": map[string]any{"type": "number"},
-			"maxHeavySteps":   map[string]any{"type": "number"},
+			"limitGroups": map[string]any{
+				"type":  "array",
+				"items": limitGroupSchema,
+			},
 		}),
 		"hostSlice":       map[string]any{"type": "string"},
 		"hostScopeActive": map[string]any{"type": "boolean"},

@@ -15,6 +15,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -57,30 +58,38 @@ type HostLimits struct {
 	MinAvailableBytes  uint64       `json:"-"`
 }
 
-// StepLimits selects the cgroup profile for a launched Hartebeest process. The
-// builder profile applies when the target's state is clearly a building or
-// deploying state; otherwise the ordinary step profile applies.
-type StepLimits struct {
-	Cgroup  CgroupLimits `json:"cgroup,omitempty"`
-	Builder CgroupLimits `json:"builder,omitempty"`
+// DefaultWorkloadCGroup is the cgroup profile selected when a launch has no
+// machine-declared workloadCGroup (for example a planning launch) or an old
+// snapshot predates the declaration.
+const DefaultWorkloadCGroup = "default"
+
+var workloadControlName = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,63}$`)
+
+// WorkloadCGroups maps declared cgroup profile keys to their limits. The keys
+// are opaque names shared with machine states' workloadCGroup declarations.
+type WorkloadCGroups map[string]CgroupLimits
+
+// ConcurrencyLimitGroup is one named concurrency cap. Active launches whose
+// state declares this concurrencyLimitGroup count against MaxActive.
+type ConcurrencyLimitGroup struct {
+	MaxActive int `json:"maxActive,omitempty"`
 }
 
-// ConcurrencyLimits caps the number of running launch tickets and the number of
-// heavy-step tickets that may run at once. A zero value means the cap is not
-// configured.
+// ConcurrencyLimits caps the number of running launch tickets globally and per
+// named limit group. A zero value means the cap is not configured.
 type ConcurrencyLimits struct {
-	MaxActiveRoutes int `json:"maxActiveRoutes,omitempty"`
-	MaxHeavySteps   int `json:"maxHeavySteps,omitempty"`
+	MaxActiveRoutes int                              `json:"maxActiveRoutes,omitempty"`
+	LimitGroups     map[string]ConcurrencyLimitGroup `json:"limitGroups,omitempty"`
 }
 
 // ServerLimits is the optional host configuration at
 // ~/.config/server-limits.json. Its zero value (and an absent file) means every
 // limit is disabled.
 type ServerLimits struct {
-	Version     int               `json:"version"`
-	Host        HostLimits        `json:"host,omitempty"`
-	Step        StepLimits        `json:"step,omitempty"`
-	Concurrency ConcurrencyLimits `json:"concurrency,omitempty"`
+	Version         int               `json:"version"`
+	Host            HostLimits        `json:"host,omitempty"`
+	WorkloadCGroups WorkloadCGroups   `json:"workloadCGroups,omitempty"`
+	Concurrency     ConcurrencyLimits `json:"concurrency,omitempty"`
 
 	present bool
 }
@@ -90,9 +99,20 @@ func (l *ServerLimits) Enabled() bool {
 	if l == nil {
 		return false
 	}
-	return l.Host.Cgroup.HasLimits() || l.Host.MinAvailableBytes > 0 ||
-		l.Step.Cgroup.HasLimits() || l.Step.Builder.HasLimits() ||
-		l.Concurrency.MaxActiveRoutes > 0 || l.Concurrency.MaxHeavySteps > 0
+	if l.Host.Cgroup.HasLimits() || l.Host.MinAvailableBytes > 0 || l.Concurrency.MaxActiveRoutes > 0 {
+		return true
+	}
+	for _, cgroup := range l.WorkloadCGroups {
+		if cgroup.HasLimits() {
+			return true
+		}
+	}
+	for _, group := range l.Concurrency.LimitGroups {
+		if group.MaxActive > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // Present reports whether a configuration file was loaded. A present file with
@@ -143,23 +163,22 @@ type rawHostLimits struct {
 	MinAvailableMemory *string          `json:"minAvailableMemory"`
 }
 
-type rawStepLimits struct {
-	Cgroup  *rawCgroupLimits `json:"cgroup"`
-	Builder *rawCgroupLimits `json:"builder"`
+type rawConcurrencyLimitGroup struct {
+	MaxActive *int `json:"maxActive"`
 }
 
 type rawConcurrencyLimits struct {
-	MaxActiveRoutes *int `json:"maxActiveRoutes"`
-	MaxHeavySteps   *int `json:"maxHeavySteps"`
+	MaxActiveRoutes *int                                 `json:"maxActiveRoutes"`
+	LimitGroups     map[string]*rawConcurrencyLimitGroup `json:"limitGroups"`
 }
 
 type rawServerLimits struct {
-	Version     *int                  `json:"version"`
-	Host        *rawHostLimits        `json:"host"`
-	Step        *rawStepLimits        `json:"step"`
-	GoCheck     json.RawMessage       `json:"goCheck,omitempty"`
-	Shell       json.RawMessage       `json:"shell,omitempty"`
-	Concurrency *rawConcurrencyLimits `json:"concurrency"`
+	Version         *int                        `json:"version"`
+	Host            *rawHostLimits              `json:"host"`
+	WorkloadCGroups map[string]*rawCgroupLimits `json:"workloadCGroups"`
+	GoCheck         json.RawMessage             `json:"goCheck,omitempty"`
+	Shell           json.RawMessage             `json:"shell,omitempty"`
+	Concurrency     *rawConcurrencyLimits       `json:"concurrency"`
 }
 
 // ParseServerLimits validates raw server-limits configuration bytes. Unknown
@@ -201,20 +220,20 @@ func ParseServerLimits(raw []byte, path string) (*ServerLimits, error) {
 			limits.Host.MinAvailableBytes = bytes
 		}
 	}
-	if document.Step != nil {
-		if document.Step.Cgroup != nil {
-			cgroup, err := parseCgroupLimits("step.cgroup", document.Step.Cgroup)
+	if len(document.WorkloadCGroups) > 0 {
+		limits.WorkloadCGroups = make(WorkloadCGroups, len(document.WorkloadCGroups))
+		for name, profile := range document.WorkloadCGroups {
+			if !workloadControlName.MatchString(name) {
+				return nil, fmt.Errorf("%w: %s: workloadCGroups.%s must match %s", ErrServerLimitsConfig, path, name, workloadControlName)
+			}
+			if profile == nil {
+				return nil, fmt.Errorf("%w: %s: workloadCGroups.%s must be an object", ErrServerLimitsConfig, path, name)
+			}
+			cgroup, err := parseCgroupLimits("workloadCGroups."+name, profile)
 			if err != nil {
 				return nil, fmt.Errorf("%w: %s: %v", ErrServerLimitsConfig, path, err)
 			}
-			limits.Step.Cgroup = cgroup
-		}
-		if document.Step.Builder != nil {
-			cgroup, err := parseCgroupLimits("step.builder", document.Step.Builder)
-			if err != nil {
-				return nil, fmt.Errorf("%w: %s: %v", ErrServerLimitsConfig, path, err)
-			}
-			limits.Step.Builder = cgroup
+			limits.WorkloadCGroups[name] = cgroup
 		}
 	}
 	if document.Concurrency != nil {
@@ -225,12 +244,21 @@ func ParseServerLimits(raw []byte, path string) (*ServerLimits, error) {
 			}
 			limits.Concurrency.MaxActiveRoutes = value
 		}
-		if document.Concurrency.MaxHeavySteps != nil {
-			value := *document.Concurrency.MaxHeavySteps
-			if value <= 0 {
-				return nil, fmt.Errorf("%w: %s: concurrency.maxHeavySteps must be positive, got %d", ErrServerLimitsConfig, path, value)
+		if len(document.Concurrency.LimitGroups) > 0 {
+			limits.Concurrency.LimitGroups = make(map[string]ConcurrencyLimitGroup, len(document.Concurrency.LimitGroups))
+			for name, group := range document.Concurrency.LimitGroups {
+				if !workloadControlName.MatchString(name) {
+					return nil, fmt.Errorf("%w: %s: concurrency.limitGroups.%s must match %s", ErrServerLimitsConfig, path, name, workloadControlName)
+				}
+				if group == nil || group.MaxActive == nil {
+					return nil, fmt.Errorf("%w: %s: concurrency.limitGroups.%s.maxActive is required", ErrServerLimitsConfig, path, name)
+				}
+				value := *group.MaxActive
+				if value <= 0 {
+					return nil, fmt.Errorf("%w: %s: concurrency.limitGroups.%s.maxActive must be positive, got %d", ErrServerLimitsConfig, path, name, value)
+				}
+				limits.Concurrency.LimitGroups[name] = ConcurrencyLimitGroup{MaxActive: value}
 			}
-			limits.Concurrency.MaxHeavySteps = value
 		}
 	}
 	return limits, nil
@@ -353,44 +381,6 @@ func FormatMemoryBytes(value uint64) string {
 	default:
 		return fmt.Sprintf("%dB", value)
 	}
-}
-
-// HeavyStepStatePrefixes lists the generic machine-state family prefixes whose
-// tickets count against concurrency.maxHeavySteps.
-var HeavyStepStatePrefixes = []string{"building", "deploying", "implementing", "fixing"}
-
-// BuilderStatePrefixes lists the state family prefixes that select
-// step.builder's cgroup profile when its limits are configured.
-var BuilderStatePrefixes = []string{"building", "deploying"}
-
-// IsHeavyLaunchState reports whether a machine state belongs to the generic
-// heavy-step family (building*, deploying*, implementing*, fixing*).
-func IsHeavyLaunchState(state string) bool {
-	normalized := strings.ToLower(strings.TrimSpace(state))
-	if normalized == "" {
-		return false
-	}
-	for _, prefix := range HeavyStepStatePrefixes {
-		if strings.HasPrefix(normalized, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
-// IsBuilderLaunchState reports whether a machine state clearly belongs to a
-// building or deploying state, selecting step.builder's cgroup profile.
-func IsBuilderLaunchState(state string) bool {
-	normalized := strings.ToLower(strings.TrimSpace(state))
-	if normalized == "" {
-		return false
-	}
-	for _, prefix := range BuilderStatePrefixes {
-		if strings.HasPrefix(normalized, prefix) {
-			return true
-		}
-	}
-	return false
 }
 
 // ReadMemAvailable reads MemAvailable from a Linux meminfo file. The path is

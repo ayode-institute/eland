@@ -479,16 +479,22 @@ refuses to start rather than running without the configured limits.
     "cgroup": {"memoryHigh": "40G", "memoryMax": "48G", "memorySwapMax": "8G"},
     "minAvailableMemory": "12G"
   },
-  "step": {
-    "cgroup": {"memoryHigh": "5G", "memoryMax": "7G", "memorySwapMax": "1G", "cpuQuotaPercent": 400, "tasksMax": 512},
+  "workloadCGroups": {
+    "default": {"memoryHigh": "5G", "memoryMax": "7G", "memorySwapMax": "1G", "cpuQuotaPercent": 400, "tasksMax": 512},
     "builder": {"memoryHigh": "8G", "memoryMax": "12G", "memorySwapMax": "2G", "cpuQuotaPercent": 400, "tasksMax": 512}
   },
-  "concurrency": {"maxActiveRoutes": 8, "maxHeavySteps": 4}
+  "concurrency": {
+    "maxActiveRoutes": 8,
+    "limitGroups": {
+      "compute": {"maxActive": 4},
+      "standard": {"maxActive": 8}
+    }
+  }
 }
 ```
 
-When step cgroup limits are configured, every Hartebeest `plan`, `run` and
-`resume` launch is wrapped as a transient user scope:
+When `workloadCGroups` profiles are configured, every Hartebeest `plan`, `run`
+and `resume` launch is wrapped as a transient user scope:
 
 ```sh
 systemd-run --user --scope --quiet --unit=eland-hartebeest-<...> \
@@ -502,10 +508,12 @@ PID remains the actual process and stdout/stderr, working directory, environment
 and arguments are preserved. The unit name is sanitized and made unique per
 launch. If step limits are configured but `systemd-run` cannot be found or
 started, the launch is refused with a clear error instead of silently bypassing
-the limits. `step.cgroup` applies by default; `step.builder` is selected
-best-effort when the target run/route's current or snapshot state clearly
-starts with `building` or `deploying` (otherwise `step.cgroup` applies, and plan
-launches always use `step.cgroup`).
+the limits. The profile is selected by the machine state's declared
+`workloadCGroup` (read from the current workflow snapshot or, before a snapshot
+exists, from the accepted route step); plan launches use the `default` profile.
+The profile keys are opaque names defined by `workloadCGroups`; state names are
+never prefix-matched. A launch whose declared profile is not configured fails
+closed and is refused.
 
 When `host.cgroup` has memory limits (`memoryHigh`, `memoryMax`, `memorySwapMax`),
 Eland applies them automatically at startup without a wrapper script. Eland
@@ -514,18 +522,19 @@ memory properties, preserving its PID and working directory, then applies the sa
 limits to the shared user slice with `systemctl --user set-property eland.slice`
 and places every per-route Hartebeest scope in `--slice=eland.slice`. The slice
 limit therefore aggregates the Eland daemon and every route/step scope while each
-route retains its own `step.cgroup` or `step.builder` limits. A runtime-owned
+route retains its own selected `workloadCGroups` profile limits. A runtime-owned
 `ELAND_HOST_SCOPE_ACTIVE=1` marker prevents recursive re-exec. If `host.cgroup`
 is configured but `systemd-run` or slice configuration is unavailable, Eland
 fails startup closed. No startup wrapper script is required.
 
 The launch scheduler enforces `concurrency.maxActiveRoutes` by counting running
 tickets (running status or a live PID) before claiming the next queued entry.
-It counts heavy entries — generic states starting with `building`, `deploying`,
-`implementing` or `fixing` — against `concurrency.maxHeavySteps`. Over-cap work
-stays queued rather than being suspended, with a visible `deferredReason` on its
-queue row, and is claimed automatically on the next reconciliation once capacity
-frees.
+It also enforces each configured `concurrency.limitGroups.<name>.maxActive` by
+counting active tickets whose state declares that `concurrencyLimitGroup`. Over-cap
+work stays queued rather than being suspended, with a visible `deferredReason`
+on its queue row, and is claimed automatically on the next reconciliation once
+capacity frees. A declared group missing from the configuration is deferred fail
+closed with a visible `deferredReason`.
 
 While host `MemAvailable` (read from `/proc/meminfo`) is below
 `host.minAvailableMemory`, new tickets are not claimed: they stay queued with a
@@ -881,7 +890,7 @@ and storage root.
 | `list_state` | none | Full monitor state: daemon configuration including storage root, last scan, every Klipspringer `_live` instance with its state dir/source and fresh component status collected through Hartebeest, and every Hartebeest run Eland started or adopted (`adopted: true`); a managed exited run is retired only once a ticket settles from it, so a resumed ticket's stale exit remains until its next successful start replaces it; includes the launch-queue status when `--launch-queue` is enabled |
 | `list_instances` | none | Running Klipspringer list: `liveKey`, issue, step, instance, agent, `targetPid`/`supervisorPid`, verdict (including `paused`), leaf, `readyFile`, `stateDir`/`stateSource`, `paused`, Sassaby `controlState`/`controlPendingOn`, route `routeState`/`routeOutcome`, and the fresh nested `status` collected through Hartebeest from Klipspringer and Blesbok |
 | `start_instance` | `run` or `route`; optional `log_path`, `queue`, `issue`, `priority`, `requiredResources`, `operation`, `dependsOn`, `wakeWhen`, `decision_file`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Starts one **Hartebeest** run (or resumes it with `decision_file`), or enqueues it when `queue` is true |
-| `get_server_limits` | none | Current server-limits configuration for Oribi: `present`/`enabled`, `configPath`, `version`, `host` (`cgroup` memory limits and `minAvailableMemory`), `step` (`cgroup` and `builder` limits including CPU quota and tasks), `concurrency` (`maxActiveRoutes`, `maxHeavySteps`), `hostSlice` and `hostScopeActive`; read-only and always schema-validated through `view_schemas` |
+| `get_server_limits` | none | Current server-limits configuration for Oribi: `present`/`enabled`, `configPath`, `version`, `host` (`cgroup` memory limits and `minAvailableMemory`), `workloadCGroups` (named profiles including memory and CPU/tasks limits), `concurrency` (`maxActiveRoutes` and `limitGroups` with their `maxActive` caps), `hostSlice` and `hostScopeActive`; read-only and always schema-validated through `view_schemas` |
 | `list_queue` | none | Every ticket with `status` (`queued`, `running`, `suspended`, `terminal`), machine `state` and `stateKind`, nested `suspension` or `terminal`, issue, required resources, blockers, position and attempts; unfinished entries come first and terminal rows stay visible |
 | `list_queues` | none | Read-only list of every Nyala queue in use by this Eland instance: Nyala work queues and their dead-letter queues, with depth, inflight/live-lease counts, dead-letter count, availability and oldest enqueue time. The Eland launch queue remains available through `list_queue`. |
 | `get_queue_messages` | `queue` | Every message in the selected Nyala queue in queue order (head first for work queues, stored order for dead-letter queues), with state/lease/attempt metadata and the complete stored JSON document |
@@ -1054,7 +1063,7 @@ configuration and runtime policy live under `$XDG_CONFIG_HOME/hartebeest/`
 | `~/.config/eland/assistant.json` | Eland | optional assistant sessions: `version` (must be 1) and an `assistant` object (`enabled`, `role`, `model`, `effort`, `agents`, `report`, `roleDocument`, `access`, `turnTimeout`, `maxTurns`, `klipspringer`). Disabled when absent; invalid or read-only configuration is refused. |
 | `~/.config/eland/agent-dispatcher/config.json` | Eland designation | operator-owned dispatcher role package: `version` (1), `role`, explicit `specialAgent` (`dispatcher`), and relative `instructions` path. The referenced document must be a non-empty regular file inside `~/.config/eland/agent-dispatcher/`. |
 | `~/.config/eland/jobs/config.json` | Eland | scheduled jobs: `version` (must be 1) and a `jobs` object with a `logPath` for the JSONL start/completion lifecycle log (completion rows include `exitCode`) and a `jobs` array (possibly empty) of entries with a crontab-format `schedule`, executable `executable` path, `arguments` array, and job `logPath` for stdout and stderr; `${utcTimestamp}` is interpolated at invocation time in job `logPath` and `arguments`. Missing means zero jobs; changes are watched and re-read without restarting the daemon. |
-| `~/.config/server-limits.json` | Eland | optional server limits: `version` (must be 1), `host` (`cgroup` with `memoryHigh`, `memoryMax`, `memorySwapMax`; `minAvailableMemory`), `step` (`cgroup` and `builder`, each with those memory limits plus `cpuQuotaPercent` and `tasksMax`) and `concurrency` (`maxActiveRoutes`, `maxHeavySteps`). Absent disables limits; a malformed existing file refuses daemon startup. `host.cgroup` memory limits are applied automatically at startup. See "Server limits". |
+| `~/.config/server-limits.json` | Eland | optional server limits: `version` (must be 1), `host` (`cgroup` with `memoryHigh`, `memoryMax`, `memorySwapMax`; `minAvailableMemory`), `workloadCGroups` (named profile keys, each with those memory limits plus `cpuQuotaPercent` and `tasksMax`) and `concurrency` (`maxActiveRoutes` and `limitGroups` mapping named groups to `maxActive`). Absent disables limits; a malformed existing file refuses daemon startup. `host.cgroup` memory limits are applied automatically at startup. See "Server limits". |
 | `~/.config/eland/opencode/config.json` | `eland-notify` | designated OpenCode notification session: `version` (1), `enabled`, `sessionId`, loopback `serverUrl`, `passwordFile` and `updatedAt`; written by the `designate_opencode_session` MCP tool. |
 | `~/.config/hartebeest/runtime.json` | Hartebeest | the local runtime policy: `tmpRoot`, a `binaries` block (`klipspringer`, `blesbok`, `opencode`) and ordered `childEnvironment` entries. Optional; absent means the built-in defaults. |
 

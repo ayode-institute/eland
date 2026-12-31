@@ -293,7 +293,11 @@ func (c *HartebeestController) Start(ctx context.Context, request HartebeestStar
 	argv := args
 	wrappedInScope := false
 	if c.limits != nil {
-		cgroup := c.launchCgroup(hasPlan, runDir, routePath, issue)
+		cgroup, cgroupErr := c.launchCgroup(hasPlan, runDir, routePath, issue)
+		if cgroupErr != nil {
+			logFile.Close()
+			return HartebeestResult{}, cgroupErr
+		}
 		if cgroup.HasLimits() {
 			systemdRun, lookupErr := c.systemdRunLookup()
 			if lookupErr != nil || strings.TrimSpace(systemdRun) == "" {
@@ -402,40 +406,28 @@ func (c *HartebeestController) Start(ctx context.Context, request HartebeestStar
 	}, nil
 }
 
-// launchCgroup selects the cgroup profile for one Hartebeest launch. A plan
-// launch always uses step.cgroup; a run/route uses step.builder only when its
-// current or snapshot state clearly belongs to a building/deploying state and
-// builder limits are configured. Otherwise step.cgroup applies.
-func (c *HartebeestController) launchCgroup(hasPlan bool, runDir, routePath, issue string) CgroupLimits {
-	if c == nil || c.limits == nil {
-		return CgroupLimits{}
+// launchCgroup selects the cgroup profile for one Hartebeest launch from the
+// machine-declared workloadCGroup on the current or entry state. A plan launch
+// uses the default profile. A missing configured profile fails closed.
+func (c *HartebeestController) launchCgroup(hasPlan bool, runDir, routePath, issue string) (CgroupLimits, error) {
+	if c == nil || c.limits == nil || len(c.limits.WorkloadCGroups) == 0 {
+		return CgroupLimits{}, nil
 	}
-	if !c.limits.Step.Cgroup.HasLimits() && !c.limits.Step.Builder.HasLimits() {
-		return CgroupLimits{}
-	}
-	state := ""
+	profile := DefaultWorkloadCGroup
 	if !hasPlan {
-		if snapshot, ok := readWorkflowSnapshot(runDir, issue, c.storageRoot); ok && snapshot.DecodeError == "" {
-			state = snapshot.State
+		route := strings.TrimSpace(routePath)
+		if route == "" && strings.TrimSpace(runDir) != "" {
+			route = filepath.Join(runDir, "route.accepted.json")
 		}
-		if state == "" && strings.TrimSpace(routePath) != "" {
-			if document, err := readRouteLeaseDocument(routePath); err == nil {
-				state = strings.TrimSpace(document.Entry)
-			}
-		}
-		if state == "" && strings.TrimSpace(runDir) != "" {
-			if document, err := readRouteLeaseDocument(filepath.Join(runDir, "route.accepted.json")); err == nil {
-				state = strings.TrimSpace(document.Entry)
-			}
-		}
-		if state == "" && strings.TrimSpace(runDir) != "" {
-			state, _, _, _ = latestHartebeestState(runDir)
+		if workload, _ := readDeclaredWorkloadControls(runDir, route, issue, c.storageRoot, ""); strings.TrimSpace(workload) != "" {
+			profile = strings.TrimSpace(workload)
 		}
 	}
-	if IsBuilderLaunchState(state) && c.limits.Step.Builder.HasLimits() {
-		return c.limits.Step.Builder
+	cgroup, ok := c.limits.WorkloadCGroups[profile]
+	if !ok {
+		return CgroupLimits{}, fmt.Errorf("server-limits: workloadCGroup %q is not configured", profile)
 	}
-	return c.limits.Step.Cgroup
+	return cgroup, nil
 }
 
 // wrapCgroupCommand builds the systemd-run --user --scope invocation that

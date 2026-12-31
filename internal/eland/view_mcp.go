@@ -19,7 +19,7 @@ const ViewContractVersion = "1"
 func viewToolDefinitions() []mcpTool {
 	return []mcpTool{
 		{Name: "view_schemas", Description: "Return the versioned JSON Schema documents for Eland's view read models. Oribi uses these as the source of truth for its structuredContent contract.", InputSchema: emptySchema()},
-		{Name: "get_server_limits", Description: "Return Eland's current server-limits configuration and automatic host-slice state for Oribi: presence/enabled, config path, version, host/step/builder/concurrency limits, hostSlice and hostScopeActive. Read-only; no arguments.", InputSchema: emptySchema()},
+		{Name: "get_server_limits", Description: "Return Eland's current server-limits configuration and automatic host-slice state for Oribi: presence/enabled, config path, version, host limits, named workload cgroup profiles, concurrency limit groups, hostSlice and hostScopeActive. Read-only; no arguments.", InputSchema: emptySchema()},
 		{Name: "get_live_view", Description: "Return the classified fleet live view (document, board rows, current questions).", InputSchema: emptySchema()},
 		{Name: "get_models_view", Description: "Return the models currently in use with provider, creator, model, effort, per-token prices and measured usage.", InputSchema: emptySchema()},
 		{Name: "get_issue_view", Description: "Return one issue's latest leaf document: decision, sessions, route state, telemetry, interventions, escalation and arbiter record.", InputSchema: map[string]any{"type": "object", "properties": map[string]any{"issue": map[string]any{"type": "string", "description": "Canonical owner/repository#number"}}, "required": []string{"issue"}, "additionalProperties": false}},

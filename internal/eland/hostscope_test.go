@@ -34,7 +34,7 @@ func TestHostMemoryLimitsConfiguredRequiresMemoryFields(t *testing.T) {
 	if HostMemoryLimitsConfigured(nil) {
 		t.Fatal("nil limits reported host memory limits")
 	}
-	stepOnly := mustParseServerLimits(t, `{"version":1,"step":{"cgroup":{"memoryMax":"7G"}},"concurrency":{"maxActiveRoutes":1}}`)
+	stepOnly := mustParseServerLimits(t, `{"version":1,"workloadCGroups":{"default":{"memoryMax":"7G"}},"concurrency":{"maxActiveRoutes":1}}`)
 	if HostMemoryLimitsConfigured(stepOnly) {
 		t.Fatal("step-only limits reported host memory limits")
 	}
@@ -64,7 +64,7 @@ func TestConfigureHostSliceAppliesExactPropertiesAndFailsClosed(t *testing.T) {
 	if strings.Join(called[0], "\x00") != strings.Join(want, "\x00") {
 		t.Fatalf("runner argv = %#v\nwant      %#v", called[0], want)
 	}
-	noHost := mustParseServerLimits(t, `{"version":1,"step":{"cgroup":{"memoryMax":"7G"}}}`)
+	noHost := mustParseServerLimits(t, `{"version":1,"workloadCGroups":{"default":{"memoryMax":"7G"}}}`)
 	called = nil
 	if err := ConfigureHostSlice(context.Background(), noHost, runner); err != nil {
 		t.Fatalf("step-only ConfigureHostSlice error = %v", err)
