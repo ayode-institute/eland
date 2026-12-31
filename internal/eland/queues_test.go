@@ -94,6 +94,30 @@ func TestQueuesListWorkAndDeadLetterAndMessagesInHeadOrder(t *testing.T) {
 	}
 }
 
+func TestQueuesFoldOutDiscardedDeadLetterTombstones(t *testing.T) {
+	inspector, store, _ := testQueueInspector(t)
+	ctx := context.Background()
+	records := `{"items":[{"id":"dead","seq":7,"kind":"board-transition","reason":"fatal"}]}` + "\n" +
+		`{"discarded":true,"id":"dead","seq":7}` + "\n"
+	if _, err := store.CAS("deadletter/dlq-test/@state", "", []byte(records)); err != nil {
+		t.Fatal(err)
+	}
+	list, err := inspector.Queues(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Queues) != 1 || list.Queues[0].ID != "queue:dlq-test" || list.Queues[0].DeadLetter != 0 {
+		t.Fatalf("queues = %+v, want only the work partition with no dead letters", list.Queues)
+	}
+	messages, err := inspector.QueueMessages(ctx, "deadletter:dlq-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if messages.Queue.DeadLetter != 0 || len(messages.Messages) != 0 {
+		t.Fatalf("dead-letter messages = %+v, want the discarded entry folded out", messages)
+	}
+}
+
 func TestQueuesExcludeElandLaunchQueue(t *testing.T) {
 	inspector, _, _ := testQueueInspector(t)
 	list, err := inspector.Queues(context.Background())
