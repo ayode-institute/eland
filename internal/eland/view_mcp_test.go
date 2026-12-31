@@ -22,7 +22,7 @@ import (
 
 func viewTools() []string {
 	return []string{
-		"view_schemas", "get_live_view", "get_models_view", "get_issue_view", "check_issue",
+		"view_schemas", "get_server_limits", "get_live_view", "get_models_view", "get_issue_view", "check_issue",
 		"get_questions", "get_question_history", "list_agents", "list_runs",
 		"list_interventions", "get_issue_record", "get_log", "get_history_stat",
 		"get_journal_entry", "get_issue_analysis", "get_issue_graph", "get_mcp_servers",
