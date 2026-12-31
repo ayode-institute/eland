@@ -377,6 +377,12 @@ never continuously: a dependency that reaches a terminal the wait accepts
 requeues the entry; one that closes with a different outcome suspends the entry
 with `reason: decision` and names both outcomes. A dependency with no recorded
 workflow record stays parked; Eland never infers a status it did not read.
+`depend_queue_entry` attaches the same dependency wait to an existing unfinished
+ticket without changing its ticket identity or state. A queued or suspended
+ticket becomes dependency-suspended; a ticket with a live Hartebeest process
+must be stopped first, and a dead recorded PID is cleared. When the dependency
+reaches its wake condition the scheduler requeues the ticket, and a route or run
+resumes from its journal on the normal claim path.
 
 A lease suspension is resumed by the queue once its pending keys are free, as
 long as no live Hartebeest process owns the ticket. When Hartebeest reports a
@@ -911,6 +917,7 @@ and storage root.
 | `enqueue_issue` | `issue`, `prompt_file`, `cwd`, `config`, `machine`, `state_root`; optional `title`, `description`, `context_file`, `surface_manifest`, `provider_id`, `report`, `max_duration`, `priority`, `log_path`, `operation`, `dependsOn`, `wakeWhen`, `dependency_producer`, `newAttempt`, `reopen` | Admits one issue for route authoring; on an accepted route it creates the route ticket for the same issue, and on a refusal it suspends the authoring ticket with `reason: decision`. Optional `title` and `description` are recorded on the authoring ticket as issue metadata |
 | `answer_queue_entry` | `ticket`, `decision` (`answer`, `revise`, `repair`, `disposition`); optional `answer`, `outcome`, `authorized_by`, `reason`, `decided_at`, `correlation_id` | Answers a suspended human escalation: reads `escalation.json` at `decisionRef`, binds the question and correlation, writes the decision Hartebeest accepts, and requeues the ticket with that decision file |
 | `decide_queue_entry` | `ticket`, `action` (`accept`, `cut`, `abandon`), `authorized_by`, `reason`; optional `decided_at`, `outcome`, `instructions` | Acts on a bare decision suspension (no escalation record): `accept` writes an `authorize` decision waiving `route-cycle-budget` for the current suspension and resumes; `abandon` writes an authorised `disposition` decision with a non-delivery outcome and resumes; `cut` writes a new route-authoring prompt from the current planning record, supersedes the ticket and enqueues route authoring |
+| `depend_queue_entry` | `ticket`, `dependsOn`; optional `wakeWhen` | Attaches a dependency wait to an existing unfinished ticket, preserving its ticket identity and state; a live Hartebeest process must be stopped first, and the ticket requeues when the dependency reaches the wake condition |
 | `cancel_queue_entry` | `ticket`, `actor`, `reason` | Makes one entry terminal with `outcome: cancelled` and an authorized decision; a live Hartebeest process must be stopped first |
 | `assistant_start` | `ticket`; optional `correlation_id`, `issue` | Starts or reopens an Eland-owned assistant session for an open answerable ticket; Eland resolves the question, launch context and configuration |
 | `assistant_send` | `session_id`, `text` | Sends one operator message to an assistant session, enforcing the configured turn limit |

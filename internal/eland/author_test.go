@@ -437,6 +437,33 @@ func TestMCPEnqueueIssueCreatesAnAuthoringTicket(t *testing.T) {
 	}
 }
 
+func TestMCPDependQueueEntryAttachesDependency(t *testing.T) {
+	root, _ := newRoot(t)
+	clock, now := launchClock(t)
+	controller := testController(t, root, clock, &fakeSteer{}, &fakeRegistry{}, time.Second)
+	storage := t.TempDir()
+	queue := openTestQueue(t, storage, now)
+	server := httptest.NewServer(testHandlerWithQueue(t, controller, nil, queue))
+	defer server.Close()
+	entry := enqueueRoute(t, queue, writeLaunchRoute(t, filepath.Join(t.TempDir(), "waiting.json"), "planned", []string{"delivered"}, nil), nil)
+	result := toolCall(t, server.URL, "depend_queue_entry", map[string]any{
+		"ticket": entry.Ticket, "dependsOn": "owner/project#2",
+	})
+	if result.IsError {
+		t.Fatalf("depend_queue_entry failed: %s", string(result.Content[0].Text))
+	}
+	var attached LaunchEntry
+	if err := json.Unmarshal(result.StructuredContent, &attached); err != nil {
+		t.Fatal(err)
+	}
+	if attached.Ticket != entry.Ticket || attached.Status != LaunchStatusSuspended || attached.Suspension == nil ||
+		attached.Suspension.Reason != SuspensionDependency || attached.Suspension.Dependency == nil ||
+		attached.Suspension.Dependency.DependsOn != "owner/project#2" ||
+		attached.Suspension.Dependency.WakeWhen != WakeWhenTerminal {
+		t.Fatalf("attached entry = %+v", attached)
+	}
+}
+
 func TestMCPEnqueueDependencyProducerTemplate(t *testing.T) {
 	root, _ := newRoot(t)
 	clock, now := launchClock(t)

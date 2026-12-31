@@ -9,6 +9,7 @@ package eland
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -377,6 +378,105 @@ func TestEnqueueDependencyAutoEnqueuesRoutePathProducer(t *testing.T) {
 	}
 	if waiting.Status != LaunchStatusSuspended || waiting.Suspension == nil || waiting.Suspension.Reason != SuspensionDependency {
 		t.Fatalf("waiting ticket = %+v", waiting)
+	}
+}
+
+func TestAttachDependencyParksExistingTicketAndRequeues(t *testing.T) {
+	storage := t.TempDir()
+	clock, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	routePath := writeLaunchRoute(t, filepath.Join(t.TempDir(), "waiting.json"), "planned", []string{"delivered"}, nil)
+	entry := enqueueRoute(t, queue, routePath, nil)
+	attached, err := queue.AttachDependency(entry.Ticket, "owner/project#9", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if attached.Ticket != entry.Ticket || attached.Status != LaunchStatusSuspended || attached.Suspension == nil ||
+		attached.Suspension.Reason != SuspensionDependency || attached.Suspension.Dependency == nil ||
+		attached.Suspension.Dependency.DependsOn != "owner/project#9" ||
+		attached.Suspension.Dependency.WakeWhen != WakeWhenTerminal {
+		t.Fatalf("attached ticket = %+v", attached)
+	}
+	if attached.State != entry.State || attached.StateKind != entry.StateKind || attached.PID != 0 {
+		t.Fatalf("attached state = %q/%q pid=%d, want preserved %q/%q and pid 0", attached.State, attached.StateKind, attached.PID, entry.State, entry.StateKind)
+	}
+	if claimed, ok, err := queue.ClaimNext(*clock, map[string]bool{}); err != nil || ok {
+		t.Fatalf("dependency-suspended ticket was claimed: %+v ok=%t err=%v", claimed, ok, err)
+	}
+	moved := queue.EvaluateDependencies(func(ref string) (string, string, bool, error) {
+		if ref != "owner/project#9" {
+			return "", "", false, nil
+		}
+		return LaunchStatusTerminal, OutcomeDelivered, true, nil
+	})
+	if len(moved) != 1 || moved[0] != entry.Ticket {
+		t.Fatalf("moved = %v, want ticket %d", moved, entry.Ticket)
+	}
+	got := queue.entries[entry.Ticket]
+	if got.Status != LaunchStatusQueued || got.Suspension != nil || got.Ticket != entry.Ticket || got.Path != routePath {
+		t.Fatalf("requeued ticket = %+v", got)
+	}
+	claimed, ok, err := queue.ClaimNext(*clock, map[string]bool{})
+	if err != nil || !ok || claimed.Ticket != entry.Ticket || claimed.Path != routePath {
+		t.Fatalf("claim = %+v ok=%t err=%v, want requeued ticket %d", claimed, ok, err, entry.Ticket)
+	}
+}
+
+func TestAttachDependencyRejectsLiveSelfAndTerminalTickets(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	routePath := writeLaunchRoute(t, filepath.Join(t.TempDir(), "waiting.json"), "planned", []string{"delivered"}, nil)
+	entry := enqueueRouteForIssue(t, queue, routePath, "owner/project#1", nil)
+	if _, err := queue.AttachDependency(entry.Ticket, "owner/project#1", ""); err == nil || !strings.Contains(err.Error(), "names the entry itself") {
+		t.Fatalf("self issue dependency error = %v", err)
+	}
+	if _, err := queue.AttachDependency(entry.Ticket, fmt.Sprintf("ticket:%d", entry.Ticket), ""); err == nil || !strings.Contains(err.Error(), "names the entry itself") {
+		t.Fatalf("self ticket dependency error = %v", err)
+	}
+	queue.MarkRunning(entry.Ticket, os.Getpid(), "planned", StateKindWork)
+	if _, err := queue.AttachDependency(entry.Ticket, "owner/project#9", ""); err == nil || !strings.Contains(err.Error(), "live Hartebeest process") {
+		t.Fatalf("live ticket dependency error = %v", err)
+	}
+	if got := queue.entries[entry.Ticket]; got.Status != LaunchStatusRunning || got.Suspension != nil {
+		t.Fatalf("live ticket changed: %+v", got)
+	}
+	queue.MarkRunning(entry.Ticket, 999999999, "planned", StateKindWork)
+	attached, err := queue.AttachDependency(entry.Ticket, "owner/project#9", OutcomeDelivered)
+	if err != nil {
+		t.Fatalf("dead recorded pid refused: %v", err)
+	}
+	if attached.PID != 0 || attached.Suspension == nil || attached.Suspension.Dependency == nil ||
+		attached.Suspension.Dependency.WakeWhen != OutcomeDelivered {
+		t.Fatalf("attached ticket = %+v", attached)
+	}
+	if _, err := queue.AttachDependency(9999, "owner/project#9", ""); err == nil || !strings.Contains(err.Error(), "no queue entry") {
+		t.Fatalf("missing ticket dependency error = %v", err)
+	}
+	queue.MarkTerminal(entry.Ticket, "closed", StateKindTerminal,
+		LaunchTerminal{Outcome: OutcomeDelivered, Delivered: true, DecidedAt: "2026-12-31T20:00:00Z"}, now())
+	if _, err := queue.AttachDependency(entry.Ticket, "owner/project#9", ""); err == nil || !strings.Contains(err.Error(), "already terminal") {
+		t.Fatalf("terminal ticket dependency error = %v", err)
+	}
+}
+
+func TestAttachDependencyReplacesPriorSuspension(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	queue := openTestQueue(t, storage, now)
+	routePath := writeLaunchRoute(t, filepath.Join(t.TempDir(), "waiting.json"), "planned", []string{"delivered"}, nil)
+	entry := enqueueRoute(t, queue, routePath, nil)
+	queue.MarkSuspended(entry.Ticket, 0, "planned", StateKindWork, LaunchSuspension{
+		Reason: SuspensionFailure, Finding: "earlier stop",
+	})
+	attached, err := queue.AttachDependency(entry.Ticket, "owner/project#9", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if attached.Status != LaunchStatusSuspended || attached.Suspension == nil ||
+		attached.Suspension.Reason != SuspensionDependency || attached.Suspension.Dependency == nil ||
+		attached.Suspension.Finding != "" {
+		t.Fatalf("attached ticket = %+v", attached)
 	}
 }
 
