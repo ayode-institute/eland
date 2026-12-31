@@ -31,6 +31,37 @@ func viewTools() []string {
 	}
 }
 
+func TestLiveViewSchemaAllowsNullRouteProgressArrays(t *testing.T) {
+	schemas, ok := viewSchemas()["schemas"].(map[string]any)
+	if !ok {
+		t.Fatal("view schemas missing")
+	}
+	live, ok := schemas["get_live_view"].(map[string]any)
+	if !ok {
+		t.Fatal("get_live_view schema missing")
+	}
+	rows := live["properties"].(map[string]any)["rows"].(map[string]any)
+	properties := rows["items"].(map[string]any)["properties"].(map[string]any)
+	for _, name := range []string{"RouteProgress", "RouteProgressCounts"} {
+		types, ok := properties[name].(map[string]any)["type"].([]string)
+		if !ok {
+			t.Fatalf("%s type is not a type list", name)
+		}
+		hasArray, hasNull := false, false
+		for _, kind := range types {
+			switch kind {
+			case "array":
+				hasArray = true
+			case "null":
+				hasNull = true
+			}
+		}
+		if !hasArray || !hasNull {
+			t.Fatalf("%s types = %v, want array and null", name, types)
+		}
+	}
+}
+
 func TestMCPListsViewToolsAndSchemas(t *testing.T) {
 	names := map[string]bool{}
 	for _, tool := range mcpTools() {
