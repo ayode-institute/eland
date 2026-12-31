@@ -181,12 +181,13 @@ func TestWrapCgroupCommandArgv(t *testing.T) {
 	limits := mustParseServerLimits(t, exampleServerLimits)
 	args := []string{"run", "--route", "/tmp/route.accepted.json", "--accept", "evidence"}
 	binary, argv := wrapCgroupCommand("/usr/bin/systemd-run", "/usr/bin/hartebeest", args,
-		limits.Step.Cgroup, "eland-hartebeest-run-fixture-1-2")
+		limits.Step.Cgroup, "eland-hartebeest-run-fixture-1-2", HostSliceName)
 	if binary != "/usr/bin/systemd-run" {
 		t.Fatalf("binary = %q", binary)
 	}
 	want := []string{
 		"--user", "--scope", "--quiet",
+		"--slice=eland.slice",
 		"--unit=eland-hartebeest-run-fixture-1-2",
 		"--property=MemoryHigh=5G",
 		"--property=MemoryMax=7G",
@@ -375,18 +376,21 @@ exit 0
 	}
 	argsBody := waitForFileContains(t, systemdArgsPath, "evidence", 2*time.Second)
 	lines := strings.Split(strings.TrimSpace(argsBody), "\n")
-	if len(lines) < 6 || lines[0] != "--user" || lines[1] != "--scope" || lines[2] != "--quiet" {
+	if len(lines) < 7 || lines[0] != "--user" || lines[1] != "--scope" || lines[2] != "--quiet" {
 		t.Fatalf("systemd-run argv prefix = %#v", lines)
 	}
-	if !strings.HasPrefix(lines[3], "--unit=eland-hartebeest-resume-") {
-		t.Fatalf("unit argument = %q", lines[3])
+	if lines[3] != "--slice=eland.slice" {
+		t.Fatalf("slice argument = %q, want --slice=eland.slice", lines[3])
+	}
+	if !strings.HasPrefix(lines[4], "--unit=eland-hartebeest-resume-") {
+		t.Fatalf("unit argument = %q", lines[4])
 	}
 	wantProperties := map[string]bool{
 		"--property=MemoryHigh=5G": false, "--property=MemoryMax=7G": false,
 		"--property=MemorySwapMax=1G": false, "--property=CPUQuota=400%": false,
 		"--property=TasksMax=512": false,
 	}
-	for _, line := range lines[4:] {
+	for _, line := range lines[5:] {
 		if _, ok := wantProperties[line]; ok {
 			wantProperties[line] = true
 		}

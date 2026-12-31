@@ -33,6 +33,28 @@ func TestRunRefusesMalformedServerLimits(t *testing.T) {
 	}
 }
 
+func TestRunRefusesHostLimitsWithoutSystemdRun(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "server-limits.json")
+	body := `{"version":1,"host":{"cgroup":{"memoryHigh":"40G","memoryMax":"48G","memorySwapMax":"8G"}}}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ELAND_HOST_SCOPE_ACTIVE", "")
+	t.Setenv("PATH", t.TempDir())
+	oldArgs := os.Args
+	oldCommandLine := flag.CommandLine
+	defer func() {
+		os.Args = oldArgs
+		flag.CommandLine = oldCommandLine
+	}()
+	flag.CommandLine = flag.NewFlagSet("eland", flag.ContinueOnError)
+	flag.CommandLine.SetOutput(io.Discard)
+	os.Args = []string{"eland", "--server-limits", path}
+	if code := run(); code != 2 {
+		t.Fatalf("run() = %d, want 2 when host limits are configured and systemd-run is unavailable", code)
+	}
+}
+
 func TestStripOpenCodeEnvironment(t *testing.T) {
 	t.Setenv("OPENCODE_SESSION_ID", "ses_fixture")
 	t.Setenv("OPENCODE", "1")

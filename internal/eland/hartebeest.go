@@ -304,7 +304,11 @@ func (c *HartebeestController) Start(ctx context.Context, request HartebeestStar
 				return HartebeestResult{}, fmt.Errorf("server limits are configured but systemd-run is unavailable: %v", lookupErr)
 			}
 			unit := newHartebeestSystemdUnit(mode, target, time.Now())
-			commandLine, argv = wrapCgroupCommand(systemdRun, c.binary, args, cgroup, unit)
+			slice := ""
+			if HostMemoryLimitsConfigured(c.limits) {
+				slice = HostSliceName
+			}
+			commandLine, argv = wrapCgroupCommand(systemdRun, c.binary, args, cgroup, unit, slice)
 			wrappedInScope = true
 		}
 	}
@@ -439,8 +443,11 @@ func (c *HartebeestController) launchCgroup(hasPlan bool, runDir, routePath, iss
 // execs the command rather than forking a daemon, so exec.Cmd's PID remains the
 // Hartebeest PID; stdout/stderr, working directory, environment and arguments
 // are preserved.
-func wrapCgroupCommand(systemdRun, binary string, args []string, cgroup CgroupLimits, unit string) (string, []string) {
+func wrapCgroupCommand(systemdRun, binary string, args []string, cgroup CgroupLimits, unit, slice string) (string, []string) {
 	argv := []string{"--user", "--scope", "--quiet"}
+	if value := strings.TrimSpace(slice); value != "" {
+		argv = append(argv, "--slice="+value)
+	}
 	if name := strings.TrimSpace(unit); name != "" {
 		argv = append(argv, "--unit="+name)
 	}
