@@ -71,6 +71,7 @@ type mcpHandler struct {
 	queues      *QueueInspector
 	limits      *ServerLimits
 	limitsPath  string
+	cgroupUsage *cgroupUsageSampler
 }
 
 type jsonRPCRequest struct {
@@ -141,7 +142,11 @@ func NewMCPHandlerWithQueues(controller *Controller, hartebeest *HartebeestContr
 // server-limits configuration and its source path attached for the read-only
 // get_server_limits view tool.
 func NewMCPHandlerWithQueuesAndLimits(controller *Controller, hartebeest *HartebeestController, launchQueue *LaunchQueue, assistant *AssistantService, jobs *jobspkg.Scheduler, queues *QueueInspector, limits *ServerLimits, limitsPath string) http.Handler {
-	server := &mcpHandler{controller: controller, hartebeest: hartebeest, launchQueue: launchQueue, assistant: assistant, jobs: jobs, queues: queues, limits: limits, limitsPath: limitsPath}
+	server := &mcpHandler{
+		controller: controller, hartebeest: hartebeest, launchQueue: launchQueue,
+		assistant: assistant, jobs: jobs, queues: queues, limits: limits,
+		limitsPath: limitsPath, cgroupUsage: newCgroupUsageSampler(defaultCgroupRoot),
+	}
 	if controller != nil && controller.monitor != nil {
 		server.view = viewpkg.NewService(controller.monitor.cfg.Root, controller.monitor.cfg.StorageRoot)
 	}
