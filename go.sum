@@ -1,7 +1,7 @@
 github.com/ayode-institute/kudu v0.7.0 h1:qzDmiS7PuIs7S6i5XqpgUHW4LMRoL0DcZUs+xRfW9g0=
 github.com/ayode-institute/kudu v0.7.0/go.mod h1:n0telULcjldt0C89DYcq45pHPPYv6fR2Nw7fFlo+Gdg=
-github.com/ayode-institute/nyala v0.0.0-20261230031352-faedcd85a5d5 h1:nvSj7ZPNdr4FRkjPVG1pGAkpkrw7uXzxUQCb6ZLMGVw=
-github.com/ayode-institute/nyala v0.0.0-20261230031352-faedcd85a5d5/go.mod h1:ZJXUAMLpSJ1jILry3B7ZeJ8h5fHzzCD5XH8GB4X0zX4=
+github.com/ayode-institute/nyala v0.0.0-20261231162840-75f968d99961 h1:WDxAtZMxvM5N5M8AE22BjxAuttSrsPFgGmRLSGZhKrQ=
+github.com/ayode-institute/nyala v0.0.0-20261231162840-75f968d99961/go.mod h1:ZJXUAMLpSJ1jILry3B7ZeJ8h5fHzzCD5XH8GB4X0zX4=
 github.com/clipperhouse/uax29/v2 v2.2.0 h1:ChwIKnQN3kcZteTXMgb1wztSgaU+ZemkgWdohwgs8tY=
 github.com/clipperhouse/uax29/v2 v2.2.0/go.mod h1:EFJ2TJMRUaplDxHKj1qAEhCtQPW2tJSwu5BF98AuoVM=
 github.com/mattn/go-runewidth v0.0.21 h1:jJKAZiQH+2mIinzCJIaIG9Be1+0NR+5sz/lYEEjdM8w=
