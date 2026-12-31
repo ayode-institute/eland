@@ -218,7 +218,7 @@ func serverLimitsSchema() map[string]any {
 		}),
 		"hostSlice":       map[string]any{"type": "string"},
 		"hostScopeActive": map[string]any{"type": "boolean"},
-		"cgroupUsage": objectSchema([]string{"available", "reason", "readAt", "host", "workloadCGroups"}, map[string]any{
+		"cgroupUsage": objectSchema([]string{"available", "host", "workloadCGroups"}, map[string]any{
 			"available": map[string]any{"type": "boolean"},
 			"reason":    map[string]any{"type": "string"},
 			"readAt":    map[string]any{"type": "string"},
