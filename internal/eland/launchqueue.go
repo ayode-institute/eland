@@ -56,12 +56,14 @@ const (
 // Suspension reasons describe why execution is halted in the current state.
 // They are never machine states.
 const (
-	SuspensionQuestion   = "question"
-	SuspensionDecision   = "decision"
-	SuspensionFailure    = "failure"
-	SuspensionLease      = "lease"
-	SuspensionDependency = "dependency"
-	SuspensionCompletion = "completion"
+	SuspensionQuestion    = "question"
+	SuspensionDecision    = "decision"
+	SuspensionFailure     = "failure"
+	SuspensionLease       = "lease"
+	SuspensionDependency  = "dependency"
+	SuspensionCompletion  = "completion"
+	SuspensionIdleTimeout = "idle-timeout"
+	SuspensionMaxDuration = "max-duration"
 )
 
 // Terminal outcomes. Only delivered means the goal was achieved; every other
@@ -228,10 +230,15 @@ func validOutcome(outcome string) bool {
 func validSuspensionReason(reason string) bool {
 	switch reason {
 	case SuspensionQuestion, SuspensionDecision, SuspensionFailure,
-		SuspensionLease, SuspensionDependency, SuspensionCompletion:
+		SuspensionLease, SuspensionDependency, SuspensionCompletion,
+		SuspensionIdleTimeout, SuspensionMaxDuration:
 		return true
 	}
 	return false
+}
+
+func watchdogSuspensionReason(reason string) bool {
+	return reason == SuspensionIdleTimeout || reason == SuspensionMaxDuration
 }
 
 func validStateKind(kind string) bool {
@@ -1602,6 +1609,116 @@ func (q *LaunchQueue) MarkSuspended(ticket uint64, pid int, state, stateKind str
 		return
 	}
 	q.markSuspendedLocked(&entry, pid, state, stateKind, suspension, "suspended")
+}
+
+// ActiveEntryForIssue returns the newest non-terminal queue ticket serving one
+// issue, preferring the running ticket over queued/suspended history.
+func (q *LaunchQueue) ActiveEntryForIssue(issue string) (LaunchEntry, bool) {
+	issue = strings.TrimSpace(issue)
+	if issue == "" {
+		return LaunchEntry{}, false
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	var best LaunchEntry
+	found := false
+	for _, entry := range q.entries {
+		if terminalLaunchStatus(entry.Status) || strings.TrimSpace(entry.Issue) == "" {
+			continue
+		}
+		if !records.SameIssue(entry.Issue, issue) {
+			continue
+		}
+		better := !found || entry.Ticket > best.Ticket
+		if found && entry.Status == LaunchStatusRunning && best.Status != LaunchStatusRunning {
+			better = true
+		}
+		if better {
+			best, found = entry, true
+		}
+	}
+	return best, found
+}
+
+// LaunchDeadline reports the ticket's hard maxDuration deadline from the start
+// of its current attempt. No maxDuration or unparseable start means no deadline.
+func LaunchDeadline(entry LaunchEntry) (time.Time, bool) {
+	if strings.TrimSpace(entry.MaxDuration) == "" {
+		return time.Time{}, false
+	}
+	limit, err := time.ParseDuration(strings.TrimSpace(entry.MaxDuration))
+	if err != nil || limit <= 0 {
+		return time.Time{}, false
+	}
+	base := entry.StartedAt
+	if strings.TrimSpace(base) == "" {
+		base = entry.LastAttemptAt
+	}
+	started, ok := parseInstant(base)
+	if !ok {
+		return time.Time{}, false
+	}
+	return started.Add(limit), true
+}
+
+// SuspendWatchdog parks the active ticket for an issue with the structured
+// watchdog reason (idle-timeout or max-duration). It keeps the ticket's PID so
+// the scheduler does not mistake the still-exiting Hartebeest process for a
+// brand-new running attempt; the watchdog-stop action makes the scheduler
+// preserve this suspension until Hartebeest's workflow record catches up.
+func (q *LaunchQueue) SuspendWatchdog(issue, step, reason, detail string, at time.Time) (uint64, bool) {
+	if !validSuspensionReason(reason) {
+		return 0, false
+	}
+	if at.IsZero() {
+		at = q.now()
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	defer q.projectLocked()
+	entry, ok := q.activeEntryForIssueLocked(issue)
+	if !ok {
+		return 0, false
+	}
+	state, kind := entry.State, entry.StateKind
+	if strings.TrimSpace(state) == "" {
+		state, kind = step, StateKindWork
+	}
+	if strings.TrimSpace(kind) == "" {
+		kind = StateKindWork
+	}
+	suspension := LaunchSuspension{Reason: reason, Since: at.UTC().Format(time.RFC3339Nano), Finding: detail}
+	q.markSuspendedLocked(&entry, entry.PID, state, kind, suspension, "watchdog-stop")
+	if updated, ok := q.entries[entry.Ticket]; ok && updated.Status == LaunchStatusSuspended &&
+		updated.Suspension != nil && updated.Suspension.Reason == reason {
+		return entry.Ticket, true
+	}
+	return 0, false
+}
+
+func (q *LaunchQueue) activeEntryForIssueLocked(issue string) (LaunchEntry, bool) {
+	issue = strings.TrimSpace(issue)
+	if issue == "" {
+		return LaunchEntry{}, false
+	}
+	var best LaunchEntry
+	found := false
+	for _, entry := range q.entries {
+		if terminalLaunchStatus(entry.Status) || strings.TrimSpace(entry.Issue) == "" {
+			continue
+		}
+		if !records.SameIssue(entry.Issue, issue) {
+			continue
+		}
+		better := !found || entry.Ticket > best.Ticket
+		if found && entry.Status == LaunchStatusRunning && best.Status != LaunchStatusRunning {
+			better = true
+		}
+		if better {
+			best, found = entry, true
+		}
+	}
+	return best, found
 }
 
 func (q *LaunchQueue) markSuspendedLocked(entry *LaunchEntry, pid int, state, stateKind string, suspension LaunchSuspension, action string) {
@@ -3008,12 +3125,20 @@ func (s *LaunchScheduler) applyLiveSnapshot(entry LaunchEntry, pid int, now time
 	}
 	snapshot, ok := readWorkflowSnapshot(entry.RunDir, entry.Issue, s.queue.storageRoot)
 	if !ok || !workflowSnapshotBelongsToEntry(entry, snapshot) {
-		if entry.Status != LaunchStatusRunning {
+		if entry.Status != LaunchStatusRunning && !watchdogPreservesSuspension(entry, snapshot) {
 			s.queue.MarkRunning(entry.Ticket, pid, entry.State, entry.StateKind)
 		}
 		return
 	}
 	s.applyWorkflowSnapshot(entry, snapshot, pid, now)
+}
+
+// watchdogPreservesSuspension keeps a structured watchdog suspension until the
+// writer's workflow record catches up with the same stop.
+func watchdogPreservesSuspension(entry LaunchEntry, snapshot workflowSnapshot) bool {
+	return entry.Status == LaunchStatusSuspended && entry.Action == "watchdog-stop" &&
+		entry.Suspension != nil && watchdogSuspensionReason(entry.Suspension.Reason) &&
+		snapshot.Status == LaunchStatusRunning
 }
 
 // ticketAttemptBoundary is the later of a ticket's request time and its latest
@@ -3448,6 +3573,9 @@ func (s *LaunchScheduler) settleExited(entry LaunchEntry, now time.Time) {
 // (a question refusal at a terminal state), and that ticket stays suspended and
 // resumable.
 func (s *LaunchScheduler) applyWorkflowSnapshot(entry LaunchEntry, snapshot workflowSnapshot, pid int, now time.Time) {
+	if watchdogPreservesSuspension(entry, snapshot) {
+		return
+	}
 	switch snapshot.Status {
 	case LaunchStatusRunning:
 		if pid == 0 {

@@ -209,13 +209,16 @@ A suspension is a nested object, never a state:
 }
 ```
 
-The reasons are `question`, `decision`, `failure`, `lease`, `dependency` and
-`completion`. A lease suspension carries `lease.pending`, `lease.heldBy`,
-`lease.expiresAt` and `lease.retryCount`; a dependency suspension carries
-`dependency.dependsOn` and `dependency.wakeWhen`. A `question`, `decision` or
-`completion` suspension waits for an authorised decision; a `failure` suspension
-waits for an operator unless its Hartebeest stop is a transient infrastructure
-failure, which the daemon watchdog may auto-resume; a `lease` or `dependency`
+The reasons are `question`, `decision`, `failure`, `lease`, `dependency`,
+`completion`, `idle-timeout` and `max-duration`. A lease suspension carries
+`lease.pending`, `lease.heldBy`, `lease.expiresAt` and `lease.retryCount`; a
+dependency suspension carries `dependency.dependsOn` and
+`dependency.wakeWhen`. A `question`, `decision` or `completion` suspension
+waits for an authorised decision; a `failure` suspension waits for an operator
+unless its Hartebeest stop is a transient infrastructure failure, which the
+daemon watchdog may auto-resume; `idle-timeout` and `max-duration` are
+structured watchdog stops (semantic progress timeout / route hard deadline)
+that remain suspended until an operator acts; a `lease` or `dependency`
 suspension is resumed by the queue when the condition clears.
 
 ### Daemon-owned transient recovery
@@ -787,24 +790,27 @@ collection, and terminal ticket history is transferred to `logs/leases.jsonl`.
 
 ## Health rule
 
-Eland classifies a working heartbeat as stalled when the agent has made no
-model/tool progress:
+Eland classifies an instance from Hartebeest's semantic progress snapshot
+(`state/progress.json`) when fresh, falling back to liveness when it is absent:
 
-- `liveness.json.verdict` (or legacy `@liveness.verdict`) `== "working"` with
-  `lastProgressAt` (or `idleMs` when the timestamp is absent) no older than
-  `--progress-stale-after` (default 20 minutes) → **healthy**. The liveness row
-  timestamp is only the process heartbeat, not proof of agent progress.
-- `liveness.json.verdict == "working"` with progress older than
-  `--progress-stale-after` → **stalled**, even while liveness heartbeats
-  continue.
+- A fresh progress record with an open tool inside its `toolTimeoutMs` budget
+  → **healthy** even while the model stream is silent and `lastProgressAt` is
+  old; a tool past its budget → **stalled**.
+- With no open tool, semantic progress (`changed artifacts`, completed tool
+  calls, completed turns, transitions) older than `--progress-stale-after`
+  (default 20 minutes) → **stalled**, even while liveness heartbeats/stream
+  frames continue.
+- A `maxDurationAt` deadline already reached → **stalled** as a route
+  `max-duration` stop, even while otherwise healthy.
 - `liveness.json.verdict == "paused"` → **paused**; a deliberate pause holds the
   instance and never triggers a wake.
-- `liveness.json.verdict == "stalled"` → **stalled**.
-- `liveness.json.verdict == "dead"` → **dead**.
+- `liveness.json.verdict == "dead"` (or legacy `stalled`) → **dead** /
+  **stalled**.
 - A fresh `supervision.json.alive == false` → **dead**, even if the liveness
   snapshot says otherwise.
-- A missing liveness record, a stale record, or an unknown verdict →
-  **unobservable**.
+- Without a progress record, a working liveness row older than
+  `--progress-stale-after` → **stalled**; a missing record, stale record, or
+  unknown verdict → **unobservable**.
 
 A snapshot is stale after `--stale-after` (default 40 s, four 10-second
 publications). Supervision is the independent death gate; liveness is the stuck
@@ -812,6 +818,23 @@ signal. `alive:true` alone does not prove the agent is working.
 
 A dead instance is logged but never woken. An unobservable instance is logged
 once and left alone; Eland does not guess or restart it.
+
+## Hard watchdog rule
+
+When a launch queue is available Eland attaches a watchdog:
+
+- Soft threshold: `stalled` still wakes through `hartebeest steer` on the
+  `--wake-cooldown` cadence.
+- Hard threshold: semantic idle beyond `--stop-stale-after` (default 30 minutes)
+  or an open tool beyond its tool budget writes `<state-dir>/watchdog.json`,
+  stops the live step (`hartebeest stop --ready-file`), and suspends the active
+  queue ticket with reason `idle-timeout` and the semantic detail/`progressSeq`.
+- Route deadline: the ticket's `startedAt + maxDuration` is a hard deadline;
+  reaching it stops and suspends with reason `max-duration` even while the step
+  is healthy and making progress.
+- Every escalation appends a `watchdog-suspended` or `watchdog-stop-failed`
+  `@interventions` row carrying the progress kind/detail, open tool age,
+  `progressSeq`, stop outcome and suspended ticket.
 
 ## Wake rule
 
@@ -1131,8 +1154,9 @@ verification command. It exits `0` pass, `1` findings, `2` usage/indeterminate;
 | `--listen` | `127.0.0.1:18090` | MCP HTTP listener; empty disables MCP |
 | `--interval` | `30s` | scan cadence |
 | `--stale-after` | `40s` | age after which a liveness/supervision row is unobservable |
-| `--progress-stale-after` | `20m` | age of `lastProgressAt` after which a working liveness record is classified stalled |
-| `--wake-cooldown` | `10m` | minimum interval between wakes for one stuck instance |
+| `--progress-stale-after` | `20m` | age of semantic `lastProgressAt` after which a working instance is classified stalled |
+| `--stop-stale-after` | `30m` | hard semantic-idle threshold after which the monitor stops the live step and suspends its ticket |
+| `--wake-cooldown` | `10m` | minimum interval between wakes or hard-enforcement attempts for one stuck instance |
 | `--command-timeout` | `15s` | timeout for one Hartebeest `steer`, pause/resume or status command |
 | `--hartebeest` | `hartebeest` | Hartebeest executable used for plan, run, resume, steer, pause/resume, status and stop |
 | `--assistant-config` | `~/.config/eland/assistant.json` | optional assistant session configuration; empty disables assistant sessions |

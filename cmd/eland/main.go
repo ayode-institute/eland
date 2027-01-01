@@ -72,6 +72,7 @@ func run() int {
 	interval := flag.Duration("interval", 30*time.Second, "how often to scan _live")
 	staleAfter := flag.Duration("stale-after", 40*time.Second, "age after which a liveness or supervision row is unobservable")
 	progressStaleAfter := flag.Duration("progress-stale-after", eland.DefaultProgressStaleAfter, "age of lastProgressAt after which a working liveness record is classified stalled")
+	stopStaleAfter := flag.Duration("stop-stale-after", eland.DefaultStopStaleAfter, "age of semantic progress after which the monitor stops the live step and suspends its ticket")
 	cooldown := flag.Duration("wake-cooldown", 10*time.Minute, "minimum interval between wakes for one stuck instance")
 	commandTimeout := flag.Duration("command-timeout", 15*time.Second, "timeout for one Hartebeest steer or pause/resume command")
 	startGrace := flag.Duration("start-grace", 2*time.Second, "how long start_instance waits before reporting the Hartebeest process started")
@@ -203,6 +204,7 @@ func run() int {
 		Interval:           *interval,
 		StaleAfter:         *staleAfter,
 		ProgressStaleAfter: *progressStaleAfter,
+		StopStaleAfter:     *stopStaleAfter,
 		Cooldown:           *cooldown,
 		Steer:              eland.HartebeestSteerer{Binary: *hartebeest, Timeout: *commandTimeout},
 		Registry:           eland.SassabyRegistry{},
@@ -245,11 +247,6 @@ func run() int {
 		}
 		jobsScheduler.Tick(ctx)
 		go jobsScheduler.Run(ctx)
-	}
-	// Populate the first snapshot before the MCP listener accepts a request; the
-	// monitor ticker then continues from the same state.
-	if err := monitor.Scan(ctx); err != nil {
-		log.Printf("eland: initial scan: %v", err)
 	}
 	leaseRoot := *leaseStoreRoot
 	if leaseRoot == "" {
@@ -336,6 +333,14 @@ func run() int {
 			go scheduler.Run(ctx)
 		}
 		log.Printf("eland: launch queue enabled at %s", queue.Path())
+	}
+	if queue != nil {
+		monitor.SetWatchdog(eland.NewQueueWatchdog(queue, eland.HartebeestStopper{Binary: *hartebeest, Timeout: *stopTimeout}, time.Now, log.Default()))
+	}
+	// Populate the first snapshot after the watchdog is wired, before the MCP
+	// listener accepts a request; the monitor ticker then continues from it.
+	if err := monitor.Scan(ctx); err != nil {
+		log.Printf("eland: initial scan: %v", err)
 	}
 	if *once {
 		if queue != nil && scheduler != nil {

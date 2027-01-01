@@ -22,6 +22,14 @@ import (
 // after which a fresh working liveness heartbeat is classified stalled.
 const DefaultProgressStaleAfter = 20 * time.Minute
 
+// DefaultStopStaleAfter is the hard threshold after which a stalled instance is
+// stopped and its ticket suspended instead of merely woken.
+const DefaultStopStaleAfter = 30 * time.Minute
+
+// DefaultToolTimeout bounds one open tool call when the progress record carries
+// no explicit per-state/tool budget.
+const DefaultToolTimeout = time.Hour
+
 // Config is the complete Eland configuration. There is deliberately no run-tree
 // or ready-file discovery: the Sassaby root and the optional storage root are the
 // only inputs.
@@ -31,14 +39,19 @@ type Config struct {
 	Interval           time.Duration
 	StaleAfter         time.Duration
 	ProgressStaleAfter time.Duration
+	StopStaleAfter     time.Duration
 	Cooldown           time.Duration
-	Steer              Steerer
-	Registry           Registry
-	Clock              func() time.Time
-	Host               string
-	Run                string
-	WakeText           func(step string, idle time.Duration) string
-	Logger             *log.Logger
+	// Watchdog performs hard enforcement: stop the live step and suspend the
+	// queue ticket for idle-timeout or max-duration. Nil preserves wake-only
+	// behaviour (tests and older callers).
+	Watchdog Watchdog
+	Steer    Steerer
+	Registry Registry
+	Clock    func() time.Time
+	Host     string
+	Run      string
+	WakeText func(step string, idle time.Duration) string
+	Logger   *log.Logger
 	// OnTick runs after each scan, for host work that must be re-asserted rather
 	// than started once: the queue worker must be brought back if it dies, and a
 	// startup-only ensure would leave a host that looks healthy with nothing
@@ -72,45 +85,59 @@ type instanceState struct {
 	controlState    string
 	controlPending  []string
 
+	progressSeq        uint64
+	lastProgressKind   string
+	lastProgressDetail string
+	openTool           string
+	openToolAgeMs      int64
+	timeoutAt          string
+
 	lastVerdict Verdict
 	lastWake    time.Time
+	lastEnforce time.Time
 }
 
 // InstanceState is one instance in a monitor snapshot.
 type InstanceState struct {
-	LiveKey          string                  `json:"liveKey,omitempty"`
-	Leaf             string                  `json:"leaf"`
-	Issue            string                  `json:"issue"`
-	Step             string                  `json:"step"`
-	Instance         string                  `json:"instance"`
-	Agent            string                  `json:"agent"`
-	ReadyFile        string                  `json:"readyFile,omitempty"`
-	TargetRun        string                  `json:"targetRun,omitempty"`
-	TargetHost       string                  `json:"targetHost,omitempty"`
-	TargetPID        int                     `json:"targetPid,omitempty"`
-	SupervisorPID    int                     `json:"supervisorPid,omitempty"`
-	State            string                  `json:"state,omitempty"`
-	SessionID        string                  `json:"sessionId,omitempty"`
-	Model            *ModelRef               `json:"model,omitempty"`
-	Verdict          string                  `json:"verdict"`
-	IdleMs           int64                   `json:"idleMs"`
-	LastProgress     string                  `json:"lastProgressAt,omitempty"`
-	LivenessTS       string                  `json:"livenessTs,omitempty"`
-	Supervision      string                  `json:"supervisionTs,omitempty"`
-	StateDir         string                  `json:"stateDir,omitempty"`
-	StateSource      string                  `json:"stateSource,omitempty"`
-	LastAction       string                  `json:"lastAction,omitempty"`
-	LastActionAt     string                  `json:"lastActionAt,omitempty"`
-	LastOutcome      string                  `json:"lastOutcome,omitempty"`
-	LastMessage      string                  `json:"lastMessage,omitempty"`
-	CooldownMs       int64                   `json:"cooldownRemainingMs"`
-	Paused           bool                    `json:"paused,omitempty"`
-	ControlState     string                  `json:"controlState,omitempty"`
-	ControlPendingOn []string                `json:"controlPendingOn,omitempty"`
-	RouteState       string                  `json:"routeState,omitempty"`
-	RouteOutcome     string                  `json:"routeOutcome,omitempty"`
-	Status           *ReportedInstanceStatus `json:"status,omitempty"`
-	StatusError      string                  `json:"statusError,omitempty"`
+	LiveKey            string                  `json:"liveKey,omitempty"`
+	Leaf               string                  `json:"leaf"`
+	Issue              string                  `json:"issue"`
+	Step               string                  `json:"step"`
+	Instance           string                  `json:"instance"`
+	Agent              string                  `json:"agent"`
+	ReadyFile          string                  `json:"readyFile,omitempty"`
+	TargetRun          string                  `json:"targetRun,omitempty"`
+	TargetHost         string                  `json:"targetHost,omitempty"`
+	TargetPID          int                     `json:"targetPid,omitempty"`
+	SupervisorPID      int                     `json:"supervisorPid,omitempty"`
+	State              string                  `json:"state,omitempty"`
+	SessionID          string                  `json:"sessionId,omitempty"`
+	Model              *ModelRef               `json:"model,omitempty"`
+	Verdict            string                  `json:"verdict"`
+	IdleMs             int64                   `json:"idleMs"`
+	LastProgress       string                  `json:"lastProgressAt,omitempty"`
+	ProgressSeq        uint64                  `json:"progressSeq,omitempty"`
+	LastProgressKind   string                  `json:"lastProgressKind,omitempty"`
+	LastProgressDetail string                  `json:"lastProgressDetail,omitempty"`
+	OpenTool           string                  `json:"openTool,omitempty"`
+	OpenToolAgeMs      int64                   `json:"openToolAgeMs,omitempty"`
+	TimeoutAt          string                  `json:"timeoutAt,omitempty"`
+	LivenessTS         string                  `json:"livenessTs,omitempty"`
+	Supervision        string                  `json:"supervisionTs,omitempty"`
+	StateDir           string                  `json:"stateDir,omitempty"`
+	StateSource        string                  `json:"stateSource,omitempty"`
+	LastAction         string                  `json:"lastAction,omitempty"`
+	LastActionAt       string                  `json:"lastActionAt,omitempty"`
+	LastOutcome        string                  `json:"lastOutcome,omitempty"`
+	LastMessage        string                  `json:"lastMessage,omitempty"`
+	CooldownMs         int64                   `json:"cooldownRemainingMs"`
+	Paused             bool                    `json:"paused,omitempty"`
+	ControlState       string                  `json:"controlState,omitempty"`
+	ControlPendingOn   []string                `json:"controlPendingOn,omitempty"`
+	RouteState         string                  `json:"routeState,omitempty"`
+	RouteOutcome       string                  `json:"routeOutcome,omitempty"`
+	Status             *ReportedInstanceStatus `json:"status,omitempty"`
+	StatusError        string                  `json:"statusError,omitempty"`
 }
 
 // StateSnapshot is the full monitor view returned by list_state.
@@ -169,6 +196,12 @@ func New(cfg Config) (*Monitor, error) {
 	}
 	if cfg.ProgressStaleAfter < 0 {
 		return nil, fmt.Errorf("progress-stale-after cannot be negative")
+	}
+	if cfg.StopStaleAfter == 0 {
+		cfg.StopStaleAfter = DefaultStopStaleAfter
+	}
+	if cfg.StopStaleAfter < 0 {
+		return nil, fmt.Errorf("stop-stale-after cannot be negative")
 	}
 	if cfg.Cooldown < 0 {
 		return nil, fmt.Errorf("wake-cooldown cannot be negative")
@@ -259,13 +292,22 @@ func (m *Monitor) Scan(ctx context.Context) error {
 		stateDir := resolveStateDir(session, m.cfg.StorageRoot)
 		live, liveOrigin := readLivenessSnapshot(link.Leaf, stateDir, session.Instance)
 		supervision, supervisionOrigin := readSupervisionSnapshot(link.Leaf, stateDir, session.Instance)
+		progress, progressOrigin := readProgressSnapshot(stateDir, session.Instance)
 		control, _ := readLatestControl(link.Leaf, session.Instance)
-		verdict, reason := assess(now, live, supervision, m.cfg.StaleAfter, m.cfg.ProgressStaleAfter)
-		source := combineStateSource(liveOrigin, supervisionOrigin)
-		m.handle(ctx, key, link.Leaf, stateDir, source, session, live, supervision, control, verdict, reason)
+		verdict, reason := assessWithProgress(now, live, supervision, progress, m.cfg.StaleAfter, m.cfg.ProgressStaleAfter)
+		source := combineStateSource(liveOrigin, supervisionOrigin, progressOrigin)
+		m.handle(ctx, key, link.Leaf, stateDir, source, session, live, supervision, progress, control, verdict, reason)
 	}
 	m.finishScan(seen, now)
 	return nil
+}
+
+// SetWatchdog attaches the hard-enforcement implementation. It must be called
+// before Run starts (the daemon wires it after opening the launch queue).
+func (m *Monitor) SetWatchdog(watchdog Watchdog) {
+	m.mu.Lock()
+	m.cfg.Watchdog = watchdog
+	m.mu.Unlock()
 }
 
 // Suppress skips an instance until the given instant. Stop calls it before
@@ -326,7 +368,10 @@ func (m *Monitor) snapshotInstance(state *instanceState, now time.Time) Instance
 		TargetRun: state.targetRun, TargetHost: state.targetHost, TargetPID: state.targetPID,
 		State: state.state, SessionID: state.sessionID, Model: state.model,
 		Verdict: string(state.verdict), IdleMs: state.idle.Milliseconds(),
-		LastProgress: state.lastProgressAt, LivenessTS: state.livenessTS, Supervision: state.supervisionTS,
+		LastProgress: state.lastProgressAt, ProgressSeq: state.progressSeq,
+		LastProgressKind: state.lastProgressKind, LastProgressDetail: state.lastProgressDetail,
+		OpenTool: state.openTool, OpenToolAgeMs: state.openToolAgeMs, TimeoutAt: state.timeoutAt,
+		LivenessTS: state.livenessTS, Supervision: state.supervisionTS,
 		StateDir: state.stateDir, StateSource: state.stateSource,
 		ControlState: state.controlState, ControlPendingOn: append([]string(nil), state.controlPending...),
 		LastAction: state.lastAction, LastActionAt: instantOrEmpty(state.actionAt),
@@ -342,7 +387,7 @@ func (m *Monitor) snapshotInstance(state *instanceState, now time.Time) Instance
 }
 
 // handle turns one verdict into at most one action or transition record.
-func (m *Monitor) handle(ctx context.Context, key, leaf, stateDir, stateSource string, session SessionRow, live *LivenessRow, supervision *SupervisionRow, control *ControlRow, verdict Verdict, reason string) {
+func (m *Monitor) handle(ctx context.Context, key, leaf, stateDir, stateSource string, session SessionRow, live *LivenessRow, supervision *SupervisionRow, progress *ProgressRow, control *ControlRow, verdict Verdict, reason string) {
 	state, created := m.stateFor(key)
 	if created {
 		m.restore(leaf, session.Instance, state)
@@ -352,26 +397,64 @@ func (m *Monitor) handle(ctx context.Context, key, leaf, stateDir, stateSource s
 	idle := time.Duration(0)
 	lastProgress := ""
 	pid := session.PID
-	if live != nil {
-		if measured, ok := progressIdle(now, live); ok {
-			idle = measured
-		} else {
-			idle = time.Duration(live.IdleMs) * time.Millisecond
+	progressFresh := progress != nil && fresh(now, progress.TS, m.cfg.StaleAfter)
+	if progressFresh {
+		lastProgress = progress.LastProgressAt
+		if at, ok := parseInstant(progress.LastProgressAt); ok {
+			if age := now.Sub(at); age >= 0 {
+				idle = age
+			}
 		}
-		lastProgress = live.LastProgressAt
+	}
+	if live != nil {
+		if !progressFresh {
+			if measured, ok := progressIdle(now, live); ok {
+				idle = measured
+			} else {
+				idle = time.Duration(live.IdleMs) * time.Millisecond
+			}
+			lastProgress = live.LastProgressAt
+		}
 		if live.PID > 0 {
 			pid = live.PID
 		}
 	} else if supervision != nil && supervision.PID > 0 {
 		pid = supervision.PID
 	}
-	m.updateState(state, leaf, stateDir, stateSource, session, live, supervision, control, verdict, idle, lastProgress)
+	m.updateState(state, leaf, stateDir, stateSource, session, live, supervision, progress, control, verdict, idle, lastProgress)
+	// Hard enforcement runs before soft wake. A route maxDuration deadline is a
+	// hard stop even while the step is healthy; a semantic idle/tool timeout is
+	// stopped once it crosses StopStaleAfter.
+	if m.cfg.Watchdog != nil {
+		deadline, hasDeadline := m.cfg.Watchdog.Deadline(session)
+		if progressFresh && progress.MaxDurationAt != "" {
+			if at, ok := parseInstant(progress.MaxDurationAt); ok && (!hasDeadline || at.Before(deadline)) {
+				deadline, hasDeadline = at, true
+			}
+		}
+		if hasDeadline && !now.Before(deadline) {
+			detail := fmt.Sprintf("route max-duration deadline %s reached (progressSeq %d, last progress %s %s)",
+				deadline.UTC().Format(time.RFC3339), progressSeqOf(progress), progressKindOf(progress), progressDetailOf(progress))
+			if m.beginEnforce(state, now) {
+				m.enforce(ctx, state, leaf, stateDir, session, live, supervision, progress, pid, idle, lastProgress, SuspensionMaxDuration, detail, now)
+			}
+			m.setHardVerdict(state)
+			return
+		}
+		if hardReason, detail, hard := m.hardIdleReason(now, live, progress); hard {
+			if m.beginEnforce(state, now) {
+				m.enforce(ctx, state, leaf, stateDir, session, live, supervision, progress, pid, idle, lastProgress, hardReason, detail, now)
+			}
+			m.setHardVerdict(state)
+			return
+		}
+	}
 	switch verdict {
 	case Healthy:
 		if lastVerdict == Stalled || lastVerdict == Paused || lastVerdict == Unobservable {
 			message := fmt.Sprintf("Klipspringer for issue %s recovered at %s", session.Issue, session.Step)
 			m.record(leaf, recordInput{
-				session: session, live: live, supervision: supervision, pid: pid,
+				session: session, live: live, supervision: supervision, progress: progress, pid: pid,
 				action: "recovered", verdict: verdict, idle: idle, lastProgress: lastProgress,
 				message: message, reason: reason,
 			})
@@ -382,7 +465,7 @@ func (m *Monitor) handle(ctx context.Context, key, leaf, stateDir, stateSource s
 		m.setWake(state, time.Time{})
 	case Stalled:
 		if now.Sub(lastWake) >= m.cfg.Cooldown {
-			action, outcome, message := m.wake(ctx, leaf, session, live, supervision, idle, lastProgress, pid)
+			action, outcome, message := m.wake(ctx, leaf, session, live, supervision, progress, idle, lastProgress, pid)
 			if action != "" {
 				m.remember(state, action, now, outcome, message)
 				m.setWake(state, now)
@@ -392,7 +475,7 @@ func (m *Monitor) handle(ctx context.Context, key, leaf, stateDir, stateSource s
 		if lastVerdict != Dead {
 			message := fmt.Sprintf("Klipspringer for issue %s is dead at %s; no wake", session.Issue, session.Step)
 			m.record(leaf, recordInput{
-				session: session, live: live, supervision: supervision, pid: pid,
+				session: session, live: live, supervision: supervision, progress: progress, pid: pid,
 				action: "dead", verdict: verdict, idle: idle, lastProgress: lastProgress,
 				message: message, reason: reason,
 			})
@@ -402,7 +485,7 @@ func (m *Monitor) handle(ctx context.Context, key, leaf, stateDir, stateSource s
 		if lastVerdict != Unobservable {
 			message := fmt.Sprintf("Klipspringer for issue %s is unobservable at %s: %s", session.Issue, session.Step, reason)
 			m.record(leaf, recordInput{
-				session: session, live: live, supervision: supervision, pid: pid,
+				session: session, live: live, supervision: supervision, progress: progress, pid: pid,
 				action: "unobservable", verdict: verdict, idle: idle, lastProgress: lastProgress,
 				message: message, reason: reason,
 			})
@@ -412,12 +495,133 @@ func (m *Monitor) handle(ctx context.Context, key, leaf, stateDir, stateSource s
 	m.setVerdict(state, verdict)
 }
 
+func progressSeqOf(progress *ProgressRow) uint64 {
+	if progress == nil {
+		return 0
+	}
+	return progress.ProgressSeq
+}
+
+func progressKindOf(progress *ProgressRow) string {
+	if progress == nil || progress.LastProgressKind == "" {
+		return "unknown"
+	}
+	return progress.LastProgressKind
+}
+
+func progressDetailOf(progress *ProgressRow) string {
+	if progress == nil || progress.LastProgressDetail == "" {
+		return "-"
+	}
+	return progress.LastProgressDetail
+}
+
+// hardIdleReason applies the hard semantic threshold. An open tool inside its
+// explicit execution budget is never hard-stopped; outside it, or when no tool
+// is open and semantic progress is older than StopStaleAfter, it returns
+// idle-timeout with diagnostic detail.
+func (m *Monitor) hardIdleReason(now time.Time, live *LivenessRow, progress *ProgressRow) (string, string, bool) {
+	if m.cfg.StopStaleAfter <= 0 {
+		return "", "", false
+	}
+	if progress != nil && fresh(now, progress.TS, m.cfg.StaleAfter) {
+		if progress.OpenTool != "" {
+			limit := time.Duration(progress.ToolTimeoutMs) * time.Millisecond
+			if limit <= 0 {
+				limit = DefaultToolTimeout
+			}
+			age := time.Duration(progress.OpenToolAgeMs) * time.Millisecond
+			if age <= 0 {
+				if started, ok := parseInstant(progress.OpenToolStartedAt); ok {
+					age = now.Sub(started)
+				}
+			}
+			if age > limit {
+				return SuspensionIdleTimeout, fmt.Sprintf("open tool %q executed for %s without completing, exceeding its %s tool timeout (progressSeq %d, last progress %s at %s)",
+					progress.OpenTool, age.Round(time.Second), limit, progress.ProgressSeq,
+					progressKindOf(progress), progress.LastProgressAt), true
+			}
+			return "", "", false
+		}
+		if at, ok := parseInstant(progress.LastProgressAt); ok {
+			age := now.Sub(at)
+			if age > m.cfg.StopStaleAfter {
+				return SuspensionIdleTimeout, fmt.Sprintf("no semantic progress for %s (progressSeq %d, last progress %s %q at %s; stop-stale-after %s)",
+					age.Round(time.Second), progress.ProgressSeq, progressKindOf(progress), progress.LastProgressDetail,
+					at.UTC().Format(time.RFC3339), m.cfg.StopStaleAfter), true
+			}
+		}
+		return "", "", false
+	}
+	if live != nil {
+		if idle, ok := progressIdle(now, live); ok && idle > m.cfg.StopStaleAfter {
+			return SuspensionIdleTimeout, fmt.Sprintf("no progress for %s (lastProgressAt %s exceeds stop-stale-after %s)",
+				idle.Round(time.Second), live.LastProgressAt, m.cfg.StopStaleAfter), true
+		}
+	}
+	return "", "", false
+}
+
+// beginEnforce consumes the cooldown for one hard escalation attempt so a stop
+// failure cannot turn into a per-tick storm.
+func (m *Monitor) beginEnforce(state *instanceState, now time.Time) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !state.lastEnforce.IsZero() && now.Sub(state.lastEnforce) < m.cfg.Cooldown {
+		return false
+	}
+	state.lastEnforce = now
+	return true
+}
+
+func (m *Monitor) enforce(ctx context.Context, state *instanceState, leaf, stateDir string, session SessionRow, live *LivenessRow, supervision *SupervisionRow, progress *ProgressRow, pid int, idle time.Duration, lastProgress, suspendReason, detail string, now time.Time) {
+	request := WatchdogRequest{
+		Session: session, StateDir: stateDir, Reason: suspendReason, Detail: detail,
+		Idle: idle, LastProgressAt: lastProgress,
+	}
+	if progress != nil {
+		request.ProgressSeq = progress.ProgressSeq
+		request.LastProgressKind = progress.LastProgressKind
+		request.LastProgressDetail = progress.LastProgressDetail
+		request.OpenTool = progress.OpenTool
+		request.OpenToolAgeMs = progress.OpenToolAgeMs
+		request.TimeoutAt = progress.TimeoutAt
+	}
+	result, err := m.cfg.Watchdog.Enforce(ctx, request)
+	action := "watchdog-suspended"
+	outcome := result.Outcome
+	message := fmt.Sprintf("watchdog stopped %s for issue %s at %s (%s): %s",
+		session.Step, session.Issue, result.Outcome, suspendReason, detail)
+	reasonField := detail
+	if err != nil {
+		action = "watchdog-stop-failed"
+		outcome = "failed"
+		reasonField = detail + "; " + err.Error()
+		message = fmt.Sprintf("watchdog could not stop %s for issue %s (%s): %v",
+			session.Step, session.Issue, suspendReason, err)
+	}
+	m.record(leaf, recordInput{
+		session: session, live: live, supervision: supervision, progress: progress, pid: pid,
+		action: action, verdict: Stalled, idle: idle, lastProgress: lastProgress,
+		outcome: outcome, reason: reasonField, message: message,
+		suspendReason: suspendReason, ticket: result.Ticket, stopOutcome: result.Outcome,
+	})
+	if err == nil && result.Stopped {
+		m.remember(state, action, now, outcome, message)
+		m.setWake(state, now)
+		m.Suppress(session.ReadyFile, now.Add(m.cfg.Cooldown))
+		return
+	}
+	m.remember(state, action, now, outcome, message)
+	m.setWake(state, now)
+}
+
 // wake issues the configured text and records the outcome. A refusal is a
 // record, not a retry storm: the cooldown is consumed either way.
-func (m *Monitor) wake(ctx context.Context, leaf string, session SessionRow, live *LivenessRow, supervision *SupervisionRow, idle time.Duration, lastProgress string, pid int) (string, string, string) {
+func (m *Monitor) wake(ctx context.Context, leaf string, session SessionRow, live *LivenessRow, supervision *SupervisionRow, progress *ProgressRow, idle time.Duration, lastProgress string, pid int) (string, string, string) {
 	text := m.cfg.WakeText(session.Step, idle)
 	input := recordInput{
-		session: session, live: live, supervision: supervision, pid: pid,
+		session: session, live: live, supervision: supervision, progress: progress, pid: pid,
 		verdict: Stalled, idle: idle, lastProgress: lastProgress, wakeText: text,
 	}
 	if strings.TrimSpace(session.ReadyFile) == "" {
@@ -451,6 +655,7 @@ type recordInput struct {
 	session      SessionRow
 	live         *LivenessRow
 	supervision  *SupervisionRow
+	progress     *ProgressRow
 	pid          int
 	action       string
 	verdict      Verdict
@@ -460,6 +665,10 @@ type recordInput struct {
 	outcome      string
 	reason       string
 	message      string
+
+	suspendReason string
+	ticket        uint64
+	stopOutcome   string
 }
 
 // record appends one @interventions row. A write failure is a daemon diagnostic,
@@ -478,6 +687,10 @@ func (m *Monitor) record(leaf string, input recordInput) {
 			targetHost = input.supervision.Host
 		}
 	}
+	source := "@liveness+@supervision"
+	if input.progress != nil {
+		source += "+@progress"
+	}
 	row := InterventionRow{
 		V: 1, TS: formatInstant(m.now()),
 		Issue: input.session.Issue, Run: m.cfg.Run, Host: m.cfg.Host,
@@ -487,7 +700,16 @@ func (m *Monitor) record(leaf string, input recordInput) {
 		TargetRun: targetRun, TargetHost: targetHost, TargetPID: input.pid, TargetSessionID: sessionID,
 		ReadyFile: input.session.ReadyFile,
 		Outcome:   input.outcome, Message: input.message, WakeText: input.wakeText,
-		Reason: input.reason, Source: "@liveness+@supervision",
+		Reason: input.reason, Source: source,
+		SuspendReason: input.suspendReason, Ticket: input.ticket, StopOutcome: input.stopOutcome,
+	}
+	if input.progress != nil {
+		row.ProgressSeq = input.progress.ProgressSeq
+		row.LastProgressKind = input.progress.LastProgressKind
+		row.LastProgressDetail = input.progress.LastProgressDetail
+		row.OpenTool = input.progress.OpenTool
+		row.OpenToolAgeMs = input.progress.OpenToolAgeMs
+		row.TimeoutAt = input.progress.TimeoutAt
 	}
 	if err := m.cfg.Registry.Append(leaf, row); err != nil {
 		m.cfg.Logger.Printf("eland: append @interventions for %s: %v", input.session.Instance, err)
@@ -519,6 +741,11 @@ func (m *Monitor) restore(leaf, instance string, state *instanceState) {
 		state.lastVerdict = Dead
 	case "unobservable":
 		state.lastVerdict = Unobservable
+	case "watchdog-suspended", "watchdog-stop-failed":
+		state.lastVerdict = Stalled
+		if m.now().Sub(published) < m.cfg.Cooldown {
+			state.lastEnforce = published
+		}
 	}
 }
 
@@ -540,7 +767,7 @@ func (m *Monitor) verdictAndWake(state *instanceState) (Verdict, time.Time) {
 	return state.lastVerdict, state.lastWake
 }
 
-func (m *Monitor) updateState(state *instanceState, leaf, stateDir, stateSource string, session SessionRow, live *LivenessRow, supervision *SupervisionRow, control *ControlRow, verdict Verdict, idle time.Duration, lastProgress string) {
+func (m *Monitor) updateState(state *instanceState, leaf, stateDir, stateSource string, session SessionRow, live *LivenessRow, supervision *SupervisionRow, progress *ProgressRow, control *ControlRow, verdict Verdict, idle time.Duration, lastProgress string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	state.liveKey = session.LiveKey
@@ -552,6 +779,17 @@ func (m *Monitor) updateState(state *instanceState, leaf, stateDir, stateSource 
 	state.sessionID = ""
 	state.model = nil
 	state.lastProgressAt = lastProgress
+	state.progressSeq = 0
+	state.lastProgressKind, state.lastProgressDetail = "", ""
+	state.openTool, state.openToolAgeMs, state.timeoutAt = "", 0, ""
+	if progress != nil {
+		state.progressSeq = progress.ProgressSeq
+		state.lastProgressKind = progress.LastProgressKind
+		state.lastProgressDetail = progress.LastProgressDetail
+		state.openTool = progress.OpenTool
+		state.openToolAgeMs = progress.OpenToolAgeMs
+		state.timeoutAt = progress.TimeoutAt
+	}
 	state.livenessTS = ""
 	state.supervisionTS = ""
 	state.stateDir = stateDir
@@ -594,6 +832,13 @@ func (m *Monitor) updateState(state *instanceState, leaf, stateDir, stateSource 
 func (m *Monitor) setVerdict(state *instanceState, verdict Verdict) {
 	m.mu.Lock()
 	state.lastVerdict = verdict
+	m.mu.Unlock()
+}
+
+func (m *Monitor) setHardVerdict(state *instanceState) {
+	m.mu.Lock()
+	state.verdict = Stalled
+	state.lastVerdict = Stalled
 	m.mu.Unlock()
 }
 
@@ -667,6 +912,14 @@ func instantOrEmpty(at time.Time) string {
 // working/stalled; a fresh supervision row can only add the independent death
 // answer. Missing or stale records are unobservable, never dead.
 func assess(now time.Time, live *LivenessRow, supervision *SupervisionRow, staleAfter, progressStaleAfter time.Duration) (Verdict, string) {
+	return assessWithProgress(now, live, supervision, nil, staleAfter, progressStaleAfter)
+}
+
+// assessWithProgress applies the semantic progress record when it is fresh. A
+// fresh open tool within its budget is healthy; semantic idle beyond the soft
+// threshold is stalled; a route max-duration deadline is stalled even while
+// healthy; paused/dead liveness precedence is preserved.
+func assessWithProgress(now time.Time, live *LivenessRow, supervision *SupervisionRow, progress *ProgressRow, staleAfter, progressStaleAfter time.Duration) (Verdict, string) {
 	if supervision != nil && fresh(now, supervision.TS, staleAfter) && !supervision.Alive {
 		return Dead, "the supervisor reports the process is not alive"
 	}
@@ -675,6 +928,47 @@ func assess(now time.Time, live *LivenessRow, supervision *SupervisionRow, stale
 	}
 	if !fresh(now, live.TS, staleAfter) {
 		return Unobservable, "the liveness record is stale"
+	}
+	if live.Verdict == "paused" {
+		return Paused, ""
+	}
+	if live.Verdict == "dead" {
+		return Dead, "the liveness verdict is dead"
+	}
+	if progress != nil && fresh(now, progress.TS, staleAfter) {
+		if deadline, ok := parseInstant(progress.MaxDurationAt); ok && !now.Before(deadline) {
+			return Stalled, fmt.Sprintf("route max-duration deadline %s reached (progressSeq %d, last progress %s %s)",
+				deadline.UTC().Format(time.RFC3339), progress.ProgressSeq, progressKindOf(progress), progressDetailOf(progress))
+		}
+		if progress.OpenTool != "" {
+			limit := time.Duration(progress.ToolTimeoutMs) * time.Millisecond
+			if limit <= 0 {
+				limit = DefaultToolTimeout
+			}
+			age := time.Duration(progress.OpenToolAgeMs) * time.Millisecond
+			if age <= 0 {
+				if started, ok := parseInstant(progress.OpenToolStartedAt); ok {
+					age = now.Sub(started)
+				}
+			}
+			if age <= limit {
+				return Healthy, ""
+			}
+			return Stalled, fmt.Sprintf("open tool %q executing for %s exceeds tool timeout %s (progressSeq %d)",
+				progress.OpenTool, age.Round(time.Second), limit, progress.ProgressSeq)
+		}
+		if at, ok := parseInstant(progress.LastProgressAt); ok {
+			age := now.Sub(at)
+			if age < 0 {
+				age = 0
+			}
+			if progressStaleAfter > 0 && age > progressStaleAfter {
+				return Stalled, fmt.Sprintf("no semantic progress for %s (progressSeq %d, last progress %s %q at %s exceeds progress-stale-after %s); liveness heartbeat is fresh",
+					age.Round(time.Second), progress.ProgressSeq, progressKindOf(progress), progress.LastProgressDetail,
+					at.UTC().Format(time.RFC3339), progressStaleAfter)
+			}
+			return Healthy, ""
+		}
 	}
 	switch live.Verdict {
 	case "working":
