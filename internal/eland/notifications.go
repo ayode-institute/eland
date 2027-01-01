@@ -119,7 +119,8 @@ func (q *LaunchQueue) notifyTransitionLocked(previous, next LaunchEntry) {
 			details["previousReason"] = previous.Suspension.Reason
 		}
 		switch suspension.Reason {
-		case SuspensionQuestion, SuspensionDecision, SuspensionCompletion:
+		case SuspensionQuestion, SuspensionDecision, SuspensionCompletion,
+			SuspensionIdleTimeout, SuspensionMaxDuration:
 			eventType = notify.EventHumanAttention
 			requiresAction = true
 			summary = "needs human attention: " + firstNotificationText(suspension.Question, suspension.Finding, suspension.Reason)

@@ -82,6 +82,34 @@ type LivenessRow struct {
 	LogFailures    int64     `json:"logFailures"`
 }
 
+// ProgressRow is Hartebeest's canonical semantic progress record at
+// <stateDir>/progress.json. It counts changed artifacts, completed tool calls,
+// completed turns and transitions; heartbeats and tool starts never advance it.
+type ProgressRow struct {
+	V                  int    `json:"v"`
+	TS                 string `json:"ts"`
+	Issue              string `json:"issue,omitempty"`
+	Run                string `json:"run,omitempty"`
+	Host               string `json:"host,omitempty"`
+	Step               string `json:"step,omitempty"`
+	State              string `json:"state,omitempty"`
+	Instance           string `json:"instance,omitempty"`
+	Agent              string `json:"agent,omitempty"`
+	ProgressSeq        uint64 `json:"progressSeq"`
+	LastProgressAt     string `json:"lastProgressAt"`
+	LastProgressKind   string `json:"lastProgressKind,omitempty"`
+	LastProgressDetail string `json:"lastProgressDetail,omitempty"`
+	LastActivityAt     string `json:"lastActivityAt,omitempty"`
+	OpenTool           string `json:"openTool,omitempty"`
+	OpenToolStartedAt  string `json:"openToolStartedAt,omitempty"`
+	OpenToolAgeMs      int64  `json:"openToolAgeMs,omitempty"`
+	IdleTimeoutMs      int64  `json:"idleTimeoutMs,omitempty"`
+	ToolTimeoutMs      int64  `json:"toolTimeoutMs,omitempty"`
+	TimeoutAt          string `json:"timeoutAt,omitempty"`
+	TimeoutReason      string `json:"timeoutReason,omitempty"`
+	MaxDurationAt      string `json:"maxDurationAt,omitempty"`
+}
+
 // SupervisionRow is Klipspringer's independent process-table observation.
 type SupervisionRow struct {
 	V                int    `json:"v"`
@@ -123,6 +151,17 @@ type InterventionRow struct {
 	WakeText        string `json:"wakeText,omitempty"`
 	Reason          string `json:"reason,omitempty"`
 	Source          string `json:"source,omitempty"`
+	// Semantic progress and watchdog diagnostic fields, kept on the same
+	// append-only intervention row for later analysis and tuning.
+	ProgressSeq        uint64 `json:"progressSeq,omitempty"`
+	LastProgressKind   string `json:"lastProgressKind,omitempty"`
+	LastProgressDetail string `json:"lastProgressDetail,omitempty"`
+	OpenTool           string `json:"openTool,omitempty"`
+	OpenToolAgeMs      int64  `json:"openToolAgeMs,omitempty"`
+	TimeoutAt          string `json:"timeoutAt,omitempty"`
+	SuspendReason      string `json:"suspendReason,omitempty"`
+	Ticket             uint64 `json:"ticket,omitempty"`
+	StopOutcome        string `json:"stopOutcome,omitempty"`
 }
 
 // ControlRow is one append-only Sassaby @control state transition. The newest

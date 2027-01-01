@@ -120,6 +120,23 @@ func readLivenessSnapshot(leaf, stateDir, instance string) (*LivenessRow, record
 	return nil, originNone
 }
 
+// readProgressSnapshot reads Hartebeest's semantic progress snapshot from the
+// issue state directory. It has no legacy @progress fallback: older writers did
+// not produce one, and the liveness row remains the fallback signal.
+func readProgressSnapshot(stateDir, instance string) (*ProgressRow, recordOrigin) {
+	if strings.TrimSpace(stateDir) == "" {
+		return nil, originNone
+	}
+	var row ProgressRow
+	if !readLocalSnapshot(filepath.Join(stateDir, "progress.json"), &row) {
+		return nil, originNone
+	}
+	if row.Instance != "" && row.Instance != instance {
+		return nil, originNone
+	}
+	return &row, originLocal
+}
+
 // readSupervisionSnapshot prefers state/supervision.json and falls back to the
 // newest legacy @supervision row for this instance when the local file is
 // absent or does not describe the instance.
