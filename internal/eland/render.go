@@ -131,6 +131,9 @@ func renderHartebeest(runs []HartebeestRun) string {
 				fmt.Fprintf(&out, "leaf: %s\n", run.Leaf)
 			}
 		}
+		if run.RuntimeVersions != nil {
+			fmt.Fprintf(&out, "runtime: %s\n", run.RuntimeVersions.Display())
+		}
 		if run.ExitError != "" {
 			fmt.Fprintf(&out, "exit error: %s\n", run.ExitError)
 		}
@@ -329,6 +332,18 @@ func renderLaunchEntry(entry LaunchEntry) string {
 	}
 	if entry.PID > 0 {
 		fmt.Fprintf(&out, "\npid: %d", entry.PID)
+	}
+	if entry.RuntimeVersions != nil {
+		fmt.Fprintf(&out, "\nruntime: %s", entry.RuntimeVersions.Display())
+	}
+	if entry.RuntimeMigration != nil {
+		fmt.Fprintf(&out, "\nruntime migration: %s at %s", entry.RuntimeMigration.AuthorizedBy, entry.RuntimeMigration.At)
+		if entry.RuntimeMigration.Reason != "" {
+			fmt.Fprintf(&out, " (%s)", entry.RuntimeMigration.Reason)
+		}
+		if entry.RuntimeMigration.From != nil {
+			fmt.Fprintf(&out, "\nfrom runtime: %s", entry.RuntimeMigration.From.Display())
+		}
 	}
 	if len(entry.RequiredResources) > 0 {
 		fmt.Fprintf(&out, "\nresources: %s", strings.Join(entry.RequiredResources, ", "))

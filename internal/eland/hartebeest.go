@@ -37,33 +37,35 @@ type HartebeestStart struct {
 
 // HartebeestResult is the successful start response.
 type HartebeestResult struct {
-	PID       int    `json:"pid"`
-	Mode      string `json:"mode"`
-	Run       string `json:"run,omitempty"`
-	Route     string `json:"route,omitempty"`
-	LogPath   string `json:"logPath"`
-	StartedAt string `json:"startedAt"`
-	Issue     string `json:"issue,omitempty"`
-	Leaf      string `json:"leaf,omitempty"`
+	PID             int              `json:"pid"`
+	Mode            string           `json:"mode"`
+	Run             string           `json:"run,omitempty"`
+	Route           string           `json:"route,omitempty"`
+	LogPath         string           `json:"logPath"`
+	StartedAt       string           `json:"startedAt"`
+	Issue           string           `json:"issue,omitempty"`
+	Leaf            string           `json:"leaf,omitempty"`
+	RuntimeVersions *RuntimeVersions `json:"runtimeVersions,omitempty"`
 }
 
 // HartebeestRun is one managed Hartebeest process in list_state.
 type HartebeestRun struct {
-	Run       string `json:"run,omitempty"`
-	Route     string `json:"route,omitempty"`
-	Mode      string `json:"mode"`
-	PID       int    `json:"pid"`
-	LogPath   string `json:"logPath"`
-	StartedAt string `json:"startedAt"`
-	Status    string `json:"status"`
-	ExitError string `json:"exitError,omitempty"`
-	State     string `json:"state,omitempty"`
-	Step      string `json:"step,omitempty"`
-	Agent     string `json:"agent,omitempty"`
-	Outcome   string `json:"outcome,omitempty"`
-	Issue     string `json:"issue,omitempty"`
-	Leaf      string `json:"leaf,omitempty"`
-	Adopted   bool   `json:"adopted,omitempty"`
+	Run             string           `json:"run,omitempty"`
+	Route           string           `json:"route,omitempty"`
+	Mode            string           `json:"mode"`
+	PID             int              `json:"pid"`
+	LogPath         string           `json:"logPath"`
+	StartedAt       string           `json:"startedAt"`
+	Status          string           `json:"status"`
+	ExitError       string           `json:"exitError,omitempty"`
+	State           string           `json:"state,omitempty"`
+	Step            string           `json:"step,omitempty"`
+	Agent           string           `json:"agent,omitempty"`
+	Outcome         string           `json:"outcome,omitempty"`
+	Issue           string           `json:"issue,omitempty"`
+	Leaf            string           `json:"leaf,omitempty"`
+	Adopted         bool             `json:"adopted,omitempty"`
+	RuntimeVersions *RuntimeVersions `json:"runtimeVersions,omitempty"`
 }
 
 // HartebeestStopRequest selects managed runs to stop.
@@ -87,20 +89,22 @@ type HartebeestStopResult struct {
 }
 
 type managedHartebeest struct {
-	key       string
-	mode      string
-	run       string
-	route     string
-	logPath   string
-	pid       int
-	identity  processIdentity
-	startedAt time.Time
-	leaf      string
-	issue     string
-	command   *exec.Cmd
-	done      chan struct{}
-	exitErr   error
-	adopted   bool
+	key        string
+	mode       string
+	run        string
+	route      string
+	logPath    string
+	pid        int
+	identity   processIdentity
+	versionsMu sync.Mutex
+	versions   RuntimeVersions
+	startedAt  time.Time
+	leaf       string
+	issue      string
+	command    *exec.Cmd
+	done       chan struct{}
+	exitErr    error
+	adopted    bool
 }
 
 // HartebeestController owns the Hartebeest runs Eland started. Hartebeest owns
@@ -122,8 +126,11 @@ type HartebeestController struct {
 	// systemdRunLookup resolves the systemd-run executable when step cgroup
 	// limits are configured. Tests replace it with a fake or a failure.
 	systemdRunLookup func() (string, error)
-	mu               sync.Mutex
-	runs             map[string]*managedHartebeest
+	// versionOf resolves one executable path to its module version; tests
+	// replace it so they do not rely on host-installed binaries.
+	versionOf func(string) string
+	mu        sync.Mutex
+	runs      map[string]*managedHartebeest
 }
 
 // NewHartebeestController returns the controller for the configured binaries.
@@ -136,6 +143,7 @@ func NewHartebeestController(monitor *Monitor, registry Registry, binary, host, 
 		host: host, run: run, startGrace: startGrace, stopTimeout: stopTimeout,
 		logger: logger, runs: map[string]*managedHartebeest{},
 		systemdRunLookup: func() (string, error) { return exec.LookPath("systemd-run") },
+		versionOf:        binaryModuleVersion,
 	}
 }
 
@@ -365,6 +373,7 @@ func (c *HartebeestController) Start(ctx context.Context, request HartebeestStar
 			return HartebeestResult{
 				PID: managed.pid, Mode: mode, Run: target, LogPath: logPath,
 				StartedAt: formatInstant(managed.startedAt), Issue: issue, Leaf: leaf,
+				RuntimeVersions: managedVersions(managed),
 			}, nil
 		}
 		reason := c.exitReason(managed, "Hartebeest exited during startup")
@@ -411,6 +420,7 @@ func (c *HartebeestController) Start(ctx context.Context, request HartebeestStar
 		PID: managed.pid, Mode: mode, Run: managed.run, Route: managed.route,
 		LogPath: managed.logPath, StartedAt: formatInstant(managed.startedAt),
 		Issue: managed.issue, Leaf: managed.leaf,
+		RuntimeVersions: managedVersions(managed),
 	}, nil
 }
 
@@ -740,7 +750,7 @@ func (c *HartebeestController) summary(managed *managedHartebeest) HartebeestRun
 		PID: managed.pid, LogPath: managed.logPath, StartedAt: startedAt,
 		Status: status, ExitError: exitError, State: state, Step: step,
 		Agent: agent, Outcome: outcome, Issue: managed.issue, Leaf: managed.leaf,
-		Adopted: managed.adopted,
+		Adopted: managed.adopted, RuntimeVersions: managedVersions(managed),
 	}
 }
 
@@ -794,8 +804,9 @@ func (c *HartebeestController) Adopt() ([]HartebeestRun, error) {
 		}
 		managed := &managedHartebeest{
 			key: runDir, mode: mode, run: runDir, route: route,
-			logPath: processStdout(pid), pid: pid, identity: identity, leaf: leaf, issue: issue,
-			done: make(chan struct{}), adopted: true,
+			logPath: processStdout(pid), pid: pid, identity: identity,
+			versions: runtimeVersionsFromArgs(args, c.versionOf),
+			leaf:     leaf, issue: issue, done: make(chan struct{}), adopted: true,
 		}
 		if route == "" && mode == "run" {
 			managed.route = flagValue(args, "--route")
@@ -964,11 +975,58 @@ func (c *HartebeestController) failed(managed *managedHartebeest, reason string)
 }
 
 func (c *HartebeestController) wait(managed *managedHartebeest) {
+	exited := make(chan struct{})
+	captured := make(chan struct{})
+	go func() {
+		defer close(captured)
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			if versions := c.processRuntimeVersions(managed.pid); !versions.Empty() {
+				managed.versionsMu.Lock()
+				managed.versions = versions
+				managed.versionsMu.Unlock()
+				return
+			}
+			select {
+			case <-exited:
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+			if time.Now().After(deadline) {
+				return
+			}
+		}
+	}()
 	err := managed.command.Wait()
+	close(exited)
+	<-captured
 	c.mu.Lock()
 	managed.exitErr = err
 	close(managed.done)
 	c.mu.Unlock()
+}
+
+// processRuntimeVersions reads the running Hartebeest command line and resolves
+// its own binary plus the --blesbok and --klipspringer paths it was given.
+func (c *HartebeestController) processRuntimeVersions(pid int) RuntimeVersions {
+	args, err := processArgs(pid)
+	if err != nil || len(args) == 0 {
+		return RuntimeVersions{}
+	}
+	lookup := c.versionOf
+	if lookup == nil {
+		lookup = binaryModuleVersion
+	}
+	return runtimeVersionsFromArgs(args, lookup)
+}
+
+func managedVersions(managed *managedHartebeest) *RuntimeVersions {
+	if managed == nil {
+		return nil
+	}
+	managed.versionsMu.Lock()
+	defer managed.versionsMu.Unlock()
+	return cloneRuntimeVersions(&managed.versions)
 }
 
 func (c *HartebeestController) exitReason(managed *managedHartebeest, prefix string) string {
