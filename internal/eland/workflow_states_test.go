@@ -956,3 +956,51 @@ func TestLeaseQueueSuspensionValidation(t *testing.T) {
 		}
 	}
 }
+
+// Hartebeest's machine-declared suspending edge writes a dependency suspension
+// at the state where it parked (disposition); Eland imports it as a dependency
+// wait without changing state/stateKind or reclaiming the ticket until the
+// dependency reaches its wake condition.
+func TestDependencyParkedWorkflowIsImportedInPlace(t *testing.T) {
+	storage := t.TempDir()
+	_, now := launchClock(t)
+	runDir := writeLaunchRun(t, filepath.Join(t.TempDir(), "run"), "disposition", []string{"delivered"}, nil)
+	queue := openTestQueue(t, storage, now)
+	entry, _, err := queue.Enqueue(LaunchRequest{Kind: LaunchKindRun, Path: runDir, Issue: "owner/project#1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeWorkflowFile(t, runDir, map[string]any{
+		"v": 2, "run": filepath.Base(runDir), "state": "disposition", "stateKind": StateKindHolding,
+		"status": "suspended",
+		"suspension": map[string]any{
+			"reason": SuspensionDependency, "since": now().Format(time.RFC3339Nano),
+			"finding":    "waiting for the external tool",
+			"dependency": map[string]any{"dependsOn": "owner/dependency#7", "wakeWhen": WakeWhenTerminal},
+		},
+	})
+	scheduler := testScheduler(t, queue, &fakeLaunchLeases{}, &fakeLaunchStarter{}, now, 3, time.Second, time.Second)
+	scheduler.applyWorkflowSnapshot(entry, mustWorkflowSnapshot(t, runDir), 0, now())
+	got := queue.entries[entry.Ticket]
+	if got.Status != LaunchStatusSuspended || got.State != "disposition" || got.StateKind != StateKindHolding ||
+		got.Suspension == nil || got.Suspension.Reason != SuspensionDependency ||
+		got.Suspension.Dependency == nil || got.Suspension.Dependency.DependsOn != "owner/dependency#7" ||
+		got.Suspension.Dependency.WakeWhen != WakeWhenTerminal {
+		t.Fatalf("parked entry = %+v, want a dependency suspension at disposition", got)
+	}
+	if got.PID != 0 || got.Terminal != nil {
+		t.Fatalf("parked entry process/terminal = pid %d terminal %+v", got.PID, got.Terminal)
+	}
+	if claimed, ok, err := queue.ClaimNext(now(), map[string]bool{}); err != nil || ok {
+		t.Fatalf("dependency-parked ticket was claimed: %+v ok=%t err=%v", claimed, ok, err)
+	}
+	if moved := queue.EvaluateDependencies(func(string) (string, string, bool, error) {
+		return LaunchStatusTerminal, OutcomeDelivered, true, nil
+	}); len(moved) != 1 || moved[0] != entry.Ticket {
+		t.Fatalf("moved = %v, want ticket %d after dependency terminal", moved, entry.Ticket)
+	}
+	if got := queue.entries[entry.Ticket]; got.Status != LaunchStatusQueued || got.Suspension != nil ||
+		got.State != "disposition" || got.StateKind != StateKindHolding {
+		t.Fatalf("requeued entry = %+v, want queued at disposition", got)
+	}
+}

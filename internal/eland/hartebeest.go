@@ -93,6 +93,7 @@ type managedHartebeest struct {
 	route     string
 	logPath   string
 	pid       int
+	identity  processIdentity
 	startedAt time.Time
 	leaf      string
 	issue     string
@@ -332,6 +333,13 @@ func (c *HartebeestController) Start(ctx context.Context, request HartebeestStar
 		logFile.Close()
 		return HartebeestResult{}, fmt.Errorf("start Hartebeest: %w", err)
 	}
+	identity, identityErr := readProcessIdentity(command.Process.Pid)
+	if identityErr != nil {
+		_ = command.Process.Kill()
+		_, _ = command.Process.Wait()
+		logFile.Close()
+		return HartebeestResult{}, fmt.Errorf("record Hartebeest process identity: %w", identityErr)
+	}
 	_ = logFile.Close()
 
 	managed := &managedHartebeest{
@@ -341,7 +349,7 @@ func (c *HartebeestController) Start(ctx context.Context, request HartebeestStar
 			}
 			return target
 		}(),
-		logPath: logPath, pid: command.Process.Pid, startedAt: time.Now().UTC(),
+		logPath: logPath, pid: command.Process.Pid, identity: identity, startedAt: time.Now().UTC(),
 		leaf: leaf, issue: issue, command: command, done: make(chan struct{}),
 	}
 	c.mu.Lock()
@@ -780,9 +788,13 @@ func (c *HartebeestController) Adopt() ([]HartebeestRun, error) {
 		if leaf == "" || c.monitor == nil || !pathUnder(c.monitor.cfg.Root, leaf) {
 			continue
 		}
+		identity, identityErr := readProcessIdentity(pid)
+		if identityErr != nil {
+			continue
+		}
 		managed := &managedHartebeest{
 			key: runDir, mode: mode, run: runDir, route: route,
-			logPath: processStdout(pid), pid: pid, leaf: leaf, issue: issue,
+			logPath: processStdout(pid), pid: pid, identity: identity, leaf: leaf, issue: issue,
 			done: make(chan struct{}), adopted: true,
 		}
 		if route == "" && mode == "run" {
@@ -823,7 +835,7 @@ func (c *HartebeestController) watchAdopted(managed *managedHartebeest) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for range ticker.C {
-		if processRunning(managed.pid) {
+		if managed.identity.matches() {
 			continue
 		}
 		c.mu.Lock()
@@ -885,14 +897,18 @@ func (c *HartebeestController) stopOne(ctx context.Context, managed *managedHart
 	snapshot, _ := readLaunchLeaseSnapshot(managed.run, managed.issue, c.storageRoot)
 	processOutcome, message := "", ""
 	switch {
+	case managed.identity.PID > 0 && processRunning(managed.pid) && !managed.identity.matches():
+		processOutcome, message = "refused", fmt.Sprintf("pid %d is not the recorded Hartebeest process", managed.pid)
 	case !managed.running():
 		processOutcome, message = "not-running", "Hartebeest is already stopped"
+	case !managed.identity.matches():
+		processOutcome, message = "refused", fmt.Sprintf("pid %d is not the recorded Hartebeest process", managed.pid)
 	case !hartebeestProcess(managed.pid):
 		processOutcome, message = "refused", fmt.Sprintf("pid %d is not a running Hartebeest process", managed.pid)
 	default:
 		c.logStop(managed, "stop-issued", "issued",
 			fmt.Sprintf("Stopping Hartebeest for %s (pid %d)", managed.key, managed.pid))
-		processOutcome, message = signalProcessAndWait(managed.pid, c.stopTimeout, force)
+		processOutcome, message = signalProcessAndWait(managed.identity, c.stopTimeout, force)
 	}
 	lease := verifyStopLease(ctx, c.leases, snapshot, processOutcome)
 	result.Lease = lease
@@ -973,7 +989,7 @@ func (c *HartebeestController) stopChild(managed *managedHartebeest, force bool)
 	if managed == nil || managed.pid <= 0 {
 		return
 	}
-	_, _ = signalProcessAndWait(managed.pid, c.stopTimeout, force)
+	_, _ = signalProcessAndWait(managed.identity, c.stopTimeout, force)
 }
 
 func (m *managedHartebeest) running() bool {
@@ -981,8 +997,11 @@ func (m *managedHartebeest) running() bool {
 	case <-m.done:
 		return false
 	default:
-		return processRunning(m.pid)
 	}
+	if m.identity.PID > 0 {
+		return m.identity.matches()
+	}
+	return processRunning(m.pid)
 }
 
 func hartebeestProcess(pid int) bool {

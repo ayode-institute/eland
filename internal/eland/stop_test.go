@@ -88,7 +88,11 @@ func (f fakeStepStopper) Stop(_ context.Context, readyFile string, force bool) (
 	if timeout <= 0 {
 		timeout = time.Second
 	}
-	outcome, message := signalProcessAndWait(ready.PID, timeout, force)
+	identity, identityErr := readProcessIdentity(ready.PID)
+	if identityErr != nil {
+		return "not-found", identityErr.Error(), nil
+	}
+	outcome, message := signalProcessAndWait(identity, timeout, force)
 	return outcome, message, nil
 }
 
@@ -116,8 +120,12 @@ func TestHartebeestStopReportsAStaleLease(t *testing.T) {
 	controller := NewHartebeestController(nil, &fakeRegistry{}, "/bin/true",
 		"host", "run", time.Second, time.Second, nil)
 	controller.SetLeaseInspector("", &fakeLeaseInspector{status: &LeaseStatus{LeaseID: "lse_427", Valid: true}})
+	identity, identityErr := readProcessIdentity(child.Process.Pid)
+	if identityErr != nil {
+		t.Fatal(identityErr)
+	}
 	managed := &managedHartebeest{
-		key: "run", run: runDir, pid: child.Process.Pid, done: make(chan struct{}),
+		key: "run", run: runDir, pid: child.Process.Pid, identity: identity, done: make(chan struct{}),
 	}
 	result := controller.stopOne(context.Background(), managed, false)
 	if result.Outcome != "lease-release-timeout" || result.ProcessOutcome != "stopped" {
@@ -141,8 +149,12 @@ func TestHartebeestForcedStopReportsABypassedRelease(t *testing.T) {
 	controller := NewHartebeestController(nil, &fakeRegistry{}, "/bin/true",
 		"host", "run", time.Second, 500*time.Millisecond, nil)
 	controller.SetLeaseInspector("", &fakeLeaseInspector{status: &LeaseStatus{LeaseID: "lse_427", Valid: true}})
+	identity, identityErr := readProcessIdentity(child.Process.Pid)
+	if identityErr != nil {
+		t.Fatal(identityErr)
+	}
 	managed := &managedHartebeest{
-		key: "run", run: runDir, pid: child.Process.Pid, done: make(chan struct{}),
+		key: "run", run: runDir, pid: child.Process.Pid, identity: identity, done: make(chan struct{}),
 	}
 	result := controller.stopOne(context.Background(), managed, true)
 	if result.Outcome != "lease-release-bypassed" || result.ProcessOutcome != "forced" {
@@ -245,5 +257,29 @@ func TestRefusedStopDoesNotSuppressTheInstance(t *testing.T) {
 	}
 	if controller.monitor.isSuppressed(readyFile, time.Now()) {
 		t.Fatal("a refused stop suppressed the instance")
+	}
+}
+
+// A recycled PID that now names a live replacement Hartebeest is never signalled.
+func TestHartebeestStopRefusesARecycledPidReplacement(t *testing.T) {
+	runDir := t.TempDir()
+	child := startHartebeestChild(t, runDir, false)
+	identity, err := readProcessIdentity(child.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := identity
+	stale.StartTicks++
+	controller := NewHartebeestController(nil, &fakeRegistry{}, "/bin/true",
+		"host", "run", time.Second, time.Second, nil)
+	managed := &managedHartebeest{
+		key: "run", run: runDir, pid: child.Process.Pid, identity: stale, done: make(chan struct{}),
+	}
+	result := controller.stopOne(context.Background(), managed, true)
+	if result.Outcome != "refused" {
+		t.Fatalf("result = %+v, want refused for a stale identity", result)
+	}
+	if !identity.matches() {
+		t.Fatal("stop killed a live replacement process at a recycled PID")
 	}
 }
