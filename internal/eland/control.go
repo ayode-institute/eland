@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -447,29 +448,99 @@ func processRunning(pid int) bool {
 	return len(fields) > 0 && fields[0] != "Z"
 }
 
-func signalProcessAndWait(pid int, timeout time.Duration, force bool) (string, string) {
-	if err := syscall.Kill(pid, syscall.SIGINT); err != nil {
+// processIdentity is the Linux identity (PID + start ticks + boot id) of one
+// managed process. A recycled PID that now names a replacement process does not
+// match it and is never signalled.
+type processIdentity struct {
+	PID        int
+	StartTicks uint64
+	BootID     string
+}
+
+func readProcessIdentity(pid int) (processIdentity, error) {
+	if pid <= 0 {
+		return processIdentity{}, fmt.Errorf("pid %d is not a process", pid)
+	}
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return processIdentity{}, err
+	}
+	text := string(data)
+	end := strings.LastIndexByte(text, ')')
+	if end < 0 {
+		return processIdentity{}, fmt.Errorf("malformed stat for pid %d", pid)
+	}
+	fields := strings.Fields(text[end+1:])
+	if len(fields) < 20 {
+		return processIdentity{}, fmt.Errorf("short stat for pid %d", pid)
+	}
+	ticks, err := strconv.ParseUint(fields[19], 10, 64)
+	if err != nil {
+		return processIdentity{}, fmt.Errorf("non-numeric start ticks for pid %d", pid)
+	}
+	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil || strings.TrimSpace(string(boot)) == "" {
+		return processIdentity{}, fmt.Errorf("read boot id: %v", err)
+	}
+	return processIdentity{PID: pid, StartTicks: ticks, BootID: strings.TrimSpace(string(boot))}, nil
+}
+
+func (p processIdentity) matches() bool {
+	if p.PID <= 0 || p.StartTicks == 0 || strings.TrimSpace(p.BootID) == "" {
+		return false
+	}
+	current, err := readProcessIdentity(p.PID)
+	if err != nil || current.StartTicks != p.StartTicks || current.BootID != p.BootID {
+		return false
+	}
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", p.PID))
+	if err != nil {
+		return false
+	}
+	text := string(data)
+	end := strings.LastIndexByte(text, ')')
+	if end < 0 || end+2 >= len(text) {
+		return false
+	}
+	switch text[end+2] {
+	case 'Z', 'X', 'x':
+		return false
+	}
+	return true
+}
+
+// signalProcessAndWait signals only a process that still matches the recorded
+// identity. If the recorded process exited and its PID was reused, the
+// replacement is left untouched and the outcome is reported as stopped.
+func signalProcessAndWait(identity processIdentity, timeout time.Duration, force bool) (string, string) {
+	if !identity.matches() {
+		return "refused", fmt.Sprintf("pid %d is not the recorded process", identity.PID)
+	}
+	if err := syscall.Kill(identity.PID, syscall.SIGINT); err != nil {
 		return "error", err.Error()
 	}
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		if !processRunning(pid) {
+		if !identity.matches() {
 			return "stopped", ""
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
 	if !force {
-		return "timeout", fmt.Sprintf("pid %d is still running after %s", pid, timeout)
+		return "timeout", fmt.Sprintf("pid %d is still running after %s", identity.PID, timeout)
 	}
-	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+	if !identity.matches() {
+		return "stopped", ""
+	}
+	if err := syscall.Kill(identity.PID, syscall.SIGKILL); err != nil {
 		return "error", err.Error()
 	}
 	deadline = time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if !processRunning(pid) {
+		if !identity.matches() {
 			return "forced", ""
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	return "timeout", fmt.Sprintf("pid %d survived SIGKILL", pid)
+	return "timeout", fmt.Sprintf("pid %d survived SIGKILL", identity.PID)
 }

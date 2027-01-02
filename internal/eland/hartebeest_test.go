@@ -230,7 +230,11 @@ func TestRetireExitedManagedRun(t *testing.T) {
 	t.Run("running-entry", func(t *testing.T) {
 		hb := controller()
 		run := t.TempDir()
-		managed := &managedHartebeest{key: run, mode: "resume", run: run, pid: os.Getpid(), done: make(chan struct{})}
+		identity, identityErr := readProcessIdentity(os.Getpid())
+		if identityErr != nil {
+			t.Fatal(identityErr)
+		}
+		managed := &managedHartebeest{key: run, mode: "resume", run: run, pid: os.Getpid(), identity: identity, done: make(chan struct{})}
 		hb.runs[run] = managed
 		if hb.RetireExited(run, os.Getpid()) {
 			t.Fatal("RetireExited retired a running entry")
