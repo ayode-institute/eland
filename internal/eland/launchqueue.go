@@ -115,6 +115,13 @@ type LeaseQueueWait struct {
 type DependencySuspension struct {
 	DependsOn string `json:"dependsOn"`
 	WakeWhen  string `json:"wakeWhen"`
+	// MissingProducer is set by reconciliation when no queue ticket or
+	// recorded workflow snapshot can advance DependsOn. The ticket stays
+	// dependency-suspended at the same state; the flag is advisory visibility.
+	MissingProducer bool `json:"missingProducer,omitempty"`
+	// MissingProducerReason names why no producer can be reached, including
+	// an auto-enqueue failure when a persisted authoring template exists.
+	MissingProducerReason string `json:"missingProducerReason,omitempty"`
 }
 
 // LaunchSuspension is why execution is halted in the current state. It is never
@@ -350,6 +357,10 @@ type LaunchEntry struct {
 	// RuntimeMigration records the authorised migration that requeued this
 	// ticket in place on the current runtime, with the version set it left.
 	RuntimeMigration *RuntimeMigration `json:"runtimeMigration,omitempty"`
+	// DependencyProducer is the authoring template persisted with a
+	// dependency wait so reconciliation can auto-enqueue a missing producer
+	// after restart. It is cleared when the ticket leaves the dependency wait.
+	DependencyProducer *AuthorRequest `json:"dependencyProducer,omitempty"`
 }
 
 // LaunchRequest asks to put one run or route in the queue.
@@ -883,6 +894,10 @@ func (q *LaunchQueue) Enqueue(request LaunchRequest) (LaunchEntry, bool, error) 
 		}
 	}
 	explicit := request.NewAttempt || request.Reopen
+	var dependencyProducer *AuthorRequest
+	if dependsOn != "" && request.DependencyProducer != nil {
+		dependencyProducer = cloneAuthorRequest(request.DependencyProducer)
+	}
 	if dependsOn != "" {
 		if err := q.ensureDependencyProducer(dependsOn, request); err != nil {
 			return LaunchEntry{}, false, err
@@ -992,6 +1007,7 @@ func (q *LaunchQueue) Enqueue(request LaunchRequest) (LaunchEntry, bool, error) 
 		Priority: request.Priority, RequiredResources: resources,
 		Status: LaunchStatusQueued, Action: "enqueue", RequestedAt: now, UpdatedAt: now,
 		DecisionFile: decisionFile, Blockers: []string{}, LogPath: logPath, Reopened: explicit,
+		DependencyProducer: dependencyProducer,
 	}
 	if dependsOn != "" {
 		entry.Status = LaunchStatusSuspended
@@ -1088,6 +1104,26 @@ func (q *LaunchQueue) dependencyProducerRequestLocked(dependsOn string, request 
 	// the scheduler evaluates their recorded terminal state and wakes or asks
 	// for a decision.
 	return nil, nil
+}
+
+func cloneAuthorRequest(request *AuthorRequest) *AuthorRequest {
+	if request == nil {
+		return nil
+	}
+	copy := *request
+	return &copy
+}
+
+// validateDependencyProducerTemplate applies the same authoring input checks
+// admission uses, without creating a ticket.
+func validateDependencyProducerTemplate(template *AuthorRequest) error {
+	if template == nil {
+		return nil
+	}
+	_, _, err := launchTarget(LaunchRequest{
+		Kind: LaunchKindAuthor, Path: template.Cwd, Issue: template.Issue, Author: template,
+	})
+	return err
 }
 
 func terminalLaunchRefusal(issue, state, outcome, recordedBy string) error {
@@ -1757,9 +1793,17 @@ func (q *LaunchQueue) markSuspendedLocked(entry *LaunchEntry, pid int, state, st
 	if strings.TrimSpace(nextState) == "" {
 		nextState, nextKind = entry.State, entry.StateKind
 	}
+	if suspension.Reason != SuspensionDependency {
+		entry.DependencyProducer = nil
+	}
+	storedTemplate := (*AuthorRequest)(nil)
+	if stored, ok := q.entries[entry.Ticket]; ok {
+		storedTemplate = stored.DependencyProducer
+	}
 	if entry.Status == LaunchStatusSuspended && entry.PID == pid &&
 		entry.State == nextState && entry.StateKind == nextKind &&
-		sameSuspension(entry.Suspension, &suspension) {
+		sameSuspension(entry.Suspension, &suspension) &&
+		sameAuthorRequest(entry.DependencyProducer, storedTemplate) {
 		return
 	}
 	entry.Status = LaunchStatusSuspended
@@ -1813,12 +1857,32 @@ func (q *LaunchQueue) MarkLeasePending(ticket uint64, pid int, state, stateKind 
 // dependency reaches its wake condition EvaluateDependencies requeues the
 // ticket through the normal claim path, where a route resumes from its journal.
 func (q *LaunchQueue) AttachDependency(ticket uint64, dependsOn, wakeWhen string) (LaunchEntry, error) {
+	return q.AttachDependencyWithProducer(ticket, dependsOn, wakeWhen, nil)
+}
+
+// AttachDependencyWithProducer parks an existing unfinished ticket on a
+// dependency wait and persists an optional authoring template for a missing
+// canonical-issue producer. Reconciliation auto-enqueues that producer on its
+// next pass; a nil template leaves the wait visible as a missing producer.
+func (q *LaunchQueue) AttachDependencyWithProducer(ticket uint64, dependsOn, wakeWhen string, producer *AuthorRequest) (LaunchEntry, error) {
 	dependsOn, wakeWhen, err := ValidateDependency(dependsOn, wakeWhen)
 	if err != nil {
 		return LaunchEntry{}, err
 	}
 	if dependsOn == "" {
 		return LaunchEntry{}, fmt.Errorf("a dependency attachment needs dependsOn")
+	}
+	var template *AuthorRequest
+	if producer != nil {
+		canonical, _, ok := splitIssueRef(dependsOn)
+		if !ok {
+			return LaunchEntry{}, fmt.Errorf("a dependency producer template applies to a canonical issue dependency")
+		}
+		template = cloneAuthorRequest(producer)
+		template.Issue = canonical
+		if err := validateDependencyProducerTemplate(template); err != nil {
+			return LaunchEntry{}, fmt.Errorf("dependency producer template: %w", err)
+		}
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -1839,6 +1903,7 @@ func (q *LaunchQueue) AttachDependency(ticket uint64, dependsOn, wakeWhen string
 	entry.DecisionFile = ""
 	entry.AutoResumeAttempts = 0
 	entry.AutoResumeAnchor = ""
+	entry.DependencyProducer = template
 	q.markSuspendedLocked(&entry, 0, entry.State, entry.StateKind, LaunchSuspension{
 		Reason:     SuspensionDependency,
 		Dependency: &DependencySuspension{DependsOn: dependsOn, WakeWhen: wakeWhen},
@@ -1884,6 +1949,7 @@ func (q *LaunchQueue) MarkWaitingForDependency(ticket uint64, pid int, state, st
 	if !ok {
 		return
 	}
+	entry.DependencyProducer = nil
 	dependsOn, wakeWhen, err := ValidateDependency(dependsOn, wakeWhen)
 	if err != nil || dependsOn == "" {
 		finding := reason
@@ -2377,11 +2443,26 @@ func sameLease(left, right *LeaseSuspension) bool {
 		left.WaitersAhead == right.WaitersAhead && left.TicketExpiresAt == right.TicketExpiresAt
 }
 
+func sameAuthorRequest(left, right *AuthorRequest) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	return left.Issue == right.Issue && left.Title == right.Title &&
+		left.Description == right.Description && left.PromptFile == right.PromptFile &&
+		left.Cwd == right.Cwd && left.Config == right.Config &&
+		left.Machine == right.Machine && left.StateRoot == right.StateRoot &&
+		left.ContextFile == right.ContextFile && left.SurfaceManifest == right.SurfaceManifest &&
+		left.ProviderID == right.ProviderID && left.Report == right.Report &&
+		left.MaxDuration == right.MaxDuration
+}
+
 func sameDependency(left, right *DependencySuspension) bool {
 	if left == nil || right == nil {
 		return left == right
 	}
-	return left.DependsOn == right.DependsOn && left.WakeWhen == right.WakeWhen
+	return left.DependsOn == right.DependsOn && left.WakeWhen == right.WakeWhen &&
+		left.MissingProducer == right.MissingProducer &&
+		left.MissingProducerReason == right.MissingProducerReason
 }
 
 type routeLeaseDocument struct {
@@ -2850,8 +2931,11 @@ func (s *LaunchScheduler) Run(ctx context.Context) {
 func (s *LaunchScheduler) Reconcile(ctx context.Context) error {
 	now := s.now()
 	// A dependency wait is evaluated on the normal scan, never polled on a
-	// timer of its own.
+	// timer of its own. Missing producers are reconciled on the same pass so a
+	// parked wait with no reachable producer becomes visible or auto-enqueues
+	// from its persisted template before admission chooses the next claim.
 	s.queue.EvaluateDependencies(s.dependencyState)
+	s.queue.ReconcileDependencyProducers()
 	// A terminal leaf discovered on a scan settles the issue's stale tickets,
 	// including tickets recovered from a queue written before the transition was
 	// observed. Without this they would remain active and eligible.
@@ -3401,6 +3485,7 @@ func (q *LaunchQueue) EvaluateDependencies(resolve DependencyState) []uint64 {
 			entry.Status = LaunchStatusQueued
 			entry.Suspension = nil
 			entry.Action = "dependency-satisfied"
+			entry.DependencyProducer = nil
 			entry.LastError = ""
 			entry.LastAttemptAt = q.now().UTC().Format(time.RFC3339Nano)
 		} else {
@@ -3425,6 +3510,151 @@ func (q *LaunchQueue) EvaluateDependencies(resolve DependencyState) []uint64 {
 		moved = append(moved, decision.ticket)
 	}
 	return moved
+}
+
+// dependencyProducerStateLocked reports whether one dependency-suspended entry
+// has no reachable producer for its target and, when the entry persisted an
+// authoring template, the producer request reconciliation should enqueue.
+func (q *LaunchQueue) dependencyProducerStateLocked(entry LaunchEntry) (missing bool, reason string, request *LaunchRequest) {
+	if entry.Suspension == nil || entry.Suspension.Dependency == nil {
+		return false, "", nil
+	}
+	dependsOn := strings.TrimSpace(entry.Suspension.Dependency.DependsOn)
+	if dependsOn == "" {
+		return false, "", nil
+	}
+	if _, _, ok := splitIssueRef(dependsOn); ok {
+		canonical := canonicalIssueForLeaf(q.registryRoot, q.storageRoot, dependsOn)
+		for _, candidate := range q.entries {
+			if candidate.Issue != "" && records.SameIssue(candidate.Issue, canonical) {
+				return false, "", nil
+			}
+		}
+		if stateDir := derivedStateDir(q.storageRoot, canonical); stateDir != "" {
+			if snapshot, ok := readWorkflowSnapshotFile(stateDir); ok && snapshot.DecodeError == "" {
+				return false, "", nil
+			}
+		}
+		if entry.DependencyProducer == nil {
+			return true, fmt.Sprintf("dependency %s has no queue ticket or recorded workflow snapshot and no dependency producer authoring template", canonical), nil
+		}
+		template := *entry.DependencyProducer
+		template.Issue = canonical
+		return true, "", &LaunchRequest{
+			Kind: LaunchKindAuthor, Path: template.Cwd, Issue: canonical,
+			Author: &template, Title: template.Title, Description: template.Description,
+			ProviderID: template.ProviderID, Report: template.Report,
+			MaxDuration: template.MaxDuration, Priority: entry.Priority,
+			Operation: "dependency-producer:" + canonical,
+		}
+	}
+	if filepath.IsAbs(dependsOn) {
+		for _, candidate := range q.entries {
+			if candidate.Path == dependsOn || candidate.RunDir == dependsOn {
+				return false, "", nil
+			}
+		}
+		info, err := os.Stat(dependsOn)
+		if err != nil {
+			return true, fmt.Sprintf("dependency path %s has no queue ticket and is not readable: %v", dependsOn, err), nil
+		}
+		kind := LaunchKindRun
+		if info.Mode().IsRegular() {
+			kind = LaunchKindRoute
+		}
+		return true, "", &LaunchRequest{
+			Kind: kind, Path: dependsOn, Priority: entry.Priority,
+			Operation: "dependency-producer:" + dependsOn,
+		}
+	}
+	// ticket:<n> and other references are resolved by EvaluateDependencies on
+	// their recorded terminal state and have no producer to reconcile.
+	return false, "", nil
+}
+
+// ReconcileDependencyProducers audits every dependency-suspended ticket on a
+// scan. A persisted authoring template auto-enqueues a missing canonical-issue
+// producer through the normal Enqueue path; otherwise a genuinely missing
+// producer is recorded on the dependency suspension (missingProducer and its
+// reason) without inventing configuration or changing the wait. A later pass
+// clears the flag once a queue ticket or workflow snapshot exists. It returns
+// the tickets whose row changed.
+func (q *LaunchQueue) ReconcileDependencyProducers() []uint64 {
+	type check struct {
+		ticket     uint64
+		dependency string
+		missing    bool
+		reason     string
+		request    *LaunchRequest
+	}
+	q.mu.Lock()
+	tickets := make([]uint64, 0)
+	for ticket, entry := range q.entries {
+		if entry.Status != LaunchStatusSuspended || entry.Suspension == nil ||
+			entry.Suspension.Reason != SuspensionDependency || entry.Suspension.Dependency == nil {
+			continue
+		}
+		tickets = append(tickets, ticket)
+	}
+	sort.Slice(tickets, func(left, right int) bool { return tickets[left] < tickets[right] })
+	checks := make([]check, 0, len(tickets))
+	for _, ticket := range tickets {
+		entry := q.entries[ticket]
+		missing, reason, request := q.dependencyProducerStateLocked(entry)
+		checks = append(checks, check{
+			ticket: ticket, dependency: entry.Suspension.Dependency.DependsOn,
+			missing: missing, reason: reason, request: request,
+		})
+	}
+	q.mu.Unlock()
+	for index := range checks {
+		current := &checks[index]
+		if current.request == nil {
+			continue
+		}
+		if _, _, err := q.Enqueue(*current.request); err != nil {
+			current.missing = true
+			current.reason = fmt.Sprintf("auto-enqueue dependency producer for %s failed: %v", current.dependency, err)
+			continue
+		}
+		current.missing = false
+		current.reason = ""
+		if q.logger != nil {
+			q.logger.Printf("eland: reconciled dependency producer %s for ticket %d", current.dependency, current.ticket)
+		}
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	defer q.projectLocked()
+	changed := make([]uint64, 0)
+	for _, current := range checks {
+		entry, ok := q.entries[current.ticket]
+		if !ok || entry.Status != LaunchStatusSuspended || entry.Suspension == nil ||
+			entry.Suspension.Reason != SuspensionDependency || entry.Suspension.Dependency == nil ||
+			entry.Suspension.Dependency.DependsOn != current.dependency {
+			continue
+		}
+		dependency := *entry.Suspension.Dependency
+		if dependency.MissingProducer == current.missing && dependency.MissingProducerReason == current.reason {
+			continue
+		}
+		dependency.MissingProducer = current.missing
+		dependency.MissingProducerReason = current.reason
+		suspension := *entry.Suspension
+		suspension.Dependency = &dependency
+		entry.Suspension = &suspension
+		entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
+		if err := q.appendLocked(&entry); err != nil {
+			q.logger.Printf("eland: launch queue append: %v", err)
+			continue
+		}
+		q.entries[current.ticket] = entry
+		changed = append(changed, current.ticket)
+		if current.missing && q.logger != nil {
+			q.logger.Printf("eland: ticket %d dependency %s has a missing producer: %s", current.ticket, current.dependency, current.reason)
+		}
+	}
+	return changed
 }
 
 // dependencyState resolves the recorded status of a named dependency. Eland's

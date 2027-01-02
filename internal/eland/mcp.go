@@ -503,9 +503,10 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 		return toolResult(renderLaunchEntry(entry), entry), nil
 	case "depend_queue_entry":
 		var arguments struct {
-			Ticket    uint64 `json:"ticket"`
-			DependsOn string `json:"dependsOn"`
-			WakeWhen  string `json:"wakeWhen"`
+			Ticket             uint64                       `json:"ticket"`
+			DependsOn          string                       `json:"dependsOn"`
+			WakeWhen           string                       `json:"wakeWhen"`
+			DependencyProducer *dependencyProducerArguments `json:"dependency_producer"`
 		}
 		if err := decodeStrict(call.Arguments, &arguments); err != nil {
 			return mcpToolResult{}, err
@@ -513,9 +514,17 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 		if server.launchQueue == nil {
 			return toolResultError("launch queue is disabled"), nil
 		}
-		entry, err := server.launchQueue.AttachDependency(arguments.Ticket, arguments.DependsOn, arguments.WakeWhen)
+		var template *AuthorRequest
+		if arguments.DependencyProducer != nil {
+			template = arguments.DependencyProducer.authorRequest(arguments.DependsOn)
+		}
+		entry, err := server.launchQueue.AttachDependencyWithProducer(arguments.Ticket, arguments.DependsOn, arguments.WakeWhen, template)
 		if err != nil {
 			return toolResultError("dependency attachment failed: " + err.Error()), nil
+		}
+		server.launchQueue.ReconcileDependencyProducers()
+		if refreshed, ok := server.launchQueue.entryByTicket(arguments.Ticket); ok {
+			entry = refreshed
 		}
 		return toolResult(renderLaunchEntry(entry), entry), nil
 	case "assistant_start":
@@ -876,7 +885,7 @@ func mcpTools() []mcpTool {
 		},
 		{
 			Name:        "list_queue",
-			Description: "List the recoverable launch queue. Every ticket carries a status (queued, running, suspended or terminal), the machine state and stateKind (work, holding or terminal), a nested suspension (reason, since, question, finding, decisionRef, optional lease/dependency) or terminal (outcome, delivered, authorizedBy, reason, decidedAt), and runtimeVersions (the resolved hartebeest/blesbok/klipspringer versions of its current or last attempt). runtimeMigration records an in-place migration with its authorised actor, reason, instant and previous versions. A queued ticket deferred by server-limits concurrency or host memory pressure carries deferredReason and stays queued for a later claim. Automatic recovery rows carry autoResumeAttempts and autoResumeAnchor; actions auto-resume and auto-resume-exhausted record the daemon watchdog's bounded recovery of transient infrastructure stops. A suspended ticket is active and resumable; only status=terminal ends a ticket, never a state name.",
+			Description: "List the recoverable launch queue. Every ticket carries a status (queued, running, suspended or terminal), the machine state and stateKind (work, holding or terminal), a nested suspension (reason, since, question, finding, decisionRef, optional lease/dependency) or terminal (outcome, delivered, authorizedBy, reason, decidedAt), and runtimeVersions (the resolved hartebeest/blesbok/klipspringer versions of its current or last attempt). A dependency suspension carries dependsOn, wakeWhen, and when reconciliation finds no queue ticket or recorded workflow snapshot for the target, missingProducer=true with missingProducerReason; a persisted dependencyProducer template appears on the ticket. runtimeMigration records an in-place migration with its authorised actor, reason, instant and previous versions. A queued ticket deferred by server-limits concurrency or host memory pressure carries deferredReason and stays queued for a later claim. Automatic recovery rows carry autoResumeAttempts and autoResumeAnchor; actions auto-resume and auto-resume-exhausted record the daemon watchdog's bounded recovery of transient infrastructure stops. A suspended ticket is active and resumable; only status=terminal ends a ticket, never a state name.",
 			InputSchema: emptySchema(),
 		},
 		{
@@ -982,13 +991,14 @@ func mcpTools() []mcpTool {
 		},
 		{
 			Name:        "depend_queue_entry",
-			Description: "Attach a dependency wait to an existing unfinished queue ticket. A queued or suspended ticket becomes dependency-suspended while keeping its ticket identity and state; a ticket with a live Hartebeest process must be stopped first. The ticket requeues automatically when the dependency reaches its wake condition (terminal by default, or one terminal outcome).",
+			Description: "Attach a dependency wait to an existing unfinished queue ticket. A queued or suspended ticket becomes dependency-suspended while keeping its ticket identity and state; a ticket with a live Hartebeest process must be stopped first. The ticket requeues automatically when the dependency reaches its wake condition (terminal by default, or one terminal outcome). The scheduler audits each dependency-suspended ticket: a canonical issue with no queue ticket or recorded workflow snapshot is marked dependency.missingProducer unless an optional dependency_producer authoring template can auto-enqueue the missing producer ticket. Reconciliation runs immediately after attachment and on every scan.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"ticket":    map[string]any{"type": "integer", "description": "Existing unfinished queue ticket to park"},
-					"dependsOn": map[string]any{"type": "string", "description": "Canonical issue, route, run or ticket:<n> to wait for"},
-					"wakeWhen":  map[string]any{"type": "string", "enum": dependencyWakeValues(), "description": "Terminal condition the dependency must reach"},
+					"ticket":              map[string]any{"type": "integer", "description": "Existing unfinished queue ticket to park"},
+					"dependsOn":           map[string]any{"type": "string", "description": "Canonical issue, route, run or ticket:<n> to wait for"},
+					"wakeWhen":            map[string]any{"type": "string", "enum": dependencyWakeValues(), "description": "Terminal condition the dependency must reach"},
+					"dependency_producer": map[string]any{"type": "object", "description": "Optional authoring template (same fields as enqueue_issue authoring inputs) persisted on the waiting ticket; reconciliation auto-enqueues a missing producer ticket for a canonical-issue dependency from it"},
 				},
 				"required":             []string{"ticket", "dependsOn"},
 				"additionalProperties": false,

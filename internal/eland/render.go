@@ -314,6 +314,10 @@ func renderLaunchEntry(entry LaunchEntry) string {
 		if suspension.Dependency != nil {
 			fmt.Fprintf(&out, "\nparked on: %s", suspension.Dependency.DependsOn)
 			fmt.Fprintf(&out, "\nwake when: %s", suspension.Dependency.WakeWhen)
+			if suspension.Dependency.MissingProducer {
+				reason := valueOr(suspension.Dependency.MissingProducerReason, "no reachable queue ticket or workflow snapshot")
+				fmt.Fprintf(&out, "\nmissing producer: %s", reason)
+			}
 		}
 	}
 	if entry.Status == LaunchStatusTerminal && entry.Terminal != nil {
