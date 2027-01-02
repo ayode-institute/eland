@@ -464,6 +464,26 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 			return toolResultError("decide failed: " + err.Error()), nil
 		}
 		return toolResult(renderLaunchEntry(entry), entry), nil
+	case "migrate_queue_entry":
+		var arguments struct {
+			Ticket       uint64 `json:"ticket"`
+			AuthorizedBy string `json:"authorized_by"`
+			Reason       string `json:"reason"`
+			DecidedAt    string `json:"decided_at"`
+		}
+		if err := decodeStrict(call.Arguments, &arguments); err != nil {
+			return mcpToolResult{}, err
+		}
+		if server.launchQueue == nil {
+			return toolResultError("launch queue is disabled"), nil
+		}
+		entry, err := server.launchQueue.MigrateRuntime(arguments.Ticket, MigrateRequest{
+			AuthorizedBy: arguments.AuthorizedBy, Reason: arguments.Reason, DecidedAt: arguments.DecidedAt,
+		})
+		if err != nil {
+			return toolResultError("migration failed: " + err.Error()), nil
+		}
+		return toolResult(renderLaunchEntry(entry), entry), nil
 	case "cancel_queue_entry":
 		var arguments struct {
 			Ticket uint64 `json:"ticket"`
@@ -677,6 +697,22 @@ func (server *mcpHandler) call(ctx context.Context, raw json.RawMessage) (mcpToo
 			return mcpToolResult{}, err
 		}
 		return toolResult(renderPauseResults(results), map[string]any{"results": results}), nil
+	case "cleanup_orphans":
+		var arguments struct {
+			Apply bool  `json:"apply"`
+			Force bool  `json:"force"`
+			PIDs  []int `json:"pids"`
+		}
+		if err := decodeStrict(call.Arguments, &arguments); err != nil {
+			return mcpToolResult{}, err
+		}
+		results, cleanupErr := server.controller.CleanupOrphans(ctx, OrphanCleanupRequest{
+			Apply: arguments.Apply, Force: arguments.Force, PIDs: arguments.PIDs,
+		})
+		if cleanupErr != nil {
+			return toolResultError("cleanup_orphans failed: " + cleanupErr.Error()), nil
+		}
+		return toolResult(renderOrphanCleanup(results), map[string]any{"results": results}), nil
 	case "stop_runs":
 		var arguments struct {
 			Runs  []string `json:"runs"`
@@ -803,7 +839,7 @@ func mcpTools() []mcpTool {
 	tools := []mcpTool{
 		{
 			Name:        "list_state",
-			Description: "Return Eland's full monitor state: daemon configuration, last scan, and every active or managed instance with its verdict (including paused), route position, fresh component status from Hartebeest/Klipspringer/Blesbok, idle time, last action and wake cooldown.",
+			Description: "Return Eland's full monitor state: daemon configuration, last scan, every active or managed instance with its verdict (including paused), route position, fresh component status from Hartebeest/Klipspringer/Blesbok, idle time, last action and wake cooldown, and every managed/adopted Hartebeest run with its resolved runtimeVersions (hartebeest, blesbok, klipspringer).",
 			InputSchema: emptySchema(),
 		},
 		{
@@ -840,7 +876,7 @@ func mcpTools() []mcpTool {
 		},
 		{
 			Name:        "list_queue",
-			Description: "List the recoverable launch queue. Every ticket carries a status (queued, running, suspended or terminal), the machine state and stateKind (work, holding or terminal), and a nested suspension (reason, since, question, finding, decisionRef, optional lease/dependency) or terminal (outcome, delivered, authorizedBy, reason, decidedAt). A queued ticket deferred by server-limits concurrency or host memory pressure carries deferredReason and stays queued for a later claim. Automatic recovery rows carry autoResumeAttempts and autoResumeAnchor; actions auto-resume and auto-resume-exhausted record the daemon watchdog's bounded recovery of transient infrastructure stops. A suspended ticket is active and resumable; only status=terminal ends a ticket, never a state name.",
+			Description: "List the recoverable launch queue. Every ticket carries a status (queued, running, suspended or terminal), the machine state and stateKind (work, holding or terminal), a nested suspension (reason, since, question, finding, decisionRef, optional lease/dependency) or terminal (outcome, delivered, authorizedBy, reason, decidedAt), and runtimeVersions (the resolved hartebeest/blesbok/klipspringer versions of its current or last attempt). runtimeMigration records an in-place migration with its authorised actor, reason, instant and previous versions. A queued ticket deferred by server-limits concurrency or host memory pressure carries deferredReason and stays queued for a later claim. Automatic recovery rows carry autoResumeAttempts and autoResumeAnchor; actions auto-resume and auto-resume-exhausted record the daemon watchdog's bounded recovery of transient infrastructure stops. A suspended ticket is active and resumable; only status=terminal ends a ticket, never a state name.",
 			InputSchema: emptySchema(),
 		},
 		{
@@ -959,6 +995,21 @@ func mcpTools() []mcpTool {
 			},
 		},
 		{
+			Name:        "migrate_queue_entry",
+			Description: "Relaunch an existing unfinished route/run ticket in place on the current Hartebeest/Blesbok/Klipspringer binaries. Only a suspended failure/idle-timeout/max-duration ticket or a ticket whose recorded Hartebeest process is already gone can migrate; a live process is refused and never killed. The ticket identity, run directory, journal, machine digest, decisions and evidence are preserved, and the scheduler resumes the existing journal. Requires authorized_by (human:<identity> or policy:<name>), reason and optional decided_at.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"ticket":        map[string]any{"type": "integer", "description": "Unfinished route/run ticket to migrate in place"},
+					"authorized_by": map[string]any{"type": "string", "description": "Authorized actor: human:<identity> or policy:<name>"},
+					"reason":        map[string]any{"type": "string", "description": "Authorised reason for migrating the runtime"},
+					"decided_at":    map[string]any{"type": "string", "description": "Optional RFC3339 decision instant; defaults to now"},
+				},
+				"required":             []string{"ticket", "authorized_by", "reason"},
+				"additionalProperties": false,
+			},
+		},
+		{
 			Name:        "cancel_queue_entry",
 			Description: "Make one queue entry terminal with outcome=cancelled and an authorized decision. A running process must be stopped first; cancellation never kills Hartebeest. The terminal carries authorizedBy, reason and decidedAt; a ticket cancelled before a route exists records state=closed, stateKind=terminal.",
 			InputSchema: map[string]any{
@@ -1052,6 +1103,19 @@ func mcpTools() []mcpTool {
 					"instructions":  map[string]any{"type": "string", "description": "New route instructions for cut"},
 				},
 				"required":             []string{"ticket", "action", "authorized_by", "reason"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "cleanup_orphans",
+			Description: "Inspect (apply=false) or stop (apply=true) legacy orphaned Klipspringer run trees whose Hartebeest parent is gone (reparented to PID 1). An orphan must have a matching Klipspringer run --run-config path; when a ready file exists its recorded supervisor identity must match, otherwise the identity captured from /proc is re-verified before every signal. Never signals a recycled PID or live replacement process. apply=true sends SIGTERM to the verified supervisor root so its owned guardian/tree tears down; force=true escalates to SIGKILL only for still-verified identities after the stop timeout.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"apply": map[string]any{"type": "boolean", "description": "When true, stop verified orphans; when absent/false, list them read-only"},
+					"force": map[string]any{"type": "boolean", "description": "Escalate to SIGKILL for still-verified identities after the stop timeout"},
+					"pids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Optional verified orphan root PIDs to act on; omitted means all discovered orphans"},
+				},
 				"additionalProperties": false,
 			},
 		},

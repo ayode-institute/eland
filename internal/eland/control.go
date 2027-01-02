@@ -64,16 +64,18 @@ type readyDocument struct {
 // Controller exposes the Klipspringer _live view and the step stop operation.
 // Hartebeest owns starting and resuming runs; Eland does not launch Klipspringer.
 type Controller struct {
-	monitor     *Monitor
-	registry    Registry
-	stopTimeout time.Duration
-	logger      *log.Logger
-	host        string
-	run         string
-	leases      LeaseInspector
-	stopper     StepStopper
-	pauser      StepPauser
-	status      InstanceStatusReporter
+	monitor       *Monitor
+	registry      Registry
+	stopTimeout   time.Duration
+	logger        *log.Logger
+	host          string
+	run           string
+	leases        LeaseInspector
+	stopper       StepStopper
+	pauser        StepPauser
+	status        InstanceStatusReporter
+	procRoot      string
+	signalProcess func(int, syscall.Signal) error
 }
 
 // NewController returns the Klipspringer view for one monitor and registry.
@@ -84,6 +86,7 @@ func NewController(monitor *Monitor, registry Registry, host, run string, stopTi
 	return &Controller{
 		monitor: monitor, registry: registry, stopTimeout: stopTimeout,
 		logger: logger, host: host, run: run,
+		procRoot: "/proc", signalProcess: syscall.Kill,
 	}
 }
 
@@ -458,10 +461,17 @@ type processIdentity struct {
 }
 
 func readProcessIdentity(pid int) (processIdentity, error) {
+	return readProcessIdentityFrom("/proc", pid)
+}
+
+func readProcessIdentityFrom(procRoot string, pid int) (processIdentity, error) {
+	if strings.TrimSpace(procRoot) == "" {
+		procRoot = "/proc"
+	}
 	if pid <= 0 {
 		return processIdentity{}, fmt.Errorf("pid %d is not a process", pid)
 	}
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	data, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "stat"))
 	if err != nil {
 		return processIdentity{}, err
 	}
@@ -478,7 +488,7 @@ func readProcessIdentity(pid int) (processIdentity, error) {
 	if err != nil {
 		return processIdentity{}, fmt.Errorf("non-numeric start ticks for pid %d", pid)
 	}
-	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	boot, err := os.ReadFile(filepath.Join(procRoot, "sys", "kernel", "random", "boot_id"))
 	if err != nil || strings.TrimSpace(string(boot)) == "" {
 		return processIdentity{}, fmt.Errorf("read boot id: %v", err)
 	}
@@ -486,14 +496,21 @@ func readProcessIdentity(pid int) (processIdentity, error) {
 }
 
 func (p processIdentity) matches() bool {
+	return p.matchesAt("/proc")
+}
+
+func (p processIdentity) matchesAt(procRoot string) bool {
 	if p.PID <= 0 || p.StartTicks == 0 || strings.TrimSpace(p.BootID) == "" {
 		return false
 	}
-	current, err := readProcessIdentity(p.PID)
+	if strings.TrimSpace(procRoot) == "" {
+		procRoot = "/proc"
+	}
+	current, err := readProcessIdentityFrom(procRoot, p.PID)
 	if err != nil || current.StartTicks != p.StartTicks || current.BootID != p.BootID {
 		return false
 	}
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", p.PID))
+	data, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(p.PID), "stat"))
 	if err != nil {
 		return false
 	}

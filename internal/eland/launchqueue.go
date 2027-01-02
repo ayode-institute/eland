@@ -343,6 +343,13 @@ type LaunchEntry struct {
 	// AutoResumeAnchor identifies the stopped state/step the attempts belong
 	// to, so a fresh stop at a later step gets its own bounded budget.
 	AutoResumeAnchor string `json:"autoResumeAnchor,omitempty"`
+	// RuntimeVersions is the resolved Hartebeest/Blesbok/Klipspringer version
+	// set the current or last attempt used. It is cleared on migration and
+	// replaced when the relaunched Hartebeest reports its versions.
+	RuntimeVersions *RuntimeVersions `json:"runtimeVersions,omitempty"`
+	// RuntimeMigration records the authorised migration that requeued this
+	// ticket in place on the current runtime, with the version set it left.
+	RuntimeMigration *RuntimeMigration `json:"runtimeMigration,omitempty"`
 }
 
 // LaunchRequest asks to put one run or route in the queue.
@@ -549,6 +556,11 @@ func validateLaunchEntry(entry LaunchEntry) error {
 	}
 	if entry.AutoResumeAttempts < 0 {
 		return fmt.Errorf("ticket %d auto-resume attempts must not be negative", entry.Ticket)
+	}
+	if entry.RuntimeMigration != nil {
+		if err := validateTerminalAuthority(entry.RuntimeMigration.AuthorizedBy, entry.RuntimeMigration.Reason, entry.RuntimeMigration.At); err != nil {
+			return fmt.Errorf("ticket %d runtime migration: %w", entry.Ticket, err)
+		}
 	}
 	return nil
 }
@@ -1465,6 +1477,7 @@ func (q *LaunchQueue) MarkStarted(ticket uint64, result HartebeestResult, at tim
 	entry.LogPath = result.LogPath
 	entry.LastError = ""
 	entry.Blockers = []string{}
+	entry.RuntimeVersions = cloneRuntimeVersions(result.RuntimeVersions)
 	entry.UpdatedAt = q.now().UTC().Format(time.RFC3339Nano)
 	if err := q.appendLocked(&entry); err != nil {
 		q.logger.Printf("eland: launch queue append: %v", err)
@@ -2862,6 +2875,7 @@ func (s *LaunchScheduler) Reconcile(ctx context.Context) error {
 					PID: run.PID, Run: run.Run, Route: run.Route,
 					LogPath: run.LogPath, StartedAt: run.StartedAt,
 					Issue: run.Issue, Leaf: run.Leaf,
+					RuntimeVersions: run.RuntimeVersions,
 				}, now)
 				if live, ok := s.queue.entryByTicket(entry.Ticket); ok {
 					s.applyLiveSnapshot(live, run.PID, now)
@@ -2875,15 +2889,29 @@ func (s *LaunchScheduler) Reconcile(ctx context.Context) error {
 			}
 		}
 		if entry.PID > 0 {
-			if s.processAlive(entry.PID) {
-				s.applyLiveSnapshot(entry, entry.PID, now)
-				continue
-			}
-			s.settleExited(entry, now)
 			runDir := entry.RunDir
 			if runDir == "" {
 				runDir = launchRunDir(entry.Kind, entry.Path)
 			}
+			if s.processAlive(entry.PID) {
+				if run, ok := running[runDir]; ok && run.PID == entry.PID && run.RuntimeVersions != nil &&
+					!sameRuntimeVersions(entry.RuntimeVersions, run.RuntimeVersions) {
+					s.queue.SetRuntimeVersions(entry.Ticket, run.RuntimeVersions, now)
+					if updated, ok := s.queue.entryByTicket(entry.Ticket); ok {
+						entry = updated
+					}
+				}
+				s.applyLiveSnapshot(entry, entry.PID, now)
+				continue
+			}
+			if run, ok := exited[runDir]; ok && run.PID == entry.PID && run.RuntimeVersions != nil &&
+				!sameRuntimeVersions(entry.RuntimeVersions, run.RuntimeVersions) {
+				s.queue.SetRuntimeVersions(entry.Ticket, run.RuntimeVersions, now)
+				if updated, ok := s.queue.entryByTicket(entry.Ticket); ok {
+					entry = updated
+				}
+			}
+			s.settleExited(entry, now)
 			s.retireExitedRun(runDir, entry.PID)
 			continue
 		}

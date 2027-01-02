@@ -394,12 +394,39 @@ reaches its wake condition the scheduler requeues the ticket, and a route or run
 resumes from its journal on the normal claim path.
 
 A lease suspension is resumed by the queue once its pending keys are free, as
-long as no live Hartebeest process owns the ticket. When Hartebeest reports a
+long as no live Hartebeest process owns the ticket.
+
+When Hartebeest reports a
 Kudu queue ticket, the suspension and lease-pending view also carry its
 `ticketId`, FIFO `position`, `waitersAhead` count and `ticketExpiresAt`; readers
 show those recorded fields alongside blockers and never infer a missing one. A question, decision,
 failure or completion suspension waits for an authorised decision and is never
 claimed, never auto-closed.
+
+Every managed or adopted Hartebeest run records the resolved versions of its
+Hartebeest binary and the `--blesbok`/`--klipspringer` binaries it was launched
+with (read from `debug/buildinfo` on the executable paths in its command line).
+`list_state` exposes them as `runtimeVersions`, and the scheduler copies the
+same object onto the ticket row; a live or adopted run updates its ticket when
+the versions become known or differ. A ticket may be relaunched in place on the
+current binaries through `migrate_queue_entry` when it is suspended on
+`failure`, `idle-timeout` or `max-duration`, or when its recorded Hartebeest
+process has already exited at a step boundary. Migration never signals a live
+process and preserves the ticket identity, run directory, journal, frozen
+machine digest, decisions and evidence; it requeues the ticket so the scheduler
+resumes the existing route/run, records `runtimeMigration` (with the previous
+versions), and clears the old `runtimeVersions` until the new attempt reports
+them. Authoring tickets, queued tickets, live processes, pending decision
+escalations, and tickets parked on a lease or dependency are refused.
+
+Legacy orphan cleanup uses `cleanup_orphans` to find Klipspringer `run` trees
+whose launcher parent is gone (reparented to PID 1), verifying the ready file's
+recorded supervisor identity when a ready file exists and otherwise the identity
+captured from `/proc`. The first pass is read-only (`apply: false`); applying
+re-verifies the recorded identity, dead-parent state and exact `--run-config`
+path before SIGTERM to the supervisor root, which contains its owned guardian
+and child tree. `force: true` escalates to SIGKILL only for identities that
+still match; a recycled PID or replacement process is left untouched.
 
 `cancel_queue_entry` requires `actor` (`human:<identity>` or `policy:<name>`)
 and `reason`; without them the cancel is refused. Cancellation writes
@@ -977,11 +1004,11 @@ leaves the monitor-only process.
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `list_state` | none | Full monitor state: daemon configuration including storage root, last scan, every Klipspringer `_live` instance with its state dir/source and fresh component status collected through Hartebeest, and every Hartebeest run Eland started or adopted (`adopted: true`); a managed exited run is retired only once a ticket settles from it, so a resumed ticket's stale exit remains until its next successful start replaces it; includes the launch-queue status when `--launch-queue` is enabled |
+| `list_state` | none | Full monitor state: daemon configuration including storage root, last scan, every Klipspringer `_live` instance with its state dir/source and fresh component status collected through Hartebeest, and every Hartebeest run Eland started or adopted (`adopted: true`) with its resolved `runtimeVersions` (`hartebeest`, `blesbok`, `klipspringer`); a managed exited run is retired only once a ticket settles from it, so a resumed ticket's stale exit remains until its next successful start replaces it; includes the launch-queue status when `--launch-queue` is enabled |
 | `list_instances` | none | Wrapper object `{"instances":[...]}` with each running Klipspringer row (`liveKey`, `issue`, `step`, `instance`, `agent`, `targetPid`/`supervisorPid`, verdict including `paused`, leaf, `readyFile`, `stateDir`/`stateSource`, `paused`, Sassaby `controlState`/`controlPendingOn`, route `routeState`/`routeOutcome`, plus `targetRun`, `targetHost`, `state`, `sessionId`, `model`, `idleMs`, `lastProgressAt`, `livenessTs`, `supervisionTs`, `lastAction`, `lastActionAt`, `lastOutcome`, `lastMessage`, `cooldownRemainingMs`, fresh nested `status` collected through Hartebeest, and `statusError`) |
 | `start_instance` | `run` or `route`; optional `log_path`, `queue`, `issue`, `priority`, `requiredResources`, `operation`, `dependsOn`, `wakeWhen`, `dependency_producer`, `decision_file`, `newAttempt`, `reopen`, `provider_id`, `report`, `max_duration` | Starts one **Hartebeest** run (or resumes it with `decision_file`), or enqueues it when `queue` is true |
 | `get_server_limits` | none | Current server limits: `present`/`enabled`, `configPath`, `version`, `host` object (`cgroup`: `memoryHigh`, `memoryMax`, `memorySwapMax`, `cpuQuotaPercent`, `tasksMax`; `minAvailableMemory`), `workloadCGroups` as an array of `{name, memoryHigh, memoryMax, memorySwapMax, cpuQuotaPercent, tasksMax}` sorted by name, `concurrency` object (`maxActiveRoutes` and `limitGroups` as an array of `{name, maxActive}` sorted by name), `hostSlice` (`eland.slice` when host memory limits are configured, else empty), `hostScopeActive` and live `cgroupUsage` (`available`, `reason`, `readAt`, host and per-profile memory/swap/CPU/tasks current and peak counters plus CPU percent/peak); read-only and always schema-validated through `view_schemas` |
-| `list_queue` | none | Top-level `version`/`storeRoot`/`lastScanAt`/`lastError` plus every ticket with `status` (`queued`, `running`, `suspended`, `terminal`), machine `state` and `stateKind`, nested `suspension` or `terminal`, issue, required resources, blockers, position, attempts, `deferredReason`, `autoResumeAttempts`, `autoResumeAnchor`, `reopened`, `lastAttemptAt`, `nextAttemptAt`, `lastError`, `action`, `pid`, `logPath`, `decisionFile` and timestamps; unfinished entries come first and terminal rows stay visible |
+| `list_queue` | none | Top-level `version`/`storeRoot`/`lastScanAt`/`lastError` plus every ticket with `status` (`queued`, `running`, `suspended`, `terminal`), machine `state` and `stateKind`, nested `suspension` or `terminal`, `runtimeVersions` (resolved `hartebeest`/`blesbok`/`klipspringer` versions of the current or last attempt), optional `runtimeMigration` (`authorizedBy`, `reason`, `at`, `from`), issue, required resources, blockers, position, attempts, `deferredReason`, `autoResumeAttempts`, `autoResumeAnchor`, `reopened`, `lastAttemptAt`, `nextAttemptAt`, `lastError`, `action`, `pid`, `logPath`, `decisionFile` and timestamps; unfinished entries come first and terminal rows stay visible |
 | `list_queues` | none | Wrapper `enabled`, `storeRoot`, `readAt`, `error`, `queues`: Nyala work queues plus dead-letter queues (a dead-letter entry is included only when its count is > 0), each with depth, inflight, `leasesExpiring` count, dead-letter count, availability and oldest enqueue time; the Eland launch queue remains through `list_queue` |
 | `get_queue_messages` | `queue` | Wrapper `queue` summary, `readAt`, `messages`: each message has `index`, `seq`, `id`, `kind`, `state`, `attempts`, `maxAttempts`, `enqueuedAt`, optional `lease` (`id`, `seq`, `owner`, `leaseUntil`), `reason`, `at`, `error` and the stored `message` JSON |
 
@@ -992,6 +1019,8 @@ When `--launch-queue` is disabled, `list_queue`, enqueue/answer/decide/depend/ca
 | `answer_queue_entry` | `ticket`, `decision` (`answer`, `revise`, `repair`, `disposition`); optional `answer`, `outcome`, `authorized_by`, `reason`, `decided_at`, `correlation_id` | Answers a suspended human escalation: reads `escalation.json` at `decisionRef`, binds the question and correlation, writes the decision Hartebeest accepts, and requeues the ticket with that decision file; `decided_at` defaults to now; any recorded PID blocks the tool (even if the process is not running) |
 | `decide_queue_entry` | `ticket`, `action` (`accept`, `cut`, `abandon`), `authorized_by`, `reason`; optional `decided_at`, `outcome`, `instructions` | Acts on a bare decision suspension (no escalation record): `accept` writes an `authorize` decision waiving `route-cycle-budget` for the current suspension and resumes; `abandon` writes an authorised `disposition` decision with a non-delivery outcome and resumes (requires non-delivery `outcome`); `cut` writes a new route-authoring prompt from the current planning record, supersedes the ticket and enqueues route authoring (requires non-empty `instructions`); any recorded PID blocks it |
 | `depend_queue_entry` | `ticket`, `dependsOn`; optional `wakeWhen` | Attaches a dependency wait to an existing unfinished ticket, preserving its ticket identity and state; any recorded PID blocks it (a dead recorded PID is cleared); a self-referential/same-issue/path dependency is refused; clears `decisionFile` and auto-resume budget; a live Hartebeest process must be stopped first, and the ticket requeues when the dependency reaches the wake condition |
+| `migrate_queue_entry` | `ticket`, `authorized_by`, `reason`; optional `decided_at` | Relaunches an existing unfinished route/run ticket in place on the current Hartebeest/Blesbok/Klipspringer binaries. Only a suspended failure/idle-timeout/max-duration ticket, or a ticket whose recorded Hartebeest process is already gone, can migrate; a live process is refused and never killed. The ticket identity, run directory, journal, machine digest, decisions and evidence are preserved, and the scheduler resumes the existing journal. Records `runtimeMigration` with the authorised actor, reason, instant and previous `runtimeVersions`; clears the old `runtimeVersions` until the relaunched Hartebeest reports the current set |
+| `cleanup_orphans` | optional `apply`, `force`, `pids` | Default `apply: false` lists legacy orphaned Klipspringer run trees whose Hartebeest parent is gone (reparented to PPID 1) and whose ready-file supervisor identity (when present) matches the live `/proc` identity; with `apply: true` it sends SIGTERM to the verified supervisor root so its owned tree tears down, and `force: true` escalates to SIGKILL only for still-verified identities after the stop timeout. Re-verifies identity, dead-parent state and `--run-config` before every signal, so a recycled PID or live replacement is never signalled |
 | `cancel_queue_entry` | `ticket`, `actor`, `reason` | Makes one entry terminal with `outcome: cancelled` and an authorized decision; any recorded PID blocks it (stopped first, even if not running) |
 | `assistant_start` | `ticket`; optional `correlation_id`, `issue` | Starts or reopens an Eland-owned assistant session for an open answerable ticket; Eland resolves the question, launch context and configuration |
 | `assistant_send` | `session_id`, `text` | Sends one operator message to an assistant session, enforcing the configured turn limit |
@@ -1096,7 +1125,9 @@ A `plan` is recognized from `--cwd` plus `--planning-issue` (and requires its
 Adoption records an `adopted` row in
 `@interventions` and brings the process under `list_state` and `stop_runs`
 without starting a duplicate writer. `list_state` marks an adopted run with
-`adopted: yes`.
+`adopted: yes` and records its resolved `runtimeVersions` from the process
+command line, so version skew between adopted and newly launched routes is
+visible in both `list_state` and `list_queue`.
 
 ## View MCP surface and `eland verify`
 
